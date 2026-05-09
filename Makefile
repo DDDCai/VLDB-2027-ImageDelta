@@ -13,6 +13,7 @@ PROJECT_ROOT ?= $(shell pwd)
 #    2 = METHOD_PIXEL_ENTROPY     (选择性像素-熵值 + zstd)
 #    3 = METHOD_IMDEDUP           (DCT块去重 + zstd)
 #    4 = METHOD_PIXEL_SUB_PNG     (像素减法 + PNG_pred+zstd)
+#    5 = METHOD_DELTA_JPEG        (选择性像素-熵值 + JPEG差量)
 # ============================================================
 METHOD ?= 2
 
@@ -66,6 +67,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/common/image_utils.c \
        $(SRC_DIR)/common/utils.c \
        $(SRC_DIR)/common/exp_stats.c \
+       $(SRC_DIR)/common/selective_common.c \
        $(SRC_DIR)/feature/feature_common.c \
        $(SRC_DIR)/feature/feature_window.c \
        $(SRC_DIR)/feature/feature_imdedup.c \
@@ -82,12 +84,14 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/compress/compress_pixel_entropy.c \
        $(SRC_DIR)/compress/compress_pixel_sub_png.c \
        $(SRC_DIR)/compress/compress_imdedup.c \
+       $(SRC_DIR)/compress/compress_delta_jpeg.c \
        $(SRC_DIR)/restore/restore_common.c \
        $(SRC_DIR)/restore/restore_pixel.c \
        $(SRC_DIR)/restore/restore_pixel_png.c \
        $(SRC_DIR)/restore/restore_dct.c \
        $(SRC_DIR)/restore/restore_selective.c \
-       $(SRC_DIR)/restore/restore_imdedup.c
+       $(SRC_DIR)/restore/restore_imdedup.c \
+       $(SRC_DIR)/restore/restore_delta_jpeg.c
 
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup

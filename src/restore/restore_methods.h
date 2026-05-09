@@ -34,4 +34,10 @@ int restore_by_selective(const char *output_path, const cmp_data_t *cmp,
 int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
                        const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3]);
 
+/**
+ * restore_by_delta_jpeg - METHOD_DELTA_JPEG 恢复 (JPEG解码差量图)
+ */
+int restore_by_delta_jpeg(const char *output_path, const cmp_data_t *cmp,
+                           const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3]);
+
 #endif /* RESTORE_METHODS_H */

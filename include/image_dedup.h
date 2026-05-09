@@ -56,6 +56,7 @@ typedef enum {
 #define METHOD_PIXEL_ENTROPY     2   /* 选择性像素(熵值判定) + zstd */
 #define METHOD_IMDEDUP           3   /* DCT块去重 + zstd */
 #define METHOD_PIXEL_SUB_PNG     4   /* 像素减法 + PNG_pred+zstd */
+#define METHOD_DELTA_JPEG        5   /* 选择性像素(熵值判定) + JPEG差量 */
 
 #ifndef METHOD
 #define METHOD  METHOD_PIXEL_ENTROPY

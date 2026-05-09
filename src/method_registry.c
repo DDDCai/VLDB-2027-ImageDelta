@@ -63,6 +63,10 @@ extern int  compress_imdedup_init(void);
 extern void compress_imdedup_cleanup(void);
 extern int  compress_imdedup_process(pipe_item_t *item);
 
+extern int  compress_delta_jpeg_init(void);
+extern void compress_delta_jpeg_cleanup(void);
+extern int  compress_delta_jpeg_process(pipe_item_t *item);
+
 /* ---- Restore 方法 ---- */
 extern int  restore_by_pixel(const char *output_path, const void *cmp_data,
                              const dct_coeff_t *base_dct,
@@ -79,6 +83,9 @@ extern int  restore_by_selective(const char *output_path, const void *cmp_data,
 extern int  restore_by_imdedup(const char *output_path, const void *cmp_data,
                                const dct_coeff_t *base_dct,
                                const int cur_bw[3], const int cur_bh[3]);
+extern int  restore_by_delta_jpeg(const char *output_path, const void *cmp_data,
+                                   const dct_coeff_t *base_dct,
+                                   const int cur_bw[3], const int cur_bh[3]);
 
 /* ============================================================
  *  方法注册表
@@ -184,6 +191,26 @@ static const method_desc_t method_table[] = {
         .comp_process       = compress_pixel_sub_png_process,
         .restore            = restore_by_pixel_png,
         .compress_method_id = 2,  /* PNG_pred+zstd */
+    },
+    /* METHOD_DELTA_JPEG: 选择性像素(熵值判定) + JPEG差量压缩 */
+    {
+        .method_id          = METHOD_DELTA_JPEG,
+        .name               = "delta_jpeg",
+        .description        = "Selective pixel (entropy) + JPEG delta",
+        .feat_init          = feature_window_init,
+        .feat_cleanup       = feature_window_cleanup,
+        .feat_process       = feature_window_process,
+        .need_pixel_decode  = 1,
+        .diff_init          = diff_entropy_init,
+        .diff_cleanup       = diff_entropy_cleanup,
+        .diff_process       = diff_entropy_process,
+        .diff_need_pixel    = 1,
+        .diff_need_dct      = 1,
+        .comp_init          = compress_delta_jpeg_init,
+        .comp_cleanup       = compress_delta_jpeg_cleanup,
+        .comp_process       = compress_delta_jpeg_process,
+        .restore            = restore_by_delta_jpeg,
+        .compress_method_id = 3,  /* JPEG delta */
     },
 };
 

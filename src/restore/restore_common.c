@@ -202,8 +202,8 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
         }
     }
 
-    /* PIXEL_SELECTIVE / PIXEL_ENTROPY 额外数据 */
-    if (cmp->diff_method == METHOD_PIXEL_ENTROPY) {
+    /* PIXEL_ENTROPY / DELTA_JPEG 额外数据 (共享 kept_bitmap + kept_jpeg + dct_res) */
+    if (cmp->diff_method == METHOD_PIXEL_ENTROPY || cmp->diff_method == METHOD_DELTA_JPEG) {
         /* kept_bitmap */
         if (offset + 4 > data_len) return -1;
         cmp->kept_bitmap_len = read_u32(data + offset);
