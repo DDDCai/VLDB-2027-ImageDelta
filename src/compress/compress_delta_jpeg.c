@@ -19,6 +19,10 @@
 
 /**
  * jpeg_encode_delta - 将像素差量编码为 JPEG
+ *
+ * 将 delta 的 Y/Cb/Cr 像素平面作为 YCbCr 图像进行 JPEG 编码。
+ * 统一使用 raw_data_in 模式, 直接按平面输入数据。
+ * 保留区域已被归零, JPEG 编码器对大面积零值区域的压缩效率很高。
  */
 static uint8_t *jpeg_encode_delta(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
                                   int w, int h, int cw, int ch,
@@ -41,100 +45,86 @@ static uint8_t *jpeg_encode_delta(const uint8_t *y, const uint8_t *cb, const uin
     jpeg_set_defaults(&cinfo);
     jpeg_set_quality(&cinfo, DELTA_JPEG_QUALITY, TRUE);
 
+    /* 配置色度子采样与 delta 数据格式一致 */
     int is_subsampled = (cw * 2 == w && ch * 2 == h);
     if (is_subsampled) {
+        /* 4:2:0 */
         cinfo.comp_info[0].h_samp_factor = 2;
         cinfo.comp_info[0].v_samp_factor = 2;
         cinfo.comp_info[1].h_samp_factor = 1;
         cinfo.comp_info[1].v_samp_factor = 1;
         cinfo.comp_info[2].h_samp_factor = 1;
         cinfo.comp_info[2].v_samp_factor = 1;
-        cinfo.raw_data_in = TRUE;
     } else {
+        /* 4:4:4 */
         cinfo.comp_info[0].h_samp_factor = 1;
         cinfo.comp_info[0].v_samp_factor = 1;
         cinfo.comp_info[1].h_samp_factor = 1;
         cinfo.comp_info[1].v_samp_factor = 1;
         cinfo.comp_info[2].h_samp_factor = 1;
         cinfo.comp_info[2].v_samp_factor = 1;
-        cinfo.raw_data_in = FALSE;
     }
+    cinfo.raw_data_in = TRUE;
 
     jpeg_start_compress(&cinfo, TRUE);
 
     int max_v_samp = cinfo.max_v_samp_factor;
     int lines_per_mcu = max_v_samp * DCTSIZE;
+    int y_row_stride = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
+    int cb_row_stride = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
+    int cr_row_stride = cinfo.comp_info[2].width_in_blocks * DCTSIZE;
+    int cb_v_samp = cinfo.comp_info[1].v_samp_factor;
 
-    if (cinfo.raw_data_in) {
-        int y_row_stride = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
-        int cb_row_stride = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
-        int cb_samp = cinfo.comp_info[1].v_samp_factor;
+    /* 分配缓冲区 */
+    size_t y_buf_sz = (size_t)lines_per_mcu * y_row_stride;
+    size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
+    size_t cr_buf_sz = (size_t)lines_per_mcu * cr_row_stride;
+    uint8_t *y_buf = calloc(y_buf_sz, 1);
+    uint8_t *cb_buf = calloc(cb_buf_sz, 1);
+    uint8_t *cr_buf = calloc(cr_buf_sz, 1);
+    JSAMPROW *y_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cb_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cr_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPARRAY scanlines[3] = { y_ptrs, cb_ptrs, cr_ptrs };
 
-        size_t y_buf_sz = (size_t)lines_per_mcu * y_row_stride;
-        size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
-        uint8_t *y_buf = calloc(y_buf_sz, 1);
-        uint8_t *cb_buf = calloc(cb_buf_sz, 1);
-        uint8_t *cr_buf = calloc(cb_buf_sz, 1);
-        JSAMPROW *y_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
-        JSAMPROW *cb_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
-        JSAMPROW *cr_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
-        JSAMPARRAY scanlines[3] = { y_ptrs, cb_ptrs, cr_ptrs };
+    int y_row = 0, chr_row = 0;
+    while (cinfo.next_scanline < cinfo.image_height) {
+        /* 设置指针数组 */
+        for (int i = 0; i < lines_per_mcu; i++) {
+            y_ptrs[i] = y_buf + (size_t)i * y_row_stride;
+            cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
+            cr_ptrs[i] = cr_buf + (size_t)i * cr_row_stride;
+        }
 
-        int y_row = 0, cb_row = 0;
-        while (cinfo.next_scanline < cinfo.image_height) {
-            for (int i = 0; i < lines_per_mcu; i++) {
-                y_ptrs[i] = y_buf + (size_t)i * y_row_stride;
-                cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
-                cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
-            }
-            for (int i = 0; i < lines_per_mcu && y_row + i < h; i++) {
-                int row = y_row + i;
-                int copy_w = y_row_stride < w ? y_row_stride : w;
-                memcpy(y_ptrs[i], y + (size_t)row * w, copy_w);
-                if (copy_w < y_row_stride)
-                    memset(y_ptrs[i] + copy_w, 0, y_row_stride - copy_w);
-            }
-            int cb_lines = cb_samp * DCTSIZE;
-            for (int i = 0; i < cb_lines && cb_row + i < ch; i++) {
-                int row = cb_row + i;
-                int copy_w = cb_row_stride < cw ? cb_row_stride : cw;
-                memcpy(cb_ptrs[i], cb + (size_t)row * cw, copy_w);
-                if (copy_w < cb_row_stride)
-                    memset(cb_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
-                memcpy(cr_ptrs[i], cr + (size_t)row * cw, copy_w);
-                if (copy_w < cb_row_stride)
-                    memset(cr_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
-            }
-            jpeg_write_raw_data(&cinfo, scanlines, lines_per_mcu);
-            y_row += lines_per_mcu;
-            cb_row += cb_samp * DCTSIZE;
+        /* 复制 Y 平面数据 */
+        for (int i = 0; i < lines_per_mcu && y_row + i < h; i++) {
+            int row = y_row + i;
+            int copy_w = y_row_stride < w ? y_row_stride : w;
+            memcpy(y_ptrs[i], y + (size_t)row * w, copy_w);
+            if (copy_w < y_row_stride)
+                memset(y_ptrs[i] + copy_w, 0, y_row_stride - copy_w);
         }
-        free(y_buf); free(cb_buf); free(cr_buf);
-        free(y_ptrs); free(cb_ptrs); free(cr_ptrs);
-    } else {
-        JSAMPROW row_ptrs[1];
-        uint8_t *row_buf = g_malloc((size_t)w * 3);
-        if (!row_buf) {
-            jpeg_destroy_compress(&cinfo);
-            g_free(outbuf);
-            return NULL;
+
+        /* 复制 Cb/Cr 平面数据 */
+        int chr_lines = cb_v_samp * DCTSIZE;
+        for (int i = 0; i < chr_lines && chr_row + i < ch; i++) {
+            int row = chr_row + i;
+            int copy_w = cb_row_stride < cw ? cb_row_stride : cw;
+            memcpy(cb_ptrs[i], cb + (size_t)row * cw, copy_w);
+            if (copy_w < cb_row_stride)
+                memset(cb_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
+            memcpy(cr_ptrs[i], cr + (size_t)row * cw, copy_w);
+            if (copy_w < cr_row_stride)
+                memset(cr_ptrs[i] + copy_w, 0, cr_row_stride - copy_w);
         }
-        while (cinfo.next_scanline < cinfo.image_height) {
-            int scanline = (int)cinfo.next_scanline;
-            uint8_t *dst = row_buf;
-            memcpy(dst, y + (size_t)scanline * w, w);
-            dst += w;
-            for (int x = 0; x < w; x++) {
-                int chr_x = x * cw / w;
-                int chr_line = scanline * ch / h;
-                dst[x * 2]     = cb[(size_t)chr_line * cw + chr_x];
-                dst[x * 2 + 1] = cr[(size_t)chr_line * cw + chr_x];
-            }
-            row_ptrs[0] = row_buf;
-            jpeg_write_scanlines(&cinfo, row_ptrs, 1);
-        }
-        g_free(row_buf);
+
+        jpeg_write_raw_data(&cinfo, scanlines, lines_per_mcu);
+        y_row += lines_per_mcu;
+        chr_row += chr_lines;
     }
+
+    free(y_buf); free(cb_buf); free(cr_buf);
+    free(y_ptrs); free(cb_ptrs); free(cr_ptrs);
 
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);

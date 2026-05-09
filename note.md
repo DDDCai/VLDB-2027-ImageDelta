@@ -1,0 +1,13 @@
+<!-- 压缩方法仍需解耦 -->
+现在的恢复是直接从input读base。这个后面再改，实际可能需要从cmp递归读base
+
+<!-- 新增一个方法DELTA_JPEG：该方法与METHOD_PIXEL_ENTROPY基本相同，区别在于两者对像素差量的压缩方式不同：METHOD_PIXEL_ENTROPY用RLE+ZSTD压缩差量；DELTA_JPEG则直接用JPEG压缩差量图（保留DCT区域已经在前面的步骤中被填0），即将差量直接看作是像素进行压缩。 -->
+
+当cur和base的色度采样率不同时（判断方法：如果cur的色度和亮度的长宽均相等，且base的色度和亮度长宽也相等；或者两者都不相等；以上两种情况下判定采样率相同。否则判定为不同）：DELTA_JPEG方法只处理Y分量，忽略CbCr分量（全保留DCT），将Y分量的像素差量当作灰度图像用JPEG压缩。
+
+不处理色度（现在把色度的entropy阈值乘以-1了的）
+
+
+
+<!-- selective_encode_kept_dct、compress_dct_residuals、init_cur_pixel_buf、apply_pixel_layout_optimized、apply_base_plus_diff、decode_kept_jpeg、fill_kept_pixels、decompress_dct_residuals、apply_dct_residuals、apply_kept_dct出现重复，可以提取成公共函数放进单独的文件。可以不放进compress.common.c，因为那个文件已经很大了。可以为这两个两方法单独开一个公共c文件保存公共函数。并且，数据结构pixel_diff_t、dct_residual_t、kept_data_t也是重复的。 -->
+<!-- jpeg_encode_delta为什么4：4：4的时候不能用write_raw_data？为什么要分两种情况讨论？ -->
