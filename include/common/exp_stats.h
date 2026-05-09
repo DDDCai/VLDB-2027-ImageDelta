@@ -1,0 +1,146 @@
+#ifndef EXP_STATS_H
+#define EXP_STATS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* ============================================================
+ *  实验统计模块 - 在实验过程中收集统计指标,
+ *  实验结束时统一输出到 exp_results/ 下的文件
+ * ============================================================ */
+
+/* 单个 pipe 阶段的计时统计 */
+typedef struct {
+    const char *name;       /* 阶段名称 */
+    uint64_t    total_us;   /* 累计耗时 (微秒) */
+    uint32_t    item_count; /* 处理的 item 数 */
+} exp_pipe_timing_t;
+
+#define EXP_PIPE_COUNT  7   /* read/decode/feature/search/diff/compress/write */
+
+/* 实验统计主结构 */
+typedef struct {
+    /* (0) 基本信息 */
+    char     start_time[32];            /* 实验开始时间 "YYYYMMDD_HHMMSS" */
+    char     input_dir[512];            /* 输入路径 */
+    char     output_dir[512];           /* 输出路径 */
+    char     program_path[512];         /* 程序路径 */
+    int      feature_method;            /* FEATURE_METHOD */
+    int      num_features;              /* NUM_FEATURES */
+    int      feature_dim;               /* FEATURE_DIM */
+    int      diff_method;               /* DIFF_METHOD */
+    double   selective_threshold;       /* SELECTIVE_THRESHOLD_FACTOR */
+    double   selective_entropy_thresh;  /* SELECTIVE_ENTROPY_THRESHOLD */
+    int      compress_method;           /* COMPRESS_METHOD */
+    int      quant_div;                 /* QUANT_DIV (量化除数) */
+
+    /* (1) 整体压缩率 */
+    uint64_t orig_total;                /* 所有图原始大小之和 */
+    uint64_t output_total;              /* 输出总大小 (base原图 + 非base .cmp) */
+
+    /* (2) 非base压缩率 */
+    uint64_t nonbase_orig;              /* 非base图原始大小之和 */
+    uint64_t nonbase_output;            /* 非base图 .cmp 大小之和 */
+
+    /* (3) 总图片数量和大小 */
+    uint32_t total_images;
+    uint64_t total_images_size;         /* = orig_total */
+
+    /* (4) 非base数量和大小 */
+    uint32_t nonbase_images;
+    uint32_t base_images;
+    uint64_t nonbase_images_size;       /* = nonbase_orig */
+
+    /* (5) 总耗时 */
+    uint64_t total_elapsed_us;          /* 总耗时 (微秒) */
+
+    /* (6) 总吞吐 */
+    /* 计算方式: orig_total / (total_elapsed_us / 1e6) bytes/s */
+
+    /* (7) 各pipe总耗时 */
+    exp_pipe_timing_t pipe_timing[EXP_PIPE_COUNT];
+
+    /* 调试统计: 差量分布直方图 (DEBUG_DIFF_DISTRIBUTION) */
+    uint64_t diff_hist[256];            /* 差量值直方图 */
+    uint64_t diff_total_pixels;         /* 差量像素总数 */
+    int      diff_file_count;           /* 已统计的非base图片数 */
+    int      diff_dist_enabled;         /* 是否启用差量分布统计 */
+
+    /* 调试统计: cmp 各部分占比 (DEBUG_SECTION_SIZE) */
+    uint64_t sec_header;
+    uint64_t sec_base_path;
+    uint64_t sec_jpeg_head;
+    uint64_t sec_y_diff;
+    uint64_t sec_cb_diff;
+    uint64_t sec_cr_diff;
+    uint64_t sec_kept_bitmap;
+    uint64_t sec_kept_jpeg;
+    uint64_t sec_y_dct_res;
+    uint64_t sec_cb_dct_res;
+    uint64_t sec_cr_dct_res;
+    uint64_t sec_commands;
+    uint64_t sec_unique_jpeg;
+    int      sec_file_count;
+    int      sec_stats_enabled;         /* 是否启用 section 统计 */
+
+    /* 内部: 结果文件句柄 (实验期间累积调试输出) */
+    char     result_filepath[600];      /* 结果文件完整路径 */
+} exp_stats_t;
+
+/* 全局单例 (定义在 exp_stats.c 中) */
+extern exp_stats_t g_exp_stats;
+
+/**
+ * exp_stats_init - 初始化实验统计模块
+ * @input_dir:   输入目录
+ * @output_dir:  输出目录
+ * @program_path: 程序路径 (argv[0])
+ * 在 pipeline 创建前调用, 记录开始时间, 创建结果文件
+ */
+void exp_stats_init(const char *input_dir, const char *output_dir,
+                    const char *program_path);
+
+/**
+ * exp_stats_finish - 结束实验, 计算总耗时, 写入完整统计报告
+ * 在 pipeline 结束后调用
+ */
+void exp_stats_finish(void);
+
+/**
+ * exp_stats_pipe_start - 记录 pipe 阶段开始时间
+ * @pipe_index: pipe 索引 (0~6)
+ * 返回: 开始时间戳 (微秒), 传给 exp_stats_pipe_end
+ */
+uint64_t exp_stats_pipe_start(int pipe_index);
+
+/**
+ * exp_stats_pipe_end - 记录 pipe 阶段结束, 累加耗时
+ * @pipe_index: pipe 索引
+ * @start_us:   exp_stats_pipe_start 返回的开始时间
+ */
+void exp_stats_pipe_end(int pipe_index, uint64_t start_us);
+
+/**
+ * exp_stats_diff_hist_add - 累加差量直方图 (替代原 debug_diff_histogram_add)
+ * @data: 差量数据
+ * @len:  数据长度
+ */
+void exp_stats_diff_hist_add(const uint8_t *data, size_t len);
+
+/**
+ * exp_stats_section_add - 累加 cmp 各部分大小 (替代原 #if DEBUG_SECTION_SIZE 块)
+ * @header, @base_path, ... : 各部分大小
+ */
+void exp_stats_section_add(uint64_t header, uint64_t base_path, uint64_t jpeg_head,
+                           uint64_t y_diff, uint64_t cb_diff, uint64_t cr_diff,
+                           uint64_t kept_bitmap, uint64_t kept_jpeg,
+                           uint64_t y_dct_res, uint64_t cb_dct_res, uint64_t cr_dct_res,
+                           uint64_t commands, uint64_t unique_jpeg);
+
+/**
+ * exp_stats_printf - 输出到实验结果文件 (替代调试 printf)
+ * 格式同 printf, 输出追加到 exp_results/ 下的结果文件
+ */
+void exp_stats_printf(const char *fmt, ...);
+
+#endif /* EXP_STATS_H */

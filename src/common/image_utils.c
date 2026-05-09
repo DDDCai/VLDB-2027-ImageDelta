@@ -1,0 +1,978 @@
+/**
+ * image_utils.c - 图像处理公共工具函数
+ *
+ * 提供跨模块复用的图像处理函数:
+ *   - JPEG 解码为 YCbCr 像素
+ *   - 平面下采样/上采样
+ *   - JPEG 头部提取
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <jpeglib.h>
+#include "image_dedup.h"
+
+/* ============================================================
+ *  平面下采样/上采样
+ * ============================================================ */
+
+/**
+ * downsample_plane_2x - 将平面下采样 (每2个像素取1个, JPEG 4:2:0 方式)
+ * 输出尺寸: (src_w+1)/2 x (src_h+1)/2
+ * 
+ * @src:    源像素平面
+ * @src_w:  源宽度
+ * @src_h:  源高度
+ * @dst_w:  [输出] 目标宽度
+ * @dst_h:  [输出] 目标高度
+ * 返回:    下采样后的像素平面 (需用 g_free 释放)
+ */
+uint8_t *downsample_plane_2x(const uint8_t *src, int src_w, int src_h,
+                              int *dst_w, int *dst_h)
+{
+    int dw = (src_w + 1) / 2;
+    int dh = (src_h + 1) / 2;
+    uint8_t *dst = g_malloc((size_t)dw * dh);
+    if (!dst) return NULL;
+    
+    for (int y = 0; y < dh; y++)
+        for (int x = 0; x < dw; x++)
+            dst[y * dw + x] = src[(y * 2) * src_w + (x * 2)];
+    
+    *dst_w = dw;
+    *dst_h = dh;
+    return dst;
+}
+
+/**
+ * upsample_plane_2x - 将平面上采样 (横竖都扩充一倍, 最近邻)
+ * 输出尺寸: src_w*2 x src_h*2
+ * 
+ * @src:    源像素平面
+ * @src_w:  源宽度
+ * @src_h:  源高度
+ * @dst_w:  [输出] 目标宽度
+ * @dst_h:  [输出] 目标高度
+ * 返回:    上采样后的像素平面 (需用 g_free 释放)
+ */
+uint8_t *upsample_plane_2x(const uint8_t *src, int src_w, int src_h,
+                            int *dst_w, int *dst_h)
+{
+    int uw = src_w * 2;
+    int uh = src_h * 2;
+    uint8_t *dst = g_malloc((size_t)uw * uh);
+    if (!dst) return NULL;
+    
+    for (int y = 0; y < uh; y++)
+        for (int x = 0; x < uw; x++)
+            dst[y * uw + x] = src[(y / 2) * src_w + (x / 2)];
+    
+    *dst_w = uw;
+    *dst_h = uh;
+    return dst;
+}
+
+/* ============================================================
+ *  JPEG 解码为 YCbCr 像素
+ * ============================================================ */
+
+/**
+ * jpeg_decode_to_pixels - 从内存 JPEG 数据解码为 YCbCr 像素
+ *
+ * 使用 raw_data_out 模式解码, 不上采样色度
+ * 
+ * @data:       JPEG 数据指针
+ * @data_len:   JPEG 数据长度
+ * @image_out:  [输出] 解码后的图像结构 (需用 image_destroy 释放)
+ * 返回:        0 成功, -1 失败
+ */
+int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
+                           image_t **image_out)
+{
+    if (!data || data_len == 0 || !image_out)
+        return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, data_len);
+
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    cinfo.out_color_space     = JCS_YCbCr;
+    cinfo.raw_data_out        = TRUE;
+    cinfo.do_fancy_upsampling = FALSE;
+
+    if (!jpeg_start_decompress(&cinfo)) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    int width        = (int)cinfo.output_width;
+    int height       = (int)cinfo.output_height;
+    int chroma_width = (int)cinfo.comp_info[1].downsampled_width;
+    int chroma_height= (int)cinfo.comp_info[1].downsampled_height;
+
+    image_t *img = image_create(width, height, chroma_width, chroma_height);
+    if (!img) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    size_t y_size  = (size_t)width * height;
+    size_t cb_size = (size_t)chroma_width * chroma_height;
+    uint8_t *y_ptr  = img->data;
+    uint8_t *cb_ptr = img->data + y_size;
+    uint8_t *cr_ptr = img->data + y_size + cb_size;
+
+    int max_v_samp = cinfo.max_v_samp_factor;
+    int lines_per_mcu = max_v_samp * DCTSIZE;
+
+    int y_row_stride  = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
+    int cb_row_stride = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
+    int cb_samp = cinfo.comp_info[1].v_samp_factor;
+    int cb_valid_lines = cb_samp * DCTSIZE;
+
+    size_t y_buf_size  = (size_t)lines_per_mcu * y_row_stride;
+    size_t cb_buf_size = (size_t)lines_per_mcu * cb_row_stride;
+
+    uint8_t *y_buf  = malloc(y_buf_size);
+    uint8_t *cb_buf = malloc(cb_buf_size);
+    uint8_t *cr_buf = malloc(cb_buf_size);
+    if (!y_buf || !cb_buf || !cr_buf) {
+        free(y_buf); free(cb_buf); free(cr_buf);
+        image_destroy(img);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    JSAMPROW *y_row_ptrs  = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cb_row_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cr_row_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    if (!y_row_ptrs || !cb_row_ptrs || !cr_row_ptrs) {
+        free(y_buf); free(cb_buf); free(cr_buf);
+        free(y_row_ptrs); free(cb_row_ptrs); free(cr_row_ptrs);
+        image_destroy(img);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    JSAMPARRAY scanlines[3] = { y_row_ptrs, cb_row_ptrs, cr_row_ptrs };
+    int y_row = 0, cb_row = 0;
+
+    while (cinfo.output_scanline < cinfo.output_height) {
+        for (int i = 0; i < lines_per_mcu; i++) {
+            y_row_ptrs[i]  = y_buf  + (size_t)i * y_row_stride;
+            cb_row_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
+            cr_row_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+        }
+
+        jpeg_read_raw_data(&cinfo, scanlines, lines_per_mcu);
+
+        int y_lines = lines_per_mcu;
+        if (y_row + y_lines > height) y_lines = height - y_row;
+        for (int i = 0; i < y_lines; i++)
+            memcpy(y_ptr + (size_t)(y_row + i) * width, y_row_ptrs[i], width);
+
+        int cb_lines = cb_valid_lines;
+        if (cb_row + cb_lines > chroma_height) cb_lines = chroma_height - cb_row;
+        for (int i = 0; i < cb_lines; i++) {
+            memcpy(cb_ptr + (size_t)(cb_row + i) * chroma_width, cb_row_ptrs[i], chroma_width);
+            memcpy(cr_ptr + (size_t)(cb_row + i) * chroma_width, cr_row_ptrs[i], chroma_width);
+        }
+
+        y_row  += lines_per_mcu;
+        cb_row += cb_valid_lines;
+    }
+
+    free(y_buf); free(cb_buf); free(cr_buf);
+    free(y_row_ptrs); free(cb_row_ptrs); free(cr_row_ptrs);
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    *image_out = img;
+    return 0;
+}
+
+/**
+ * jpeg_decode_file_to_pixels - 从文件解码 JPEG 为 YCbCr 像素
+ *
+ * 使用 raw_data_out 模式解码, 不上采样色度
+ * 
+ * @filepath:    JPEG 文件路径
+ * @image_out:   [输出] 解码后的图像结构 (需用 image_destroy 释放)
+ * 返回:         0 成功, -1 失败
+ */
+int jpeg_decode_file_to_pixels(const char *filepath, image_t **image_out)
+{
+    if (!filepath || !image_out)
+        return -1;
+
+    FILE *fp = fopen(filepath, "rb");
+    if (!fp) {
+        fprintf(stderr, "[image_utils] 无法打开文件: %s\n", filepath);
+        return -1;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long file_size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (file_size <= 0) {
+        fclose(fp);
+        return -1;
+    }
+
+    uint8_t *data = g_malloc((size_t)file_size);
+    if (!data) {
+        fclose(fp);
+        return -1;
+    }
+
+    size_t nread = fread(data, 1, (size_t)file_size, fp);
+    fclose(fp);
+    if ((long)nread != file_size) {
+        g_free(data);
+        return -1;
+    }
+
+    int ret = jpeg_decode_to_pixels(data, (size_t)file_size, image_out);
+    g_free(data);
+    return ret;
+}
+
+/* ============================================================
+ *  JPEG 头部提取
+ * ============================================================ */
+
+/**
+ * jpeg_extract_head - 提取 JPEG 头部数据 (SOI ~ SOS 标记前)
+ *
+ * JPEG 头部包含所有解码所需的元信息: 量化表、Huffman 表、帧参数等
+ * 恢复时需要用这些信息重新编码 DCT 系数
+ * 头部范围: 从 SOI (FFD8) 到 SOS 标记的数据开始位置 (含 SOS 标记本身, 不含扫描数据)
+ *
+ * @data:         JPEG 数据指针
+ * @data_len:     JPEG 数据长度
+ * @head_out:     [输出] 提取的头部数据 (需用 g_free 释放)
+ * @head_len_out: [输出] 头部数据长度
+ * 返回:          0 成功, -1 失败
+ */
+int jpeg_extract_head(const uint8_t *data, size_t data_len,
+                      uint8_t **head_out, size_t *head_len_out)
+{
+    if (!data || data_len < 4 || !head_out || !head_len_out)
+        return -1;
+
+    if (data[0] != 0xFF || data[1] != 0xD8)
+        return -1;  /* 不是有效 JPEG */
+
+    size_t pos = 2;  /* 跳过 SOI */
+    while (pos + 1 < data_len) {
+        if (data[pos] != 0xFF) {
+            pos++;
+            continue;
+        }
+
+        uint8_t marker = data[pos + 1];
+
+        /* 跳过填充字节 */
+        if (marker == 0xFF) {
+            pos++;
+            continue;
+        }
+        /* 跳过 RST 标记 (无长度) */
+        if (marker >= 0xD0 && marker <= 0xD7) {
+            pos += 2;
+            continue;
+        }
+
+        /* SOS 标记: 头部到此结束 (含 SOS 标记+长度+分量, 不含扫描数据) */
+        if (marker == 0xDA) {
+            if (pos + 3 >= data_len) return -1;
+            uint16_t seg_len = ((uint16_t)data[pos + 2] << 8) | data[pos + 3];
+            size_t head_end = pos + 2 + seg_len;
+            if (head_end > data_len) return -1;
+
+            *head_out = g_malloc(head_end);
+            if (!*head_out) return -1;
+            memcpy(*head_out, data, head_end);
+            *head_len_out = head_end;
+            return 0;
+        }
+
+        /* 其他标记: 读取长度并跳过 */
+        if (pos + 3 >= data_len) return -1;
+        uint16_t seg_len = ((uint16_t)data[pos + 2] << 8) | data[pos + 3];
+        if (seg_len < 2) return -1;
+        pos += 2 + seg_len;
+    }
+
+    return -1;  /* 未找到 SOS */
+}
+
+/* ============================================================
+ *  JPEG DCT 系数读取
+ * ============================================================ */
+
+/**
+ * jpeg_read_dct_coefficients - 从 JPEG 解码器读取量化后 DCT 系数
+ *
+ * 使用 jpeg_read_coefficients() 读取 DCT 系数, 并通过 jpeg_access_virt_barray()
+ * 逐块复制到 dct_coeff_t 结构
+ *
+ * @cinfo:    JPEG 解码器结构体 (已调用 jpeg_read_header)
+ * @dct_out:  [输出] 解码后的 DCT 系数 (需用 dct_coeff_destroy 释放)
+ * 返回:       0 成功, -1 失败
+ *
+ * 注意: 调用此函数后, cinfo 仍需由调用者销毁。
+ */
+int jpeg_read_dct_coefficients(struct jpeg_decompress_struct *cinfo,
+                                dct_coeff_t **dct_out)
+{
+    if (!cinfo || !dct_out)
+        return -1;
+
+    jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(cinfo);
+    if (!coef_arrays) {
+        fprintf(stderr, "[image_utils] jpeg_read_coefficients 失败\n");
+        return -1;
+    }
+
+    int blocks_w[3], blocks_h[3];
+    for (int c = 0; c < 3; c++) {
+        blocks_w[c] = cinfo->comp_info[c].width_in_blocks;
+        blocks_h[c] = cinfo->comp_info[c].height_in_blocks;
+    }
+
+    dct_coeff_t *dct = dct_coeff_create(blocks_w, blocks_h);
+    if (!dct) {
+        fprintf(stderr, "[image_utils] dct_coeff_create 失败\n");
+        return -1;
+    }
+
+    for (int c = 0; c < 3; c++) {
+        JDIMENSION blocks_per_row = cinfo->comp_info[c].width_in_blocks;
+        for (JDIMENSION blk_row = 0; blk_row < cinfo->comp_info[c].height_in_blocks; blk_row++) {
+            JBLOCKARRAY row_buf = cinfo->mem->access_virt_barray(
+                (j_common_ptr)cinfo, coef_arrays[c], blk_row, 1, FALSE);
+            for (JDIMENSION blk_col = 0; blk_col < blocks_per_row; blk_col++) {
+                int16_t *dst = &dct->coeffs[c][((size_t)blk_row * blocks_per_row + blk_col) * 64];
+                memcpy(dst, row_buf[0][blk_col], 64 * sizeof(JCOEF));
+            }
+        }
+    }
+
+    *dct_out = dct;
+    return 0;
+}
+
+/**
+ * jpeg_decode_dct_from_mem - 从内存 JPEG 数据解码 DCT 系数
+ *
+ * @data:       JPEG 数据指针
+ * @data_len:   JPEG 数据长度
+ * @dct_out:    [输出] 解码后的 DCT 系数 (需用 dct_coeff_destroy 释放)
+ * 返回:         0 成功, -1 失败
+ */
+int jpeg_decode_dct_from_mem(const uint8_t *data, size_t data_len,
+                              dct_coeff_t **dct_out)
+{
+    if (!data || data_len == 0 || !dct_out)
+        return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, data_len);
+
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    int ret = jpeg_read_dct_coefficients(&cinfo, dct_out);
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    return ret;
+}
+
+/**
+ * jpeg_decode_dct_from_file - 从文件解码 DCT 系数
+ *
+ * @filepath:   JPEG 文件路径
+ * @dct_out:   [输出] 解码后的 DCT 系数 (需用 dct_coeff_destroy 释放)
+ * 返回:        0 成功, -1 失败
+ */
+int jpeg_decode_dct_from_file(const char *filepath, dct_coeff_t **dct_out)
+{
+    if (!filepath || !dct_out)
+        return -1;
+
+    FILE *fp = fopen(filepath, "rb");
+    if (!fp) {
+        fprintf(stderr, "[image_utils] 无法打开文件: %s\n", filepath);
+        return -1;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long file_size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+
+    if (file_size <= 0) {
+        fclose(fp);
+        return -1;
+    }
+
+    uint8_t *data = g_malloc((size_t)file_size);
+    if (!data) {
+        fclose(fp);
+        return -1;
+    }
+
+    size_t nread = fread(data, 1, (size_t)file_size, fp);
+    fclose(fp);
+
+    if ((long)nread != file_size) {
+        g_free(data);
+        return -1;
+    }
+
+    int ret = jpeg_decode_dct_from_mem(data, (size_t)file_size, dct_out);
+    g_free(data);
+    return ret;
+}
+
+/* ============================================================
+ *  像素 → DCT 编码 (直接方法)
+ * ============================================================ */
+
+/* 暴露 libjpeg-turbo 压缩侧的 my_coef_controller 私有结构,
+ * 以便在 optimize_coding 模式下访问 whole_image[] 获取 DCT 系数。
+ * 这与 libjpeg-turbo 1.5.2 的 jccoefct.c 中的定义一致。 */
+typedef struct {
+    void (*start_pass) (j_compress_ptr cinfo, int pass_mode);
+    boolean (*compress_data) (j_compress_ptr cinfo, JSAMPIMAGE input_buf);
+    JDIMENSION iMCU_row_num;
+    JDIMENSION mcu_ctr;
+    int MCU_vert_offset;
+    int MCU_rows_per_iMCU_row;
+    JBLOCKROW MCU_buffer[C_MAX_BLOCKS_IN_MCU];
+    jvirt_barray_ptr whole_image[MAX_COMPONENTS];
+} my_coef_controller_direct;
+
+/**
+ * jpeg_encode_pixels_to_dct_direct - 将像素编码为 DCT 系数 (直接方法)
+ *
+ * 核心优化: 在压缩过程中, FDCT+量化产生的 DCT 系数会被存入 whole_image[] 虚拟数组,
+ * 我们直接从这个数组读取系数, 而不需要"编码成JPG再解码回来"的迂回路径。
+ *
+ * 原理: 设置 optimize_coding=TRUE, 让 libjpeg 分配 whole_image[] 缓冲区,
+ * 压缩完成后通过 cinfo->coef 的私有结构直接访问 whole_image[],
+ * 用 access_virt_barray 读取量化后 DCT 系数。
+ *
+ * @y/cb/cr:        YCbCr 像素平面数据
+ * @y_w/y_h:       Y 分量尺寸
+ * @cb_w/cb_h:     Cb/Cr 分量尺寸
+ * @jpeg_head:      JPEG 头部数据 (含量化表、Huffman表等)
+ * @jpeg_head_len:  JPEG 头部长度
+ * @dct_out:       [输出] 编码后的 DCT 系数 (需用 dct_coeff_destroy 释放)
+ * 返回:            0 成功, -1 失败
+ */
+int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
+                                   int y_w, int y_h, int cb_w, int cb_h,
+                                   const uint8_t *jpeg_head, size_t jpeg_head_len,
+                                   dct_coeff_t **dct_out)
+{
+    if (!y || !cb || !cr || !jpeg_head || jpeg_head_len == 0 || !dct_out) {
+        fprintf(stderr, "[image_utils] jpeg_encode_pixels_to_dct_direct: 无效参数\n");
+        return -1;
+    }
+
+    /* 第1步: 用 jpeg_head 获取编码参数 */
+    struct jpeg_decompress_struct dcinfo;
+    struct jpeg_error_mgr djerr;
+    dcinfo.err = jpeg_std_error(&djerr);
+    jpeg_create_decompress(&dcinfo);
+
+    /* 构造假 JPEG: jpeg_head + 1字节扫描 + EOI */
+    size_t fake_len = jpeg_head_len + 3;
+    uint8_t *fake_jpeg = g_malloc(fake_len);
+    if (!fake_jpeg) {
+        jpeg_destroy_decompress(&dcinfo);
+        return -1;
+    }
+    memcpy(fake_jpeg, jpeg_head, jpeg_head_len);
+    fake_jpeg[jpeg_head_len] = 0x00;
+    fake_jpeg[jpeg_head_len + 1] = 0xFF;
+    fake_jpeg[jpeg_head_len + 2] = 0xD9;
+
+    jpeg_mem_src(&dcinfo, fake_jpeg, fake_len);
+    if (jpeg_read_header(&dcinfo, TRUE) != JPEG_HEADER_OK) {
+        fprintf(stderr, "[image_utils] 假JPEG头部读取失败\n");
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    jvirt_barray_ptr *src_coef = jpeg_read_coefficients(&dcinfo);
+    if (!src_coef) {
+        fprintf(stderr, "[image_utils] 读取假JPEG系数引用失败\n");
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    int max_h = dcinfo.max_h_samp_factor;
+    int max_v = dcinfo.max_v_samp_factor;
+    int h_samp[3], v_samp[3];
+    for (int c = 0; c < 3; c++) {
+        h_samp[c] = dcinfo.comp_info[c].h_samp_factor;
+        v_samp[c] = dcinfo.comp_info[c].v_samp_factor;
+    }
+
+    /* 第2步: 创建压缩对象并复制参数, 编码像素为 JPEG */
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+
+    uint8_t *enc_buf = NULL;
+    unsigned long enc_buf_sz = 0;
+    jpeg_mem_dest(&cinfo, &enc_buf, &enc_buf_sz);
+    jpeg_copy_critical_parameters(&dcinfo, &cinfo);
+
+    /* 关键: 设置 optimize_coding=TRUE, 让 libjpeg 分配 whole_image[] 缓冲区,
+     * 这样 FDCT+量化后的 DCT 系数会存入 whole_image[], 我们可以直接读取。 */
+    cinfo.optimize_coding = TRUE;
+    cinfo.progressive_mode = FALSE;
+
+    for (int i = 0; i < 4; i++) {
+        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i])
+            memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i])
+            memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+    }
+    cinfo.restart_interval = dcinfo.restart_interval;
+
+    cinfo.num_components = 3;
+    cinfo.max_h_samp_factor = max_h;
+    cinfo.max_v_samp_factor = max_v;
+    cinfo.image_width = (JDIMENSION)y_w;
+    cinfo.image_height = (JDIMENSION)y_h;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_YCbCr;
+    cinfo.raw_data_in = TRUE;
+
+    for (int c = 0; c < 3; c++) {
+        cinfo.comp_info[c].h_samp_factor = h_samp[c];
+        cinfo.comp_info[c].v_samp_factor = v_samp[c];
+    }
+
+    jpeg_start_compress(&cinfo, TRUE);
+
+    int lines_per_mcu = max_v * DCTSIZE;
+    int y_row_stride = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
+    int cb_row_stride = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
+    int cb_samp = cinfo.comp_info[1].v_samp_factor;
+
+    /* 用 calloc 分配并清零, 确保最后一个 MCU 行中超出图像边界的像素为零 */
+    size_t y_buf_sz = (size_t)lines_per_mcu * y_row_stride;
+    size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
+    uint8_t *y_buf = calloc(y_buf_sz, 1);
+    uint8_t *cb_buf = calloc(cb_buf_sz, 1);
+    uint8_t *cr_buf = calloc(cb_buf_sz, 1);
+    JSAMPROW *y_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cb_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cr_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPARRAY scanlines[3] = { y_ptrs, cb_ptrs, cr_ptrs };
+
+    int y_row = 0, cb_row = 0;
+    while (cinfo.next_scanline < cinfo.image_height) {
+        for (int i = 0; i < lines_per_mcu; i++) {
+            y_ptrs[i] = y_buf + (size_t)i * y_row_stride;
+            cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
+            cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+        }
+        for (int i = 0; i < lines_per_mcu && y_row + i < y_h; i++) {
+            int row = y_row + i;
+            int copy_w = y_row_stride < y_w ? y_row_stride : y_w;
+            memcpy(y_ptrs[i], y + (size_t)row * y_w, copy_w);
+            if (copy_w < y_row_stride)
+                memset(y_ptrs[i] + copy_w, 0, y_row_stride - copy_w);
+        }
+        int cb_lines = cb_samp * DCTSIZE;
+        for (int i = 0; i < cb_lines && cb_row + i < cb_h; i++) {
+            int row = cb_row + i;
+            int copy_w = cb_row_stride < cb_w ? cb_row_stride : cb_w;
+            memcpy(cb_ptrs[i], cb + (size_t)row * cb_w, copy_w);
+            if (copy_w < cb_row_stride)
+                memset(cb_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
+            memcpy(cr_ptrs[i], cr + (size_t)row * cb_w, copy_w);
+            if (copy_w < cb_row_stride)
+                memset(cr_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
+        }
+        jpeg_write_raw_data(&cinfo, scanlines, lines_per_mcu);
+        y_row += lines_per_mcu;
+        cb_row += cb_samp * DCTSIZE;
+    }
+
+    /* 第3步: 直接从压缩器内部 whole_image[] 读取 DCT 系数
+     * 关键: 必须在 jpeg_finish_compress 之前读取! */
+    my_coef_controller_direct *coef_priv = (my_coef_controller_direct *)cinfo.coef;
+    jvirt_barray_ptr *whole_img = coef_priv->whole_image;
+
+    int bw[3], bh[3];
+    for (int c = 0; c < 3; c++) {
+        bw[c] = cinfo.comp_info[c].width_in_blocks;
+        bh[c] = cinfo.comp_info[c].height_in_blocks;
+    }
+
+    dct_coeff_t *sim_dct = dct_coeff_create(bw, bh);
+    if (!sim_dct) {
+        jpeg_destroy_compress(&cinfo);
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        free(y_buf); free(cb_buf); free(cr_buf);
+        free(y_ptrs); free(cb_ptrs); free(cr_ptrs);
+        g_free(enc_buf);
+        return -1;
+    }
+
+    for (int c = 0; c < 3; c++) {
+        JDIMENSION bpr = cinfo.comp_info[c].width_in_blocks;
+        for (int row = 0; row < bh[c]; row++) {
+            JBLOCKARRAY rbuf = cinfo.mem->access_virt_barray(
+                (j_common_ptr)&cinfo, whole_img[c], row, 1, FALSE);
+            for (int col = 0; col < (int)bpr; col++) {
+                int16_t *dst = &sim_dct->coeffs[c][((size_t)row * bpr + col) * 64];
+                memcpy(dst, rbuf[0][col], 64 * sizeof(JCOEF));
+            }
+        }
+    }
+
+    /* 系数已读取完毕, 不再需要 jpeg_finish_compress */
+    jpeg_destroy_compress(&cinfo);
+    jpeg_destroy_decompress(&dcinfo);
+    g_free(fake_jpeg);
+    free(y_buf); free(cb_buf); free(cr_buf);
+    free(y_ptrs); free(cb_ptrs); free(cr_ptrs);
+    g_free(enc_buf);
+
+    *dct_out = sim_dct;
+    return 0;
+}
+
+/* ============================================================
+ *  DCT → JPEG 编码
+ * ============================================================ */
+
+/* 暴露 jvirt_barray_control 结构 (libjpeg-turbo 私有结构) */
+struct jvirt_barray_control {
+    JBLOCKARRAY mem_buffer;
+    JDIMENSION rows_in_array;
+    JDIMENSION blocksperrow;
+    JDIMENSION maxaccess;
+    JDIMENSION rows_in_mem;
+    JDIMENSION rowsperchunk;
+    JDIMENSION cur_start_row;
+    JDIMENSION first_undef_row;
+    boolean pre_zero;
+    boolean dirty;
+    boolean b_s_open;
+    jvirt_barray_ptr next;
+};
+
+/**
+ * jpeg_encode_dct_to_mem - 将 DCT 系数编码为 JPEG 数据 (内存输出)
+ *
+ * 当 kept_bmps 为 NULL 时, 编码所有 DCT 块;
+ * 当 kept_bmps 不为 NULL 时, 只编码标记为保留的块。
+ */
+int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
+                          const uint8_t *jpeg_head, size_t jpeg_head_len,
+                          const uint8_t *kept_bmps[3],
+                          const int sg_cols_arr[3], const int sg_rows_arr[3],
+                          int grid_size, int include_header,
+                          uint8_t **out_data, size_t *out_len)
+{
+    if (!dct || !jpeg_head || jpeg_head_len == 0) {
+        fprintf(stderr, "[image_utils] jpeg_encode_dct_to_mem: 无 DCT 或 JPEG 头部\n");
+        return -1;
+    }
+
+    /* ---- 第1步: 用 jpeg_head 构造假 JPEG, 获取编码参数 ---- */
+    size_t fake_len = jpeg_head_len + 3;
+    uint8_t *fake_jpeg = g_malloc(fake_len);
+    if (!fake_jpeg) return -1;
+    memcpy(fake_jpeg, jpeg_head, jpeg_head_len);
+    fake_jpeg[jpeg_head_len] = 0x00;
+    fake_jpeg[jpeg_head_len + 1] = 0xFF;
+    fake_jpeg[jpeg_head_len + 2] = 0xD9;
+
+    struct jpeg_decompress_struct dcinfo;
+    struct jpeg_error_mgr djerr;
+    dcinfo.err = jpeg_std_error(&djerr);
+    jpeg_create_decompress(&dcinfo);
+    jpeg_mem_src(&dcinfo, fake_jpeg, fake_len);
+
+    if (jpeg_read_header(&dcinfo, TRUE) != JPEG_HEADER_OK) {
+        fprintf(stderr, "[image_utils] 假JPEG头部读取失败\n");
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    jvirt_barray_ptr *src_coef = jpeg_read_coefficients(&dcinfo);
+    if (!src_coef) {
+        fprintf(stderr, "[image_utils] 读取假JPEG系数引用失败\n");
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    /* ---- 第2步: 解析采样因子 ---- */
+    int max_h = dcinfo.max_h_samp_factor;
+    int max_v = dcinfo.max_v_samp_factor;
+    int h_samp[3], v_samp[3];
+    for (int c = 0; c < 3; c++) {
+        h_samp[c] = dcinfo.comp_info[c].h_samp_factor;
+        v_samp[c] = dcinfo.comp_info[c].v_samp_factor;
+    }
+
+    /* ---- 第3步: 创建压缩对象并复制参数 ---- */
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+
+    uint8_t *outbuf = NULL;
+    unsigned long outbuf_size = 0;
+    jpeg_mem_dest(&cinfo, &outbuf, &outbuf_size);
+
+    jpeg_copy_critical_parameters(&dcinfo, &cinfo);
+
+    /* 如果 base 是渐进式 JPEG, copy_critical_parameters 会复制 progressive_mode,
+     * 导致 jpeg_finish_compress 死循环, 必须禁用 */
+    cinfo.progressive_mode = FALSE;
+
+    for (int i = 0; i < 4; i++) {
+        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i])
+            memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i])
+            memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+    }
+    cinfo.restart_interval = dcinfo.restart_interval;
+
+    /* ---- 第4步: 修正压缩器参数匹配 dct ---- */
+    cinfo.num_components = 3;
+    cinfo.max_h_samp_factor = max_h;
+    cinfo.max_v_samp_factor = max_v;
+    cinfo.image_width = (JDIMENSION)(dct->blocks_w[0] * DCTSIZE);
+    cinfo.image_height = (JDIMENSION)(dct->blocks_h[0] * DCTSIZE);
+
+    for (int c = 0; c < 3; c++) {
+        cinfo.comp_info[c].h_samp_factor = h_samp[c];
+        cinfo.comp_info[c].v_samp_factor = v_samp[c];
+    }
+
+    /* ---- 第5步: 构造伪 jvirt_barray_control 数组 ---- */
+    jvirt_barray_ptr coe[3] = {NULL, NULL, NULL};
+    JBLOCKROW data_bufs[3] = {NULL, NULL, NULL};
+    JBLOCKROW *jbrow_ptrs[3] = {NULL, NULL, NULL};
+
+    for (int c = 0; c < 3; c++) {
+        JDIMENSION bw = (JDIMENSION)dct->blocks_w[c];
+        JDIMENSION bh = (JDIMENSION)dct->blocks_h[c];
+
+        JDIMENSION padded_bw = bw;
+        JDIMENSION padded_bh = bh;
+        int h_samp_c = h_samp[c];
+        if (padded_bw % (JDIMENSION)h_samp_c != 0)
+            padded_bw += (JDIMENSION)h_samp_c - padded_bw % (JDIMENSION)h_samp_c;
+        if (padded_bh % (JDIMENSION)max_v != 0)
+            padded_bh += (JDIMENSION)max_v - padded_bh % (JDIMENSION)max_v;
+
+        size_t total_blocks = (size_t)padded_bh * padded_bw;
+        JBLOCKROW data_buf = (JBLOCKROW)g_malloc0(total_blocks * sizeof(JBLOCK));
+        if (!data_buf) goto encode_fail;
+        data_bufs[c] = data_buf;
+
+        /* 拷贝 DCT 系数到平坦缓冲区 */
+        if (!kept_bmps) {
+            /* 编码所有块 (restore.c 模式) */
+            for (JDIMENSION row = 0; row < bh; row++) {
+                for (JDIMENSION col = 0; col < bw; col++) {
+                    const int16_t *src = &dct->coeffs[c][((size_t)row * bw + col) * 64];
+                    memcpy(data_buf[(size_t)row * padded_bw + col], src, 64 * sizeof(JCOEF));
+                }
+            }
+        } else {
+            /* 只编码标记的块 (pipe_compress.c 模式) */
+            int sg_cols = sg_cols_arr[c];
+            int sg_rows = sg_rows_arr[c];
+            int blocks_per_sg = grid_size / DCTSIZE;
+
+            for (int sgy = 0; sgy < sg_rows; sgy++) {
+                for (int sgx = 0; sgx < sg_cols; sgx++) {
+                    int sg_idx = sgy * sg_cols + sgx;
+                    int byte_idx = sg_idx / 8;
+                    int bit_idx = sg_idx % 8;
+                    if (!(kept_bmps[c][byte_idx] & (1 << bit_idx)))
+                        continue;
+
+                    int bx0 = sgx * blocks_per_sg;
+                    int by0 = sgy * blocks_per_sg;
+                    int bx1 = bx0 + blocks_per_sg;
+                    int by1 = by0 + blocks_per_sg;
+                    if (bx1 > (int)bw) bx1 = (int)bw;
+                    if (by1 > (int)bh) by1 = (int)bh;
+
+                    for (int by = by0; by < by1; by++) {
+                        for (int bx = bx0; bx < bx1; bx++) {
+                            const int16_t *src = &dct->coeffs[c][((size_t)by * bw + bx) * 64];
+                            memcpy(data_buf[(size_t)by * padded_bw + bx], src, 64 * sizeof(JCOEF));
+                        }
+                    }
+                }
+            }
+        }
+
+        JBLOCKROW *jbrow = (JBLOCKROW *)g_malloc(padded_bh * sizeof(JBLOCKROW));
+        if (!jbrow) goto encode_fail;
+        jbrow_ptrs[c] = jbrow;
+        for (JDIMENSION row = 0; row < padded_bh; row++)
+            jbrow[row] = &data_buf[(size_t)row * padded_bw];
+
+        coe[c] = (jvirt_barray_ptr)g_malloc0(sizeof(struct jvirt_barray_control));
+        if (!coe[c]) goto encode_fail;
+
+        coe[c]->mem_buffer      = (JBLOCKARRAY)jbrow;
+        coe[c]->blocksperrow    = padded_bw;
+        coe[c]->rows_in_array   = padded_bh;
+        coe[c]->maxaccess       = max_v;
+        coe[c]->rows_in_mem     = padded_bh;
+        coe[c]->rowsperchunk    = padded_bh;
+        coe[c]->first_undef_row = padded_bh;
+        coe[c]->pre_zero        = 1;
+        coe[c]->dirty           = 0;
+    }
+
+    coe[2]->next = coe[1];
+    coe[1]->next = coe[0];
+    coe[0]->next = NULL;
+
+    /* ---- 第6步: 编码 JPEG ---- */
+    jpeg_write_coefficients(&cinfo, coe);
+    jpeg_finish_compress(&cinfo);
+
+    jpeg_destroy_compress(&cinfo);
+    /* jpeg_copy_critical_parameters 共享了 dcinfo 的内部 barray,
+     * 不能调用 jpeg_finish_decompress, 直接 destroy */
+    jpeg_destroy_decompress(&dcinfo);
+    g_free(fake_jpeg);
+
+    /* 根据 include_header 参数决定是否包含头部 */
+    if (include_header) {
+        *out_data = outbuf;
+        *out_len = (size_t)outbuf_size;
+    } else {
+        /* 只返回扫描数据 (SOS 标记之后的数据) */
+        extern size_t check_jpeg_header(const uint8_t *jpeg_data, size_t jpeg_len, uint8_t marker);
+        size_t scan_start = check_jpeg_header(outbuf, (size_t)outbuf_size, 0xDA);
+        if (scan_start == 0) {
+            fprintf(stderr, "[image_utils] 编码输出中未找到 SOS 标记\n");
+            g_free(outbuf);
+            goto encode_fail;
+        }
+        size_t scan_len = (size_t)outbuf_size - scan_start;
+        uint8_t *scan_only = g_malloc(scan_len);
+        if (!scan_only) {
+            g_free(outbuf);
+            goto encode_fail;
+        }
+        memcpy(scan_only, outbuf + scan_start, scan_len);
+        g_free(outbuf);
+        *out_data = scan_only;
+        *out_len = scan_len;
+    }
+
+    for (int c = 0; c < 3; c++) {
+        g_free(coe[c]);
+        g_free(jbrow_ptrs[c]);
+        g_free(data_bufs[c]);
+    }
+    return 0;
+
+encode_fail:
+    for (int c = 0; c < 3; c++) {
+        g_free(coe[c]);
+        g_free(jbrow_ptrs[c]);
+        g_free(data_bufs[c]);
+    }
+    jpeg_destroy_compress(&cinfo);
+    jpeg_finish_decompress(&dcinfo);
+    jpeg_destroy_decompress(&dcinfo);
+    g_free(fake_jpeg);
+    g_free(outbuf);
+    return -1;
+}
+
+/**
+ * jpeg_pixels_roundtrip - 像素经 DCT 量化往返变换
+ *
+ * 像素 → FDCT → 量化 → 反量化 → IDCT → 像素
+ * 经历与 JPEG 压缩/解压相同的量化损失, 但不经过熵编码。
+ * 实现: pixels → jpeg_encode_pixels_to_dct_direct → DCT → jpeg_encode_dct_to_mem → JPEG → jpeg_decode_to_pixels → pixels
+ */
+int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
+                           int y_w, int y_h, int cb_w, int cb_h,
+                           const uint8_t *jpeg_head, size_t jpeg_head_len,
+                           image_t **fitted_img_out)
+{
+    if (!y || !cb || !cr || !jpeg_head || jpeg_head_len == 0 || !fitted_img_out)
+        return -1;
+
+    /* 第1步: 像素 → DCT */
+    dct_coeff_t *dct = NULL;
+    int ret = jpeg_encode_pixels_to_dct_direct(y, cb, cr, y_w, y_h, cb_w, cb_h,
+                                                jpeg_head, jpeg_head_len, &dct);
+    if (ret != 0 || !dct) {
+        fprintf(stderr, "[image_utils:roundtrip] 像素→DCT编码失败\n");
+        return -1;
+    }
+
+    /* 第2步: DCT → JPEG 数据 (编码所有块) */
+    uint8_t *jpeg_data = NULL;
+    size_t jpeg_data_len = 0;
+    int dummy_cols[3] = {0}, dummy_rows[3] = {0};
+    ret = jpeg_encode_dct_to_mem(dct, jpeg_head, jpeg_head_len,
+                                  NULL, dummy_cols, dummy_rows, 0, 1, /* include_header=1 */
+                                  &jpeg_data, &jpeg_data_len);
+    dct_coeff_destroy(dct);
+    if (ret != 0 || !jpeg_data) {
+        fprintf(stderr, "[image_utils:roundtrip] DCT→JPEG编码失败\n");
+        return -1;
+    }
+
+    /* 第3步: JPEG 数据 → 像素 */
+    image_t *fitted_img = NULL;
+    ret = jpeg_decode_to_pixels(jpeg_data, jpeg_data_len, &fitted_img);
+    g_free(jpeg_data);
+    if (ret != 0 || !fitted_img) {
+        fprintf(stderr, "[image_utils:roundtrip] JPEG→像素解码失败\n");
+        return -1;
+    }
+
+    *fitted_img_out = fitted_img;
+    return 0;
+}

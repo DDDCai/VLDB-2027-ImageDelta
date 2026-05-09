@@ -1,0 +1,359 @@
+#ifndef IMAGE_DEDUP_H
+#define IMAGE_DEDUP_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <glib.h>
+
+/* 项目根目录 (编译时由 Makefile -D 传入) */
+#ifndef PROJECT_ROOT_DIR
+#define PROJECT_ROOT_DIR "."
+#endif
+
+/* 调试打印开关 */
+#ifndef DEBUG_PRINTF
+#define DEBUG_PRINTF 1
+#endif
+
+/* ============================================================
+ *  通用类型与常量定义
+ * ============================================================ */
+
+#define MAX_PATH_LEN      512
+#define FEATURE_DIM       8       /* 特征向量维度 (8 字节 = 64-bit hash) */
+#define NUM_FEATURES      8       /* 每张图提取的特征个数 */
+#define PIPE_QUEUE_LIMIT  16      /* 管道间队列最大深度 */
+
+/* g_item_table 内存上限 */
+#ifndef ITEM_TABLE_MAX_MEMORY
+#define ITEM_TABLE_MAX_MEMORY  (32ULL * 1024 * 1024 * 1024)
+#endif
+
+/* 运行模式 */
+typedef enum {
+    MODE_COMPRESS = 0,
+    MODE_RESTORE  = 1
+} run_mode_t;
+
+/* cmp 文件格式常量 */
+#define CMP_MAGIC       "IDED"
+#define CMP_MAGIC_LEN   4
+#define CMP_VERSION     7          /* v7: 新项目格式, 统一 diff_t */
+
+/* cmp flags 位掩码 */
+#define CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED  0x0001
+
+/* ============================================================
+ *  总方法开关 (替代原来的 FEATURE_METHOD / DIFF_METHOD / COMPRESS_METHOD)
+ *
+ *  每个总方法自动确定 feature / diff / compress 的具体实现。
+ *  新增方法只需在 method_table 中注册即可。
+ * ============================================================ */
+
+/* 方法 ID 定义 */
+#define METHOD_PIXEL_SUB         0   /* 像素减法 + zstd */
+#define METHOD_DCT_XOR           1   /* DCT域XOR + zstd */
+#define METHOD_PIXEL_ENTROPY     2   /* 选择性像素(熵值判定) + zstd */
+#define METHOD_IMDEDUP           3   /* DCT块去重 + zstd */
+#define METHOD_PIXEL_SUB_PNG     4   /* 像素减法 + PNG_pred+zstd */
+
+#ifndef METHOD
+#define METHOD  METHOD_PIXEL_ENTROPY
+#endif
+
+/* ============================================================
+ *  方法注册表 (函数指针类型)
+ * ============================================================ */
+
+/* 前向声明 */
+typedef struct pipe_item_s pipe_item_t;
+typedef struct image_s image_t;
+typedef struct dct_coeff_s dct_coeff_t;
+typedef struct feature_s feature_t;
+
+/* ---- Feature 函数指针 ---- */
+typedef int  (*feature_init_fn)(void);
+typedef void (*feature_cleanup_fn)(void);
+typedef int  (*feature_process_fn)(pipe_item_t *item);
+
+/* ---- Diff 函数指针 ---- */
+typedef int  (*diff_init_fn)(void);
+typedef void (*diff_cleanup_fn)(void);
+typedef int  (*diff_process_fn)(pipe_item_t *item);
+
+/* ---- Compress 函数指针 ---- */
+typedef int  (*compress_init_fn)(void);
+typedef void (*compress_cleanup_fn)(void);
+typedef int  (*compress_process_fn)(pipe_item_t *item);
+
+/* ---- Restore 函数指针 ---- */
+typedef int  (*restore_fn)(const char *output_path, const void *cmp_data,
+                           const dct_coeff_t *base_dct,
+                           const int cur_bw[3], const int cur_bh[3]);
+
+/* 方法描述结构 */
+typedef struct {
+    int              method_id;        /* METHOD_xxx */
+    const char      *name;             /* 方法名称字符串 */
+    const char      *description;      /* 方法描述 */
+
+    /* Feature 子方法 */
+    feature_init_fn     feat_init;
+    feature_cleanup_fn  feat_cleanup;
+    feature_process_fn  feat_process;
+    int                 need_pixel_decode;  /* feature 是否需要像素数据 */
+
+    /* Diff 子方法 */
+    diff_init_fn        diff_init;
+    diff_cleanup_fn     diff_cleanup;
+    diff_process_fn     diff_process;
+    int                 diff_need_pixel;    /* diff 是否需要像素数据 */
+    int                 diff_need_dct;      /* diff 是否需要 DCT 数据 */
+
+    /* Compress 子方法 */
+    compress_init_fn    comp_init;
+    compress_cleanup_fn comp_cleanup;
+    compress_process_fn comp_process;
+
+    /* Restore 子方法 */
+    restore_fn          restore;
+
+    /* 压缩器 ID (写入 cmp 文件, 用于恢复时选择解压算法) */
+    int                 compress_method_id;
+} method_desc_t;
+
+/* 获取当前方法描述 (由 method_registry.c 提供) */
+const method_desc_t *method_get_current(void);
+
+/* 根据 method_id 获取方法描述 */
+const method_desc_t *method_get_by_id(int method_id);
+
+/* ============================================================
+ *  调试打印宏
+ * ============================================================ */
+
+#if DEBUG_PRINTF
+#define DPRINTF(...) do { printf(__VA_ARGS__); } while(0)
+#else
+#define DPRINTF(...) do { ((void)0); } while(0)
+#endif
+
+#include "common/exp_stats.h"
+
+/* ============================================================
+ *  数据结构定义
+ * ============================================================ */
+
+/* JPEG 图像数据结构 (YCbCr 4:2:0 平面格式) */
+struct image_s {
+    uint8_t *data;          /* YCbCr 像素数据, 三平面连续存储:
+                               Y  [height * width]
+                               Cb [chroma_height * chroma_width]
+                               Cr [chroma_height * chroma_width] */
+    int      width;
+    int      height;
+    int      chroma_width;
+    int      chroma_height;
+};
+
+/* DCT 系数数据结构 */
+struct dct_coeff_s {
+    int16_t *coeffs[3];    /* [comp][block_row * blocks_per_row * 64 + block_col * 64] */
+    int      blocks_w[3];
+    int      blocks_h[3];
+};
+
+/* 特征向量 */
+struct feature_s {
+    uint8_t vector[FEATURE_DIM];
+};
+
+/* ---- 统一的 diff_t (不再条件编译) ---- */
+typedef struct {
+    /* 通用差量数据 (像素域 / DCT域 / 选择性像素 均使用) */
+    uint8_t *y_diff;        /* Y 分量差量数据 */
+    size_t   y_diff_len;
+    uint8_t *cb_diff;       /* Cb 分量差量数据 */
+    size_t   cb_diff_len;
+    uint8_t *cr_diff;       /* Cr 分量差量数据 */
+    size_t   cr_diff_len;
+
+    /* 选择性差量额外数据 (PIXEL_SELECTIVE / PIXEL_ENTROPY 使用,
+     * 其他方法这些字段为 NULL/0) */
+    uint8_t *kept_bitmap;   /* 位图: 1=该子图保留DCT块, 0=差量 */
+    size_t   kept_bitmap_len;
+    uint8_t *kept_jpeg;     /* 保留区域DCT块的JPEG编码数据 */
+    size_t   kept_jpeg_len;
+    int      sg_cols[3];    /* 各分量子图列数 */
+    int      sg_rows[3];    /* 各分量子图行数 */
+    int      grid_size;     /* 子图边长 (像素) */
+    int      kept_count;    /* 保留子图总数 */
+
+    /* DCT残差: 像素差量区域的 原始DCT XOR 模拟DCT (保留区域填0)
+     * 用于实现无损恢复 (PIXEL_SELECTIVE / PIXEL_ENTROPY 使用,
+     * 其他方法这些字段为 NULL/0) */
+    int16_t *y_dct_res;
+    size_t   y_dct_res_len;
+    int16_t *cb_dct_res;
+    size_t   cb_dct_res_len;
+    int16_t *cr_dct_res;
+    size_t   cr_dct_res_len;
+
+    /* IMDEDUP 额外数据 (其他方法这些字段为 NULL/0) */
+    uint8_t *commands;       /* 指令流数据 */
+    size_t   commands_len;
+    uint8_t *unique_bitmap;  /* 位图: 1=该块是unique */
+    size_t   unique_bitmap_len;
+    uint8_t *unique_jpeg;    /* 非重复DCT块的JPEG编码 */
+    size_t   unique_jpeg_len;
+
+    /* 裁剪偏移 */
+    int16_t  offset_x;
+    int16_t  offset_y;
+    uint16_t flags;          /* CMP_FLAG_xxx 位掩码 */
+
+    /* 压缩后数据 */
+    uint8_t *compressed;
+    size_t   compressed_len;
+} diff_t;
+
+/* 管道中传递的条目 */
+struct pipe_item_s {
+    char      filepath[MAX_PATH_LEN];
+    uint8_t  *raw_data;
+    size_t    raw_size;
+    image_t  *image;
+    dct_coeff_t *dct;
+    feature_t features[NUM_FEATURES];
+    int16_t   feat_x[NUM_FEATURES];
+    int16_t   feat_y[NUM_FEATURES];
+    char      match_filepath[MAX_PATH_LEN];
+    diff_t    diff;
+    char      output_path[MAX_PATH_LEN];
+    const char *output_dir;
+    uint8_t  *jpeg_head;
+    size_t    jpeg_head_len;
+    size_t    orig_jpg_size;
+    gint64    last_access;
+    gint      ref_count;
+};
+
+/* ============================================================
+ *  Pipeline 框架
+ * ============================================================ */
+
+typedef int (*pipe_func_t)(pipe_item_t *item);
+
+typedef struct {
+    const char  *name;
+    pipe_func_t  process;
+} pipe_stage_t;
+
+typedef struct {
+    pipe_stage_t *stages;
+    int           count;
+    const char   *input_dir;
+    const char   *output_dir;
+    GAsyncQueue  **queues;
+    GThread      **threads;
+    gboolean      error_flag;
+} pipeline_t;
+
+pipe_item_t *pipe_item_create(void);
+void pipe_item_destroy(pipe_item_t *item);
+pipeline_t *pipeline_create(const char *input_dir, const char *output_dir);
+int pipeline_run(pipeline_t *pl);
+void pipeline_destroy(pipeline_t *pl);
+
+/* ============================================================
+ *  Pipe 阶段函数声明
+ * ============================================================ */
+
+/* Pipe 1: read */
+int pipe_read_process(pipe_item_t *item);
+int pipe_read_init(const char *input_dir);
+void pipe_read_cleanup(void);
+
+/* Pipe 2: decode */
+int pipe_decode_process(pipe_item_t *item);
+int pipe_decode_init(void);
+void pipe_decode_cleanup(void);
+
+/* Pipe 3: feature (通过方法注册表分发) */
+int pipe_feature_process(pipe_item_t *item);
+int pipe_feature_init(void);
+void pipe_feature_cleanup(void);
+
+/* Pipe 4: search */
+int pipe_search_process(pipe_item_t *item);
+int pipe_search_init(void);
+void pipe_search_cleanup(void);
+pipe_item_t *pipe_search_get_item(const char *filepath);
+void pipe_search_put_item(pipe_item_t *item);
+
+/* Pipe 5: diff (通过方法注册表分发) */
+int pipe_diff_process(pipe_item_t *item);
+int pipe_diff_init(void);
+void pipe_diff_cleanup(void);
+
+/* Pipe 6: compress (通过方法注册表分发) */
+int pipe_compress_process(pipe_item_t *item);
+int pipe_compress_init(void);
+void pipe_compress_cleanup(void);
+
+/* Pipe 7: write */
+int pipe_write_process(pipe_item_t *item, const char *output_dir);
+int pipe_write_init(void);
+void pipe_write_cleanup(void);
+
+/* ============================================================
+ *  辅助工具
+ * ============================================================ */
+
+image_t *image_create(int width, int height, int chroma_width, int chroma_height);
+void image_destroy(image_t *img);
+dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3]);
+void dct_coeff_destroy(dct_coeff_t *dct);
+gboolean feature_equal(const feature_t *a, const feature_t *b);
+guint feature_hash(const feature_t *f);
+int ensure_dir_exists(const char *dir_path);
+const char *get_filename_from_path(const char *path);
+
+/* ============================================================
+ *  恢复模式
+ * ============================================================ */
+
+int restore_run(const char *input_dir, const char *output_dir);
+
+/* cmp 数据解析结构 (统一, 供恢复模式使用) */
+typedef struct {
+    uint16_t version;
+    uint16_t diff_method;       /* 原始 METHOD ID, 用于分发恢复函数 */
+    uint16_t compress_method;
+    char     base_path[MAX_PATH_LEN];
+    uint8_t *jpeg_head;
+    size_t   jpeg_head_len;
+    int      cur_blocks_w[3];
+    int      cur_blocks_h[3];
+    int16_t  offset_x;
+    int16_t  offset_y;
+    uint16_t flags;
+    /* 通用差量压缩数据 */
+    uint8_t *y_comp;      size_t y_comp_len;
+    uint8_t *cb_comp;     size_t cb_comp_len;
+    uint8_t *cr_comp;     size_t cr_comp_len;
+    /* 选择性差量额外数据 */
+    uint8_t *kept_bitmap;  size_t kept_bitmap_len;
+    uint8_t *kept_jpeg;    size_t kept_jpeg_len;
+    uint8_t *y_dct_res_comp;   size_t y_dct_res_comp_len;
+    uint8_t *cb_dct_res_comp;  size_t cb_dct_res_comp_len;
+    uint8_t *cr_dct_res_comp;  size_t cr_dct_res_comp_len;
+    /* IMDEDUP 额外数据 */
+    uint8_t *cmds_comp;    size_t cmds_comp_len;
+    uint8_t *unique_jpeg_data; size_t unique_jpeg_len;
+} cmp_data_t;
+
+int  cmp_parse(const char *cmp_path, cmp_data_t *cmp);
+void cmp_data_free(cmp_data_t *cmp);
+
+#endif /* IMAGE_DEDUP_H */

@@ -1,0 +1,482 @@
+/**
+ * restore_common.c - 恢复模式公共函数
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <jpeglib.h>
+#include "../include/image_dedup.h"
+#include "common/image_utils.h"
+#include "restore_common.h"
+
+/* ============================================================
+ *  常量定义
+ * ============================================================ */
+
+/* 使用 image_dedup.h 中定义的常量 */
+#define CMP_MAGIC_LEN 4
+/* CMP_MAGIC 和 CMP_VERSION 已在 image_dedup.h 中定义 */
+
+/* ============================================================
+ *  辅助函数
+ * ============================================================ */
+
+static inline uint16_t read_u16(const uint8_t *p)
+{
+    return ((uint16_t)p[1] << 8) | p[0];
+}
+
+static inline uint32_t read_u32(const uint8_t *p)
+{
+    return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[1] << 8) | p[0];
+}
+
+/* ============================================================
+ *  cmp_data 解析与释放
+ * ============================================================ */
+
+/* 内部解析函数: 从内存中解析 cmp_data */
+static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *cmp);
+
+int cmp_parse(const char *cmp_path, cmp_data_t *cmp)
+{
+    FILE *fp = fopen(cmp_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "[restore] 无法打开 cmp 文件: %s\n", cmp_path);
+        return -1;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    size_t file_size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+
+    if (file_size > 100 * 1024 * 1024) {  /* 100MB 限制 */
+        fprintf(stderr, "[restore] cmp 文件过大: %zu bytes\n", file_size);
+        fclose(fp);
+        return -1;
+    }
+
+    uint8_t *data = g_malloc(file_size);
+    if (!data) {
+        fclose(fp);
+        return -1;
+    }
+
+    size_t nread = fread(data, 1, file_size, fp);
+    fclose(fp);
+
+    if (nread != file_size) {
+        fprintf(stderr, "[restore] 读取 cmp 文件不完整\n");
+        g_free(data);
+        return -1;
+    }
+
+    /* 调用内部解析函数 */
+    int ret = cmp_parse_internal(data, file_size, cmp);
+    g_free(data);
+    return ret;
+}
+
+/* 内部解析函数: 从内存中解析 cmp_data */
+static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *cmp)
+{
+    memset(cmp, 0, sizeof(*cmp));
+
+    size_t offset = 0;
+
+    /* 魔数 */
+    if (data_len < CMP_MAGIC_LEN || memcmp(data, CMP_MAGIC, CMP_MAGIC_LEN) != 0) {
+        fprintf(stderr, "[restore] 无效的 cmp 文件 (魔数不匹配)\n");
+        return -1;
+    }
+    offset += CMP_MAGIC_LEN;
+
+    /* 版本 */
+    if (offset + 2 > data_len) return -1;
+    cmp->version = read_u16(data + offset);
+    offset += 2;
+
+    if (cmp->version < 5 || cmp->version > CMP_VERSION) {
+        fprintf(stderr, "[restore] 不支持的 cmp 版本: %u (支持 5~%d)\n", cmp->version, CMP_VERSION);
+        return -1;
+    }
+
+    /* diff_method */
+    if (offset + 2 > data_len) return -1;
+    cmp->diff_method = read_u16(data + offset);
+    offset += 2;
+
+    /* compress_method */
+    if (offset + 2 > data_len) return -1;
+    cmp->compress_method = read_u16(data + offset);
+    offset += 2;
+
+    /* base 路径 */
+    if (offset + 4 > data_len) return -1;
+    uint32_t base_path_len = read_u32(data + offset);
+    offset += 4;
+
+    if (base_path_len >= MAX_PATH_LEN || offset + base_path_len > data_len) return -1;
+    memcpy(cmp->base_path, data + offset, base_path_len);
+    cmp->base_path[base_path_len] = '\0';
+    offset += base_path_len;
+
+    /* JPEG 头部 */
+    if (offset + 4 > data_len) return -1;
+    cmp->jpeg_head_len = read_u32(data + offset);
+    offset += 4;
+
+    if (cmp->jpeg_head_len > 0) {
+        if (offset + cmp->jpeg_head_len > data_len) return -1;
+        cmp->jpeg_head = g_malloc(cmp->jpeg_head_len);
+        if (!cmp->jpeg_head) return -1;
+        memcpy(cmp->jpeg_head, data + offset, cmp->jpeg_head_len);
+        offset += cmp->jpeg_head_len;
+    }
+
+    /* cur 块结构 (v2) */
+    if (offset + 12 > data_len) return -1;
+    for (int c = 0; c < 3; c++)
+        cmp->cur_blocks_w[c] = (int)read_u16(data + offset + c * 2);
+    offset += 6;
+    for (int c = 0; c < 3; c++)
+        cmp->cur_blocks_h[c] = (int)read_u16(data + offset + c * 2);
+    offset += 6;
+
+    /* 裁剪偏移 (v5+) - v7 格式始终写入 */
+    if (cmp->diff_method != METHOD_IMDEDUP) {
+        if (offset + 4 > data_len) return -1;
+        cmp->offset_x = (int16_t)read_u16(data + offset);
+        offset += 2;
+        cmp->offset_y = (int16_t)read_u16(data + offset);
+        offset += 2;
+
+        /* flags (v6+) */
+        if (cmp->version >= 6) {
+            if (offset + 2 > data_len) return -1;
+            cmp->flags = read_u16(data + offset);
+            offset += 2;
+        }
+    }
+
+    /* Y/Cb/Cr 压缩数据 (IMDEDUP 不包含这些, 使用指令流+unique_jpeg替代) */
+    if (cmp->diff_method != METHOD_IMDEDUP) {
+        /* Y 压缩数据 */
+        if (offset + 4 > data_len) return -1;
+        cmp->y_comp_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->y_comp_len > 0) {
+            if (offset + cmp->y_comp_len > data_len) return -1;
+            cmp->y_comp = g_malloc(cmp->y_comp_len);
+            if (!cmp->y_comp) return -1;
+            memcpy(cmp->y_comp, data + offset, cmp->y_comp_len);
+            offset += cmp->y_comp_len;
+        }
+
+        /* Cb 压缩数据 */
+        if (offset + 4 > data_len) return -1;
+        cmp->cb_comp_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->cb_comp_len > 0) {
+            if (offset + cmp->cb_comp_len > data_len) return -1;
+            cmp->cb_comp = g_malloc(cmp->cb_comp_len);
+            if (!cmp->cb_comp) return -1;
+            memcpy(cmp->cb_comp, data + offset, cmp->cb_comp_len);
+            offset += cmp->cb_comp_len;
+        }
+
+        /* Cr 压缩数据 */
+        if (offset + 4 > data_len) return -1;
+        cmp->cr_comp_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->cr_comp_len > 0) {
+            if (offset + cmp->cr_comp_len > data_len) return -1;
+            cmp->cr_comp = g_malloc(cmp->cr_comp_len);
+            if (!cmp->cr_comp) return -1;
+            memcpy(cmp->cr_comp, data + offset, cmp->cr_comp_len);
+            offset += cmp->cr_comp_len;
+        }
+    }
+
+    /* PIXEL_SELECTIVE / PIXEL_ENTROPY 额外数据 */
+    if (cmp->diff_method == METHOD_PIXEL_ENTROPY) {
+        /* kept_bitmap */
+        if (offset + 4 > data_len) return -1;
+        cmp->kept_bitmap_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->kept_bitmap_len > 0) {
+            if (offset + cmp->kept_bitmap_len > data_len) return -1;
+            cmp->kept_bitmap = g_malloc(cmp->kept_bitmap_len);
+            if (!cmp->kept_bitmap) return -1;
+            memcpy(cmp->kept_bitmap, data + offset, cmp->kept_bitmap_len);
+            offset += cmp->kept_bitmap_len;
+        }
+
+        /* kept_jpeg */
+        if (offset + 4 > data_len) return -1;
+        cmp->kept_jpeg_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->kept_jpeg_len > 0) {
+            if (offset + cmp->kept_jpeg_len > data_len) return -1;
+            cmp->kept_jpeg = g_malloc(cmp->kept_jpeg_len);
+            if (!cmp->kept_jpeg) return -1;
+            memcpy(cmp->kept_jpeg, data + offset, cmp->kept_jpeg_len);
+            offset += cmp->kept_jpeg_len;
+        }
+
+        /* y_dct_res (压缩后) */
+        if (offset + 4 > data_len) return -1;
+        cmp->y_dct_res_comp_len = read_u32(data + offset);
+        offset += 4;
+        if (cmp->y_dct_res_comp_len > 0) {
+            if (offset + cmp->y_dct_res_comp_len > data_len) return -1;
+            cmp->y_dct_res_comp = g_malloc(cmp->y_dct_res_comp_len);
+            if (!cmp->y_dct_res_comp) return -1;
+            memcpy(cmp->y_dct_res_comp, data + offset, cmp->y_dct_res_comp_len);
+            offset += cmp->y_dct_res_comp_len;
+        }
+
+        /* cb_dct_res (压缩后) */
+        if (offset + 4 > data_len) return -1;
+        cmp->cb_dct_res_comp_len = read_u32(data + offset);
+        offset += 4;
+        if (cmp->cb_dct_res_comp_len > 0) {
+            if (offset + cmp->cb_dct_res_comp_len > data_len) return -1;
+            cmp->cb_dct_res_comp = g_malloc(cmp->cb_dct_res_comp_len);
+            if (!cmp->cb_dct_res_comp) return -1;
+            memcpy(cmp->cb_dct_res_comp, data + offset, cmp->cb_dct_res_comp_len);
+            offset += cmp->cb_dct_res_comp_len;
+        }
+
+        /* cr_dct_res (压缩后) */
+        if (offset + 4 > data_len) return -1;
+        cmp->cr_dct_res_comp_len = read_u32(data + offset);
+        offset += 4;
+        if (cmp->cr_dct_res_comp_len > 0) {
+            if (offset + cmp->cr_dct_res_comp_len > data_len) return -1;
+            cmp->cr_dct_res_comp = g_malloc(cmp->cr_dct_res_comp_len);
+            if (!cmp->cr_dct_res_comp) return -1;
+            memcpy(cmp->cr_dct_res_comp, data + offset, cmp->cr_dct_res_comp_len);
+            offset += cmp->cr_dct_res_comp_len;
+        }
+    }
+
+    /* IMDEDUP 额外数据 */
+    if (cmp->diff_method == METHOD_IMDEDUP) {
+        /* cmds_comp (压缩后的指令流) */
+        if (offset + 4 > data_len) return -1;
+        cmp->cmds_comp_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->cmds_comp_len > 0) {
+            if (offset + cmp->cmds_comp_len > data_len) return -1;
+            cmp->cmds_comp = g_malloc(cmp->cmds_comp_len);
+            if (!cmp->cmds_comp) return -1;
+            memcpy(cmp->cmds_comp, data + offset, cmp->cmds_comp_len);
+            offset += cmp->cmds_comp_len;
+        }
+
+        /* unique_jpeg (非重复DCT块的JPEG编码) */
+        if (offset + 4 > data_len) return -1;
+        cmp->unique_jpeg_len = read_u32(data + offset);
+        offset += 4;
+
+        if (cmp->unique_jpeg_len > 0) {
+            if (offset + cmp->unique_jpeg_len > data_len) return -1;
+            cmp->unique_jpeg_data = g_malloc(cmp->unique_jpeg_len);
+            if (!cmp->unique_jpeg_data) return -1;
+            memcpy(cmp->unique_jpeg_data, data + offset, cmp->unique_jpeg_len);
+            offset += cmp->unique_jpeg_len;
+        }
+    }
+
+    return 0;
+}
+
+void cmp_data_free(cmp_data_t *cmp)
+{
+    if (!cmp) return;
+    g_free(cmp->jpeg_head);
+    g_free(cmp->y_comp);
+    g_free(cmp->cb_comp);
+    g_free(cmp->cr_comp);
+    g_free(cmp->kept_bitmap);
+    g_free(cmp->kept_jpeg);
+    g_free(cmp->y_dct_res_comp);
+    g_free(cmp->cb_dct_res_comp);
+    g_free(cmp->cr_dct_res_comp);
+    g_free(cmp->cmds_comp);
+    g_free(cmp->unique_jpeg_data);
+}
+
+/* ============================================================
+ *  JPEG 头部工具函数
+ * ============================================================ */
+
+size_t check_jpeg_header(const uint8_t *data, size_t data_len, uint8_t marker)
+{
+    if (data_len < 4 || data[0] != 0xFF || data[1] != 0xD8)
+        return 0;
+
+    size_t pos = 2;
+    while (pos + 1 < data_len) {
+        if (data[pos] != 0xFF) {
+            pos++;
+            continue;
+        }
+        uint8_t m = data[pos + 1];
+        /* 跳过填充字节 */
+        if (m == 0xFF) { pos++; continue; }
+        /* RST 标记无长度 */
+        if (m >= 0xD0 && m <= 0xD7) { pos += 2; continue; }
+
+        if (m == marker) {
+            if (pos + 3 >= data_len) return 0;
+            uint16_t seg_len = ((uint16_t)data[pos + 2] << 8) | data[pos + 3];
+            return pos + 2 + seg_len;
+        }
+
+        /* 其他标记: 跳过 */
+        if (pos + 3 >= data_len) return 0;
+        uint16_t seg_len = ((uint16_t)data[pos + 2] << 8) | data[pos + 3];
+        if (seg_len < 2) return 0;
+        pos += 2 + seg_len;
+    }
+    return 0;
+}
+
+int get_pixel_dims_from_jpeg_head(const uint8_t *jpeg_head, size_t jpeg_head_len,
+                                   int *width, int *height,
+                                   int *chroma_width, int *chroma_height)
+{
+    if (!jpeg_head || jpeg_head_len == 0) return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+
+    size_t fake_len = jpeg_head_len + 2;
+    uint8_t *fake = g_malloc(fake_len);
+    if (!fake) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+    memcpy(fake, jpeg_head, jpeg_head_len);
+    fake[jpeg_head_len] = 0xFF;
+    fake[jpeg_head_len + 1] = 0xD9;
+
+    jpeg_mem_src(&cinfo, fake, fake_len);
+    int ret = -1;
+    if (jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK) {
+        *width = (int)cinfo.image_width;
+        *height = (int)cinfo.image_height;
+        *chroma_width = (int)cinfo.comp_info[1].downsampled_width;
+        *chroma_height = (int)cinfo.comp_info[1].downsampled_height;
+        ret = 0;
+    }
+
+    g_free(fake);
+    jpeg_destroy_decompress(&cinfo);
+    return ret;
+}
+
+/* ============================================================
+ *  XOR 恢复 DCT 系数
+ * ============================================================ */
+
+void restore_dct_xor(const dct_coeff_t *base, const int16_t *diff,
+                     size_t diff_len, int comp_idx, dct_coeff_t *out)
+{
+    int cur_bw  = out->blocks_w[comp_idx];
+    int cur_bh  = out->blocks_h[comp_idx];
+    int base_bw = base->blocks_w[comp_idx];
+    int base_bh = base->blocks_h[comp_idx];
+
+    /* 1. 先复制全部 diff 到 out */
+    size_t diff_count = diff_len / sizeof(int16_t);
+    size_t out_count = (size_t)cur_bw * cur_bh * 64;
+    size_t copy_count = diff_count < out_count ? diff_count : out_count;
+    for (size_t i = 0; i < copy_count; i++) {
+        out->coeffs[comp_idx][i] = diff[i];
+    }
+
+    /* 2. 重叠区域: XOR 恢复 */
+    int overlap_bw = cur_bw < base_bw ? cur_bw : base_bw;
+    int overlap_bh = cur_bh < base_bh ? cur_bh : base_bh;
+
+    for (int by = 0; by < overlap_bh; by++) {
+        for (int bx = 0; bx < overlap_bw; bx++) {
+            const int16_t *base_block = &base->coeffs[comp_idx][((size_t)by * base_bw + bx) * 64];
+            int16_t *out_block = &out->coeffs[comp_idx][((size_t)by * cur_bw + bx) * 64];
+            for (int i = 0; i < 64; i++) {
+                out_block[i] = (int16_t)((uint16_t)out_block[i] ^ (uint16_t)base_block[i]);
+            }
+        }
+    }
+}
+
+/* ============================================================
+ *  JPEG 编码 (从 DCT 系数写回 JPG)
+ * ============================================================ */
+
+int encode_jpeg_from_dct(const char *output_path,
+                         const dct_coeff_t *dct,
+                         const uint8_t *jpeg_head, size_t jpeg_head_len,
+                         const char *base_path)
+{
+    (void)base_path;
+
+    if (!jpeg_head || jpeg_head_len == 0) {
+        fprintf(stderr, "[restore] 无 cur JPEG 头部, 无法编码\n");
+        return -1;
+    }
+
+    DPRINTF("[restore] 编码参数: image=%ux%u\n",
+           (unsigned)dct->blocks_w[0] * DCTSIZE, (unsigned)dct->blocks_h[0] * DCTSIZE);
+
+    /* 编码 DCT 为 JPEG */
+    uint8_t *mem_outbuf = NULL;
+    size_t mem_outbuf_sz = 0;
+    if (jpeg_encode_dct_to_mem(dct, jpeg_head, jpeg_head_len,
+                               NULL, NULL, NULL, 0, 1, /* include_header=1 */
+                               &mem_outbuf, &mem_outbuf_sz) != 0) {
+        fprintf(stderr, "[restore] DCT编码为JPEG失败\n");
+        return -1;
+    }
+
+    /* 用 jpeg_head 替换编码输出的头部 */
+    size_t scan_start = check_jpeg_header(mem_outbuf, mem_outbuf_sz, 0xDA);
+    if (scan_start == 0) {
+        fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");
+        FILE *fp = fopen(output_path, "wb");
+        if (!fp) {
+            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+            g_free(mem_outbuf);
+            return -1;
+        }
+        fwrite(mem_outbuf, 1, mem_outbuf_sz, fp);
+        fclose(fp);
+    } else {
+        size_t scan_data_len = mem_outbuf_sz - scan_start;
+        FILE *fp = fopen(output_path, "wb");
+        if (!fp) {
+            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+            g_free(mem_outbuf);
+            return -1;
+        }
+        fwrite(jpeg_head, 1, jpeg_head_len, fp);
+        fwrite(mem_outbuf + scan_start, 1, scan_data_len, fp);
+        fclose(fp);
+    }
+
+    DPRINTF("[restore] JPG 已恢复: %s\n", output_path);
+    g_free(mem_outbuf);
+    return 0;
+}

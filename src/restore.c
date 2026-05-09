@@ -1,0 +1,150 @@
+/**
+ * restore.c - 恢复模式: 从 .cmp 差量文件恢复 JPG 图片
+ *
+ * 流程:
+ *   1. 读取 .cmp 文件, 解析头部 (base路径 + JPEG头 + 压缩差量)
+ *   2. 读取 base JPG, 解码得到 DCT 系数
+ *   3. 解压差量, XOR 恢复 cur DCT 系数
+ *   4. 用 JPEG 头 + 恢复的 DCT 系数重新编码为 JPG
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <jpeglib.h>
+#include "image_dedup.h"
+#include "common/image_utils.h"
+#include "restore/restore_common.h"
+#include "restore/restore_methods.h"
+
+/* 声明 compress_common.c 中的解压函数 */
+
+/* ============================================================
+ *  恢复单个 .cmp 文件
+ * ============================================================ */
+
+static int restore_single(const char *cmp_path, const char *output_dir)
+{
+    /* 解析 cmp 文件 */
+    cmp_data_t cmp;
+    if (cmp_parse(cmp_path, &cmp) != 0) {
+        fprintf(stderr, "[restore] cmp 文件解析失败: %s\n", cmp_path);
+        return -1;
+    }
+
+    DPRINTF("[restore] cmp 解析成功: base=%s, diff_method=%u, compress=%u\n",
+           cmp.base_path, cmp.diff_method, cmp.compress_method);
+
+    /* 仅支持已知方法的恢复 */
+    if (cmp.diff_method != METHOD_DCT_XOR &&
+        cmp.diff_method != METHOD_PIXEL_SUB &&
+        cmp.diff_method != METHOD_PIXEL_ENTROPY &&
+        cmp.diff_method != METHOD_IMDEDUP &&
+        cmp.diff_method != METHOD_PIXEL_SUB_PNG) {
+        fprintf(stderr, "[restore] 不支持的差量方法 (diff_method=%u)\n", cmp.diff_method);
+        cmp_data_free(&cmp);
+        return -1;
+    }
+
+    /* 解码 base JPG 的 DCT 系数 */
+    dct_coeff_t *base_dct = NULL;
+    if (jpeg_decode_dct_from_file(cmp.base_path, &base_dct) != 0) {
+        fprintf(stderr, "[restore] base DCT 解码失败: %s\n", cmp.base_path);
+        cmp_data_free(&cmp);
+        return -1;
+    }
+
+    /* 使用 cmp 中存储的 cur 块结构 */
+    int cur_bw[3], cur_bh[3];
+    for (int c = 0; c < 3; c++) {
+        cur_bw[c] = cmp.cur_blocks_w[c];
+        cur_bh[c] = cmp.cur_blocks_h[c];
+        if (cur_bw[c] <= 0 || cur_bh[c] <= 0) {
+            cur_bw[c] = base_dct->blocks_w[c];
+            cur_bh[c] = base_dct->blocks_h[c];
+        }
+    }
+
+    /* 输出文件名 */
+    const char *cmp_filename = get_filename_from_path(cmp_path);
+    char jpg_name[MAX_PATH_LEN];
+    strncpy(jpg_name, cmp_filename, MAX_PATH_LEN - 1);
+    jpg_name[MAX_PATH_LEN - 1] = '\0';
+    char *dot = strrchr(jpg_name, '.');
+    if (dot && strcasecmp(dot, ".cmp") == 0) *dot = '\0';
+
+    char output_path[MAX_PATH_LEN * 2];
+    snprintf(output_path, sizeof(output_path), "%s/%s", output_dir, jpg_name);
+
+    int ret = -1;
+
+    /* 根据差量方法调用相应的恢复函数 */
+    if (cmp.diff_method == METHOD_PIXEL_SUB) {
+        ret = restore_by_pixel(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    } else if (cmp.diff_method == METHOD_PIXEL_SUB_PNG) {
+        ret = restore_by_pixel_png(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    } else if (cmp.diff_method == METHOD_DCT_XOR) {
+        ret = restore_by_dct(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    } else if (cmp.diff_method == METHOD_PIXEL_ENTROPY) {
+        ret = restore_by_selective(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    } else if (cmp.diff_method == METHOD_IMDEDUP) {
+        ret = restore_by_imdedup(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    }
+
+    /* 清理公共资源 */
+    dct_coeff_destroy(base_dct);
+    cmp_data_free(&cmp);
+    return ret;
+}
+/* ============================================================
+ *  恢复模式入口
+ * ============================================================ */
+
+static int is_cmp_file(const char *name)
+{
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    return (strcasecmp(ext, ".cmp") == 0);
+}
+
+int restore_run(const char *input_dir, const char *output_dir)
+{
+    DIR *dir = opendir(input_dir);
+    if (!dir) {
+        perror("[restore] opendir 失败");
+        return -1;
+    }
+
+    DPRINTF("[restore] 恢复模式启动, 输入: %s, 输出: %s\n", input_dir, output_dir);
+
+    int count = 0, errors = 0;
+    struct dirent *entry;
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (!is_cmp_file(entry->d_name))
+            continue;
+
+        char cmp_path[MAX_PATH_LEN * 2];
+        snprintf(cmp_path, sizeof(cmp_path), "%s/%s", input_dir, entry->d_name);
+
+        struct stat st;
+        if (stat(cmp_path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+
+        DPRINTF("[restore] 处理: %s\n", entry->d_name);
+
+        if (restore_single(cmp_path, output_dir) != 0) {
+            fprintf(stderr, "[restore] 恢复失败: %s\n", entry->d_name);
+            errors++;
+        } else {
+            count++;
+        }
+    }
+
+    closedir(dir);
+
+    DPRINTF("[restore] 恢复完成: %d 成功, %d 失败\n", count, errors);
+    return errors > 0 ? -1 : 0;
+}
