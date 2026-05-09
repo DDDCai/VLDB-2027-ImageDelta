@@ -21,5 +21,9 @@ int encode_jpeg_from_dct(const char *output_path,
                          const dct_coeff_t *dct,
                          const uint8_t *jpeg_head, size_t jpeg_head_len,
                          const char *base_path);
+int encode_jpeg_pixels_with_head_replace(const char *output_path,
+                                        const uint8_t *cur_y, const uint8_t *cur_cb, const uint8_t *cur_cr,
+                                        int cur_w, int cur_h, int cur_cw, int cur_ch,
+                                        const uint8_t *jpeg_head, size_t jpeg_head_len);
 
 #endif /* RESTORE_COMMON_H */

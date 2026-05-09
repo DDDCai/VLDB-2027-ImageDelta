@@ -480,3 +480,160 @@ int encode_jpeg_from_dct(const char *output_path,
     g_free(mem_outbuf);
     return 0;
 }
+
+/* ============================================================
+ *  JPEG 编码 (从像素数据写回 JPG)
+ * ============================================================ */
+
+int encode_jpeg_pixels_with_head_replace(const char *output_path,
+                                        const uint8_t *cur_y, const uint8_t *cur_cb, const uint8_t *cur_cr,
+                                        int cur_w, int cur_h, int cur_cw, int cur_ch,
+                                        const uint8_t *jpeg_head, size_t jpeg_head_len)
+{
+    if (!jpeg_head || jpeg_head_len == 0) {
+        fprintf(stderr, "[restore] 无 JPEG 头部, 无法编码\n");
+        return -1;
+    }
+
+    struct jpeg_compress_struct ccinfo;
+    struct jpeg_error_mgr cjerr;
+    ccinfo.err = jpeg_std_error(&cjerr);
+    jpeg_create_compress(&ccinfo);
+
+    struct jpeg_decompress_struct dcinfo;
+    struct jpeg_error_mgr djerr;
+    dcinfo.err = jpeg_std_error(&djerr);
+    jpeg_create_decompress(&dcinfo);
+
+    size_t fake_jpeg_len = jpeg_head_len + 3;
+    uint8_t *fake_jpeg = g_malloc(fake_jpeg_len);
+    if (!fake_jpeg) {
+        jpeg_destroy_compress(&ccinfo);
+        jpeg_destroy_decompress(&dcinfo);
+        return -1;
+    }
+    memcpy(fake_jpeg, jpeg_head, jpeg_head_len);
+    fake_jpeg[jpeg_head_len] = 0x00;
+    fake_jpeg[jpeg_head_len + 1] = 0xFF;
+    fake_jpeg[jpeg_head_len + 2] = 0xD9;
+
+    jpeg_mem_src(&dcinfo, fake_jpeg, fake_jpeg_len);
+    if (jpeg_read_header(&dcinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_compress(&ccinfo);
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    uint8_t *tmp_outbuf = NULL;
+    unsigned long tmp_outbuf_sz = 0;
+    jpeg_mem_dest(&ccinfo, &tmp_outbuf, &tmp_outbuf_sz);
+    jpeg_copy_critical_parameters(&dcinfo, &ccinfo);
+    ccinfo.progressive_mode = FALSE;
+
+    for (int i = 0; i < 4; i++) {
+        if (dcinfo.dc_huff_tbl_ptrs[i] && ccinfo.dc_huff_tbl_ptrs[i])
+            memcpy(ccinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+        if (dcinfo.ac_huff_tbl_ptrs[i] && ccinfo.ac_huff_tbl_ptrs[i])
+            memcpy(ccinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+    }
+
+    ccinfo.image_width = (JDIMENSION)cur_w;
+    ccinfo.image_height = (JDIMENSION)cur_h;
+    ccinfo.input_components = 3;
+    ccinfo.in_color_space = JCS_YCbCr;
+    ccinfo.raw_data_in = TRUE;
+
+    jpeg_start_compress(&ccinfo, TRUE);
+
+    int max_v_samp = ccinfo.max_v_samp_factor;
+    int lines_per_mcu = max_v_samp * DCTSIZE;
+    int y_row_stride = ccinfo.comp_info[0].width_in_blocks * DCTSIZE;
+    int cb_row_stride = ccinfo.comp_info[1].width_in_blocks * DCTSIZE;
+    int cb_samp = ccinfo.comp_info[1].v_samp_factor;
+
+    size_t y_buf_sz = (size_t)lines_per_mcu * y_row_stride;
+    size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
+    uint8_t *y_buf = calloc(y_buf_sz, 1);
+    uint8_t *cb_buf = calloc(cb_buf_sz, 1);
+    uint8_t *cr_buf = calloc(cb_buf_sz, 1);
+    JSAMPROW *y_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cb_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPROW *cr_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
+    JSAMPARRAY scanlines[3] = { y_ptrs, cb_ptrs, cr_ptrs };
+
+    int y_row = 0, cb_row = 0;
+
+    while (ccinfo.next_scanline < ccinfo.image_height) {
+        for (int i = 0; i < lines_per_mcu; i++) {
+            y_ptrs[i] = y_buf + (size_t)i * y_row_stride;
+            cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
+            cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+        }
+
+        for (int i = 0; i < lines_per_mcu && y_row + i < cur_h; i++) {
+            int row = y_row + i;
+            int copy_w = y_row_stride < cur_w ? y_row_stride : cur_w;
+            memcpy(y_ptrs[i], cur_y + (size_t)row * cur_w, copy_w);
+            if (copy_w < y_row_stride)
+                memset(y_ptrs[i] + copy_w, 0, y_row_stride - copy_w);
+        }
+        int cb_lines = cb_samp * DCTSIZE;
+        for (int i = 0; i < cb_lines && cb_row + i < cur_ch; i++) {
+            int row = cb_row + i;
+            int copy_w = cb_row_stride < cur_cw ? cb_row_stride : cur_cw;
+            memcpy(cb_ptrs[i], cur_cb + (size_t)row * cur_cw, copy_w);
+            if (copy_w < cb_row_stride)
+                memset(cb_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
+            memcpy(cr_ptrs[i], cur_cr + (size_t)row * cur_cw, copy_w);
+            if (copy_w < cb_row_stride)
+                memset(cr_ptrs[i] + copy_w, 0, cb_row_stride - copy_w);
+        }
+
+        jpeg_write_raw_data(&ccinfo, scanlines, lines_per_mcu);
+        y_row += lines_per_mcu;
+        cb_row += cb_samp * DCTSIZE;
+    }
+
+    jpeg_finish_compress(&ccinfo);
+
+    free(y_buf); free(cb_buf); free(cr_buf);
+    free(y_ptrs); free(cb_ptrs); free(cr_ptrs);
+
+    int ret = -1;
+
+    /* 用 jpeg_head 替换编码输出的头部, 写出 JPG */
+    size_t scan_start = check_jpeg_header(tmp_outbuf, tmp_outbuf_sz, 0xDA);
+    if (scan_start == 0) {
+        fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");
+        FILE *outfp = fopen(output_path, "wb");
+        if (outfp) {
+            fwrite(tmp_outbuf, 1, tmp_outbuf_sz, outfp);
+            fclose(outfp);
+            ret = 0;
+        } else {
+            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+        }
+    } else {
+        size_t scan_data_len = tmp_outbuf_sz - scan_start;
+        FILE *outfp = fopen(output_path, "wb");
+        if (outfp) {
+            fwrite(jpeg_head, 1, jpeg_head_len, outfp);
+            fwrite(tmp_outbuf + scan_start, 1, scan_data_len, outfp);
+            fclose(outfp);
+            ret = 0;
+        } else {
+            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+        }
+    }
+
+    g_free(tmp_outbuf);
+    g_free(fake_jpeg);
+    jpeg_destroy_compress(&ccinfo);
+    jpeg_destroy_decompress(&dcinfo);
+
+    if (ret == 0)
+        DPRINTF("[restore] JPG 已恢复: %s\n", output_path);
+
+    return ret;
+}

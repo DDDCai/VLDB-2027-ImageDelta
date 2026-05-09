@@ -7,6 +7,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define PIXEL_WINDOW_DHASH 0
+#define PIXEL_WINDOW_AHASH 1
+#define PIXEL_WINDOW_GEAR  2
+
+#define PIXEL_WINDOW_HASH_FUNCTION  PIXEL_WINDOW_AHASH
+
+struct {
+    char *name;
+    void (*init) (hash_ctx_t *ctx, const uint8_t *quant, int img_w, int sx, int sy, int win_w, int win_h);
+    void (*slide)(hash_ctx_t *ctx, const uint8_t *quant, int img_w, int sx, int sy, int win_w, int win_h);
+} pixel_win_hash[] = {
+    [PIXEL_WINDOW_DHASH] = {
+        .name = "dHash",
+        .init = dhash_init,
+        .slide = dhash_slide,
+    },
+    [PIXEL_WINDOW_AHASH] = {
+        .name = "aHash",
+        .init = ahash_init,
+        .slide = ahash_slide,
+    },
+    [PIXEL_WINDOW_GEAR] = {
+        .name = "Gear",
+        .init = gear_init,
+        .slide = gear_slide,
+    },
+};
+
 /* ============================================================
  *  Gear 哈希查找表
  * ============================================================ */
@@ -364,8 +392,9 @@ int feature_window_process(pipe_item_t *item)
 
     int rc = compute_pixel_window_feature(item->image, item->features,
                                          win_w, win_h,
-                                         ahash_init, ahash_slide,
-                                         "pixel_ahash",
+                                         pixel_win_hash[PIXEL_WINDOW_HASH_FUNCTION].init,
+                                         pixel_win_hash[PIXEL_WINDOW_HASH_FUNCTION].slide,
+                                         pixel_win_hash[PIXEL_WINDOW_HASH_FUNCTION].name,
                                          item->feat_x, item->feat_y);
 
     fprintf(stderr, "[feature_window] 提取完成: %s, rc=%d, feats[0]=%016llx\n",

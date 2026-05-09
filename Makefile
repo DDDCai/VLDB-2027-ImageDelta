@@ -84,6 +84,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/compress/compress_imdedup.c \
        $(SRC_DIR)/restore/restore_common.c \
        $(SRC_DIR)/restore/restore_pixel.c \
+       $(SRC_DIR)/restore/restore_pixel_png.c \
        $(SRC_DIR)/restore/restore_dct.c \
        $(SRC_DIR)/restore/restore_selective.c \
        $(SRC_DIR)/restore/restore_imdedup.c
