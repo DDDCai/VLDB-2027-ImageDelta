@@ -36,6 +36,10 @@ static inline uint32_t read_u32(const uint8_t *p)
  *  cmp_data 解析与释放
  * ============================================================ */
 
+/* 方法特定的解析函数声明 */
+static int cmp_parse_imdedup_data(const uint8_t *data, size_t data_len, size_t *offset, cmp_data_t *cmp);
+static int cmp_parse_non_imdedup_data(const uint8_t *data, size_t data_len, size_t *offset, cmp_data_t *cmp);
+
 /* 内部解析函数: 从内存中解析 cmp_data */
 static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *cmp);
 
@@ -76,6 +80,159 @@ int cmp_parse(const char *cmp_path, cmp_data_t *cmp)
     int ret = cmp_parse_internal(data, file_size, cmp);
     g_free(data);
     return ret;
+}
+
+/* IMDEDUP 方法特定的数据解析 */
+static int cmp_parse_imdedup_data(const uint8_t *data, size_t data_len, size_t *offset, cmp_data_t *cmp)
+{
+    /* cmds_comp (压缩后的指令流) */
+    if (*offset + 4 > data_len) return -1;
+    cmp->cmds_comp_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->cmds_comp_len > 0) {
+        if (*offset + cmp->cmds_comp_len > data_len) return -1;
+        cmp->cmds_comp = g_malloc(cmp->cmds_comp_len);
+        if (!cmp->cmds_comp) return -1;
+        memcpy(cmp->cmds_comp, data + *offset, cmp->cmds_comp_len);
+        *offset += cmp->cmds_comp_len;
+    }
+
+    /* unique_jpeg (非重复DCT块的JPEG编码) */
+    if (*offset + 4 > data_len) return -1;
+    cmp->unique_jpeg_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->unique_jpeg_len > 0) {
+        if (*offset + cmp->unique_jpeg_len > data_len) return -1;
+        cmp->unique_jpeg_data = g_malloc(cmp->unique_jpeg_len);
+        if (!cmp->unique_jpeg_data) return -1;
+        memcpy(cmp->unique_jpeg_data, data + *offset, cmp->unique_jpeg_len);
+        *offset += cmp->unique_jpeg_len;
+    }
+
+    return 0;
+}
+
+/* 非 IMDEDUP 方法 (PIXEL_ENTROPY, DELTA_JPEG, DELTA_QUANT 等) 共享的数据解析 */
+static int cmp_parse_non_imdedup_data(const uint8_t *data, size_t data_len, size_t *offset, cmp_data_t *cmp)
+{
+    /* 裁剪偏移 */
+    if (*offset + 4 > data_len) return -1;
+    cmp->offset_x = (int16_t)read_u16(data + *offset);
+    *offset += 2;
+    cmp->offset_y = (int16_t)read_u16(data + *offset);
+    *offset += 2;
+
+    /* flags (v6+) */
+    if (cmp->version >= 6) {
+        if (*offset + 2 > data_len) return -1;
+        cmp->flags = read_u16(data + *offset);
+        *offset += 2;
+    }
+
+    /* Y 压缩数据 */
+    if (*offset + 4 > data_len) return -1;
+    cmp->y_comp_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->y_comp_len > 0) {
+        if (*offset + cmp->y_comp_len > data_len) return -1;
+        cmp->y_comp = g_malloc(cmp->y_comp_len);
+        if (!cmp->y_comp) return -1;
+        memcpy(cmp->y_comp, data + *offset, cmp->y_comp_len);
+        *offset += cmp->y_comp_len;
+    }
+
+    /* Cb 压缩数据 */
+    if (*offset + 4 > data_len) return -1;
+    cmp->cb_comp_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->cb_comp_len > 0) {
+        if (*offset + cmp->cb_comp_len > data_len) return -1;
+        cmp->cb_comp = g_malloc(cmp->cb_comp_len);
+        if (!cmp->cb_comp) return -1;
+        memcpy(cmp->cb_comp, data + *offset, cmp->cb_comp_len);
+        *offset += cmp->cb_comp_len;
+    }
+
+    /* Cr 压缩数据 */
+    if (*offset + 4 > data_len) return -1;
+    cmp->cr_comp_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->cr_comp_len > 0) {
+        if (*offset + cmp->cr_comp_len > data_len) return -1;
+        cmp->cr_comp = g_malloc(cmp->cr_comp_len);
+        if (!cmp->cr_comp) return -1;
+        memcpy(cmp->cr_comp, data + *offset, cmp->cr_comp_len);
+        *offset += cmp->cr_comp_len;
+    }
+
+    /* kept_bitmap */
+    if (*offset + 4 > data_len) return -1;
+    cmp->kept_bitmap_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->kept_bitmap_len > 0) {
+        if (*offset + cmp->kept_bitmap_len > data_len) return -1;
+        cmp->kept_bitmap = g_malloc(cmp->kept_bitmap_len);
+        if (!cmp->kept_bitmap) return -1;
+        memcpy(cmp->kept_bitmap, data + *offset, cmp->kept_bitmap_len);
+        *offset += cmp->kept_bitmap_len;
+    }
+
+    /* kept_jpeg */
+    if (*offset + 4 > data_len) return -1;
+    cmp->kept_jpeg_len = read_u32(data + *offset);
+    *offset += 4;
+
+    if (cmp->kept_jpeg_len > 0) {
+        if (*offset + cmp->kept_jpeg_len > data_len) return -1;
+        cmp->kept_jpeg = g_malloc(cmp->kept_jpeg_len);
+        if (!cmp->kept_jpeg) return -1;
+        memcpy(cmp->kept_jpeg, data + *offset, cmp->kept_jpeg_len);
+        *offset += cmp->kept_jpeg_len;
+    }
+
+    /* y_dct_res (压缩后) */
+    if (*offset + 4 > data_len) return -1;
+    cmp->y_dct_res_comp_len = read_u32(data + *offset);
+    *offset += 4;
+    if (cmp->y_dct_res_comp_len > 0) {
+        if (*offset + cmp->y_dct_res_comp_len > data_len) return -1;
+        cmp->y_dct_res_comp = g_malloc(cmp->y_dct_res_comp_len);
+        if (!cmp->y_dct_res_comp) return -1;
+        memcpy(cmp->y_dct_res_comp, data + *offset, cmp->y_dct_res_comp_len);
+        *offset += cmp->y_dct_res_comp_len;
+    }
+
+    /* cb_dct_res (压缩后) */
+    if (*offset + 4 > data_len) return -1;
+    cmp->cb_dct_res_comp_len = read_u32(data + *offset);
+    *offset += 4;
+    if (cmp->cb_dct_res_comp_len > 0) {
+        if (*offset + cmp->cb_dct_res_comp_len > data_len) return -1;
+        cmp->cb_dct_res_comp = g_malloc(cmp->cb_dct_res_comp_len);
+        if (!cmp->cb_dct_res_comp) return -1;
+        memcpy(cmp->cb_dct_res_comp, data + *offset, cmp->cb_dct_res_comp_len);
+        *offset += cmp->cb_dct_res_comp_len;
+    }
+
+    /* cr_dct_res (压缩后) */
+    if (*offset + 4 > data_len) return -1;
+    cmp->cr_dct_res_comp_len = read_u32(data + *offset);
+    *offset += 4;
+    if (cmp->cr_dct_res_comp_len > 0) {
+        if (*offset + cmp->cr_dct_res_comp_len > data_len) return -1;
+        cmp->cr_dct_res_comp = g_malloc(cmp->cr_dct_res_comp_len);
+        if (!cmp->cr_dct_res_comp) return -1;
+        memcpy(cmp->cr_dct_res_comp, data + *offset, cmp->cr_dct_res_comp_len);
+        *offset += cmp->cr_dct_res_comp_len;
+    }
+
+    return 0;
 }
 
 /* 内部解析函数: 从内存中解析 cmp_data */
@@ -144,156 +301,31 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
         cmp->cur_blocks_h[c] = (int)read_u16(data + offset + c * 2);
     offset += 6;
 
-    /* 裁剪偏移 (v5+) - v7 格式始终写入 */
-    if (cmp->diff_method != METHOD_IMDEDUP) {
-        if (offset + 4 > data_len) return -1;
-        cmp->offset_x = (int16_t)read_u16(data + offset);
-        offset += 2;
-        cmp->offset_y = (int16_t)read_u16(data + offset);
-        offset += 2;
+    /* 根据不同方法解析额外数据 */
+    switch (cmp->diff_method) {
+        case METHOD_IMDEDUP:
+            /* IMDEDUP 特有：不需要 offset_x, offset_y, flags, Y/Cb/Cr 压缩数据 */
+            if (cmp_parse_imdedup_data(data, data_len, &offset, cmp) != 0) {
+                fprintf(stderr, "[restore] IMDEDUP 数据解析失败\n");
+                return -1;
+            }
+            break;
 
-        /* flags (v6+) */
-        if (cmp->version >= 6) {
-            if (offset + 2 > data_len) return -1;
-            cmp->flags = read_u16(data + offset);
-            offset += 2;
-        }
-    }
+        case METHOD_PIXEL_ENTROPY:
+        case METHOD_DELTA_JPEG:
+        case METHOD_DELTA_QUANT:
+        case METHOD_PIXEL_SUB:
+        case METHOD_DCT_XOR:
+            /* 非 IMDEDUP 方法共享相同的数据结构 */
+            if (cmp_parse_non_imdedup_data(data, data_len, &offset, cmp) != 0) {
+                fprintf(stderr, "[restore] 非 IMDEDUP 数据解析失败 (method=%d)\n", cmp->diff_method);
+                return -1;
+            }
+            break;
 
-    /* Y/Cb/Cr 压缩数据 (IMDEDUP 不包含这些, 使用指令流+unique_jpeg替代) */
-    if (cmp->diff_method != METHOD_IMDEDUP) {
-        /* Y 压缩数据 */
-        if (offset + 4 > data_len) return -1;
-        cmp->y_comp_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->y_comp_len > 0) {
-            if (offset + cmp->y_comp_len > data_len) return -1;
-            cmp->y_comp = g_malloc(cmp->y_comp_len);
-            if (!cmp->y_comp) return -1;
-            memcpy(cmp->y_comp, data + offset, cmp->y_comp_len);
-            offset += cmp->y_comp_len;
-        }
-
-        /* Cb 压缩数据 */
-        if (offset + 4 > data_len) return -1;
-        cmp->cb_comp_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->cb_comp_len > 0) {
-            if (offset + cmp->cb_comp_len > data_len) return -1;
-            cmp->cb_comp = g_malloc(cmp->cb_comp_len);
-            if (!cmp->cb_comp) return -1;
-            memcpy(cmp->cb_comp, data + offset, cmp->cb_comp_len);
-            offset += cmp->cb_comp_len;
-        }
-
-        /* Cr 压缩数据 */
-        if (offset + 4 > data_len) return -1;
-        cmp->cr_comp_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->cr_comp_len > 0) {
-            if (offset + cmp->cr_comp_len > data_len) return -1;
-            cmp->cr_comp = g_malloc(cmp->cr_comp_len);
-            if (!cmp->cr_comp) return -1;
-            memcpy(cmp->cr_comp, data + offset, cmp->cr_comp_len);
-            offset += cmp->cr_comp_len;
-        }
-    }
-
-    /* PIXEL_ENTROPY / DELTA_JPEG 额外数据 (共享 kept_bitmap + kept_jpeg + dct_res) */
-    if (cmp->diff_method == METHOD_PIXEL_ENTROPY || cmp->diff_method == METHOD_DELTA_JPEG) {
-        /* kept_bitmap */
-        if (offset + 4 > data_len) return -1;
-        cmp->kept_bitmap_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->kept_bitmap_len > 0) {
-            if (offset + cmp->kept_bitmap_len > data_len) return -1;
-            cmp->kept_bitmap = g_malloc(cmp->kept_bitmap_len);
-            if (!cmp->kept_bitmap) return -1;
-            memcpy(cmp->kept_bitmap, data + offset, cmp->kept_bitmap_len);
-            offset += cmp->kept_bitmap_len;
-        }
-
-        /* kept_jpeg */
-        if (offset + 4 > data_len) return -1;
-        cmp->kept_jpeg_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->kept_jpeg_len > 0) {
-            if (offset + cmp->kept_jpeg_len > data_len) return -1;
-            cmp->kept_jpeg = g_malloc(cmp->kept_jpeg_len);
-            if (!cmp->kept_jpeg) return -1;
-            memcpy(cmp->kept_jpeg, data + offset, cmp->kept_jpeg_len);
-            offset += cmp->kept_jpeg_len;
-        }
-
-        /* y_dct_res (压缩后) */
-        if (offset + 4 > data_len) return -1;
-        cmp->y_dct_res_comp_len = read_u32(data + offset);
-        offset += 4;
-        if (cmp->y_dct_res_comp_len > 0) {
-            if (offset + cmp->y_dct_res_comp_len > data_len) return -1;
-            cmp->y_dct_res_comp = g_malloc(cmp->y_dct_res_comp_len);
-            if (!cmp->y_dct_res_comp) return -1;
-            memcpy(cmp->y_dct_res_comp, data + offset, cmp->y_dct_res_comp_len);
-            offset += cmp->y_dct_res_comp_len;
-        }
-
-        /* cb_dct_res (压缩后) */
-        if (offset + 4 > data_len) return -1;
-        cmp->cb_dct_res_comp_len = read_u32(data + offset);
-        offset += 4;
-        if (cmp->cb_dct_res_comp_len > 0) {
-            if (offset + cmp->cb_dct_res_comp_len > data_len) return -1;
-            cmp->cb_dct_res_comp = g_malloc(cmp->cb_dct_res_comp_len);
-            if (!cmp->cb_dct_res_comp) return -1;
-            memcpy(cmp->cb_dct_res_comp, data + offset, cmp->cb_dct_res_comp_len);
-            offset += cmp->cb_dct_res_comp_len;
-        }
-
-        /* cr_dct_res (压缩后) */
-        if (offset + 4 > data_len) return -1;
-        cmp->cr_dct_res_comp_len = read_u32(data + offset);
-        offset += 4;
-        if (cmp->cr_dct_res_comp_len > 0) {
-            if (offset + cmp->cr_dct_res_comp_len > data_len) return -1;
-            cmp->cr_dct_res_comp = g_malloc(cmp->cr_dct_res_comp_len);
-            if (!cmp->cr_dct_res_comp) return -1;
-            memcpy(cmp->cr_dct_res_comp, data + offset, cmp->cr_dct_res_comp_len);
-            offset += cmp->cr_dct_res_comp_len;
-        }
-    }
-
-    /* IMDEDUP 额外数据 */
-    if (cmp->diff_method == METHOD_IMDEDUP) {
-        /* cmds_comp (压缩后的指令流) */
-        if (offset + 4 > data_len) return -1;
-        cmp->cmds_comp_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->cmds_comp_len > 0) {
-            if (offset + cmp->cmds_comp_len > data_len) return -1;
-            cmp->cmds_comp = g_malloc(cmp->cmds_comp_len);
-            if (!cmp->cmds_comp) return -1;
-            memcpy(cmp->cmds_comp, data + offset, cmp->cmds_comp_len);
-            offset += cmp->cmds_comp_len;
-        }
-
-        /* unique_jpeg (非重复DCT块的JPEG编码) */
-        if (offset + 4 > data_len) return -1;
-        cmp->unique_jpeg_len = read_u32(data + offset);
-        offset += 4;
-
-        if (cmp->unique_jpeg_len > 0) {
-            if (offset + cmp->unique_jpeg_len > data_len) return -1;
-            cmp->unique_jpeg_data = g_malloc(cmp->unique_jpeg_len);
-            if (!cmp->unique_jpeg_data) return -1;
-            memcpy(cmp->unique_jpeg_data, data + offset, cmp->unique_jpeg_len);
-            offset += cmp->unique_jpeg_len;
-        }
+        default:
+            fprintf(stderr, "[restore] 未知的 diff_method: %d\n", cmp->diff_method);
+            return -1;
     }
 
     return 0;

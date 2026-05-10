@@ -143,6 +143,17 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                       int base_w, int base_h,
                       int grid_size);
 
+/* entropy_classify_subgrids - 共享函数，diff_entropy.c / diff_quant.c 共用 */
+int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
+                               int need_layout_opt,
+                               int16_t offset_x_px, int16_t offset_y_px,
+                               const pipe_item_t *base_item,
+                               uint8_t **out_kept_bmp, int *out_sg_y_cols, int *out_sg_y_rows,
+                               int *out_sg_cb_cols, int *out_sg_cb_rows,
+                               int *out_sg_cr_cols, int *out_sg_cr_rows,
+                               size_t *out_bmp_y_len, size_t *out_bmp_cb_len, size_t *out_bmp_cr_len,
+                               int *out_kept_count);
+
 #if DEBUG_DIFF_VISUALIZE
 void visualize_dct_diff(const char *base_name,
                         const char *comp_name,

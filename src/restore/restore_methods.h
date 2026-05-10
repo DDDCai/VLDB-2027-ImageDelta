@@ -40,4 +40,10 @@ int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
 int restore_by_delta_jpeg(const char *output_path, const cmp_data_t *cmp,
                            const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3]);
 
+/**
+ * restore_by_quant - METHOD_DELTA_QUANT 恢复 (量化差量反量化+恢复)
+ */
+int restore_by_quant(const char *output_path, const cmp_data_t *cmp,
+                     const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3]);
+
 #endif /* RESTORE_METHODS_H */

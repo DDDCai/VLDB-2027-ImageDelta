@@ -57,9 +57,15 @@ typedef enum {
 #define METHOD_IMDEDUP           3   /* DCT块去重 + zstd */
 #define METHOD_PIXEL_SUB_PNG     4   /* 像素减法 + PNG_pred+zstd */
 #define METHOD_DELTA_JPEG        5   /* 选择性像素(熵值判定) + JPEG差量 */
+#define METHOD_DELTA_QUANT       6   /* 选择性像素(量化差量+熵值判定) + zstd */
 
 #ifndef METHOD
 #define METHOD  METHOD_PIXEL_ENTROPY
+#endif
+
+/* DELTA_QUANT 差量量化因子 (diff /= DELTA_QUANT_DIV 后再做熵值分类) */
+#ifndef DELTA_QUANT_DIV
+#define DELTA_QUANT_DIV 4
 #endif
 
 /* ============================================================

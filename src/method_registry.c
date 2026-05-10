@@ -38,6 +38,10 @@ extern int  diff_imdedup_init(void);
 extern void diff_imdedup_cleanup(void);
 extern int  diff_imdedup_process(pipe_item_t *item);
 
+extern int  diff_quant_init(void);
+extern void diff_quant_cleanup(void);
+extern int  diff_quant_process(pipe_item_t *item);
+
 /* ---- Compress 方法 ---- */
 
 /* 独立压缩方法的 init/cleanup/process 函数 */
@@ -84,6 +88,9 @@ extern int  restore_by_imdedup(const char *output_path, const void *cmp_data,
 extern int  restore_by_delta_jpeg(const char *output_path, const void *cmp_data,
                                    const dct_coeff_t *base_dct,
                                    const int cur_bw[3], const int cur_bh[3]);
+extern int  restore_by_quant(const char *output_path, const void *cmp_data,
+                             const dct_coeff_t *base_dct,
+                             const int cur_bw[3], const int cur_bh[3]);
 
 /* ============================================================
  *  方法注册表
@@ -209,6 +216,26 @@ static const method_desc_t method_table[] = {
         .comp_process       = compress_delta_jpeg_process,
         .restore            = restore_by_delta_jpeg,
         .compress_method_id = 3,  /* JPEG delta */
+    },
+    /* METHOD_DELTA_QUANT: 量化差量(熵值判定) + zstd */
+    {
+        .method_id          = METHOD_DELTA_QUANT,
+        .name               = "delta_quant",
+        .description        = "Quantized diff (entropy) + zstd",
+        .feat_init          = feature_window_init,
+        .feat_cleanup       = feature_window_cleanup,
+        .feat_process       = feature_window_process,
+        .need_pixel_decode  = 1,
+        .diff_init          = diff_quant_init,
+        .diff_cleanup       = diff_quant_cleanup,
+        .diff_process       = diff_quant_process,
+        .diff_need_pixel    = 1,
+        .diff_need_dct      = 0,  /* 有损，不计算DCT残差 */
+        .comp_init          = compress_pixel_entropy_init,
+        .comp_cleanup       = compress_pixel_entropy_cleanup,
+        .comp_process       = compress_pixel_entropy_process,
+        .restore            = restore_by_quant,
+        .compress_method_id = 1,  /* zstd */
     },
 };
 

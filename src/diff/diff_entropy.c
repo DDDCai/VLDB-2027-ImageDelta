@@ -41,7 +41,7 @@ extern void selective_finalize_output(pipe_item_t *item,
  * @offset_x_px, offset_y_px: cur 与 base 的像素偏移
  * @base_item: base 图像 (用于获取 base 尺寸)
  */
-static int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
+int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
                                        int need_layout_opt,
                                        int16_t offset_x_px, int16_t offset_y_px,
                                        const pipe_item_t *base_item,
