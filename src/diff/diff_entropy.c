@@ -34,20 +34,17 @@ extern void selective_finalize_output(pipe_item_t *item,
                                         int grid, int kept_count,
                                         size_t y_size, size_t cb_size);
 
-/* 声明熵值辅助函数 (在 diff_selective.c 中定义, 已移除条件编译) */
-extern void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
-                                int grid_size,
-                                uint32_t (*histograms)[256], int *sg_counts,
-                                int *subgrid_cols, int *subgrid_rows);
-extern void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
-                              int sg_cols, int sg_rows,
-                              double threshold,
-                              uint8_t *kept_bmp);
-
 /**
  * entropy_classify_subgrids - 使用熵值判定哪些子图需要保留
+ *
+ * @need_layout_opt: 是否使用了像素布局优化 (offset已归零，所有子图都在重叠区)
+ * @offset_x_px, offset_y_px: cur 与 base 的像素偏移
+ * @base_item: base 图像 (用于获取 base 尺寸)
  */
 static int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
+                                       int need_layout_opt,
+                                       int16_t offset_x_px, int16_t offset_y_px,
+                                       const pipe_item_t *base_item,
                                        uint8_t **out_kept_bmp, int *out_sg_y_cols, int *out_sg_y_rows,
                                        int *out_sg_cb_cols, int *out_sg_cb_rows,
                                        int *out_sg_cr_cols, int *out_sg_cr_rows,
@@ -75,6 +72,27 @@ static int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w,
     uint8_t *bmp_cb = kept_bmp + bmp_y_len;
     uint8_t *bmp_cr = kept_bmp + bmp_y_len + bmp_cb_len;
 
+    /* per-plane overlap offsets */
+    const image_t *base_img = base_item->image;
+    int y_off_x, y_off_y, y_base_w, y_base_h;
+    int c_off_x, c_off_y, c_base_w, c_base_h;
+
+    if (need_layout_opt) {
+        y_off_x = 0; y_off_y = 0;
+        y_base_w = w; y_base_h = h;
+        c_off_x = 0; c_off_y = 0;
+        c_base_w = chr_w; c_base_h = chr_h;
+    } else {
+        y_off_x = (int)offset_x_px;
+        y_off_y = (int)offset_y_px;
+        y_base_w = base_img->width;
+        y_base_h = base_img->height;
+        c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
+        c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
+        c_base_w = base_img->chroma_width;
+        c_base_h = base_img->chroma_height;
+    }
+
     /* 熵值判定 */
     size_t total_pixels = (size_t)w * h + 2 * (size_t)chr_w * chr_h;
     double threshold = (total_pixels > 0)
@@ -84,24 +102,30 @@ static int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w,
     uint32_t (*y_hist)[256] = g_malloc(sg_y_count  * sizeof(uint32_t[256]));
     int    *y_cnts  = g_malloc(sg_y_count  * sizeof(int));
     entropy_scan_plane(item->diff.y_diff, w, h, grid,
-                        y_hist, y_cnts, &sg_y_cols, &sg_y_rows);
+                        y_hist, y_cnts, &sg_y_cols, &sg_y_rows,
+                        y_off_x, y_off_y, y_base_w, y_base_h);
 
     uint32_t (*cb_hist)[256] = g_malloc(sg_cb_count * sizeof(uint32_t[256]));
     int    *cb_cnts = g_malloc(sg_cb_count * sizeof(int));
     entropy_scan_plane(item->diff.cb_diff, chr_w, chr_h, grid,
-                        cb_hist, cb_cnts, &sg_cb_cols, &sg_cb_rows);
+                        cb_hist, cb_cnts, &sg_cb_cols, &sg_cb_rows,
+                        c_off_x, c_off_y, c_base_w, c_base_h);
 
     uint32_t (*cr_hist)[256] = g_malloc(sg_cr_count * sizeof(uint32_t[256]));
     int    *cr_cnts = g_malloc(sg_cr_count * sizeof(int));
     entropy_scan_plane(item->diff.cr_diff, chr_w, chr_h, grid,
-                        cr_hist, cr_cnts, &sg_cr_cols, &sg_cr_rows);
+                        cr_hist, cr_cnts, &sg_cr_cols, &sg_cr_rows,
+                        c_off_x, c_off_y, c_base_w, c_base_h);
 
     DPRINTF("[pipe_diff:entropy] 动态阈值=%.2f bits/symbol (jpg=%zu bytes, pixels=%zu)\n",
            threshold, item->orig_jpg_size, total_pixels);
 
-    entropy_classify(y_hist, y_cnts, sg_y_cols, sg_y_rows, threshold, bmp_y);
-    entropy_classify(cb_hist, cb_cnts, sg_cb_cols, sg_cb_rows, threshold*(-1), bmp_cb);
-    entropy_classify(cr_hist, cr_cnts, sg_cr_cols, sg_cr_rows, threshold*(-1), bmp_cr);
+    entropy_classify(y_hist, y_cnts, sg_y_cols, sg_y_rows, threshold, bmp_y,
+                     y_off_x, y_off_y, y_base_w, y_base_h, grid);
+    entropy_classify(cb_hist, cb_cnts, sg_cb_cols, sg_cb_rows, threshold*(-1), bmp_cb,
+                     c_off_x, c_off_y, c_base_w, c_base_h, grid);
+    entropy_classify(cr_hist, cr_cnts, sg_cr_cols, sg_cr_rows, threshold*(-1), bmp_cr,
+                     c_off_x, c_off_y, c_base_w, c_base_h, grid);
 
     g_free(y_hist);  g_free(y_cnts);
     g_free(cb_hist); g_free(cb_cnts);
@@ -139,7 +163,6 @@ int diff_entropy_process(pipe_item_t *item)
     if (!base_item) return 0;
 
     const image_t *cur_img  = item->image;
-    const image_t *base_img = base_item->image;
 
     int w     = cur_img->width;
     int h     = cur_img->height;
@@ -172,6 +195,9 @@ int diff_entropy_process(pipe_item_t *item)
     size_t bmp_y_len, bmp_cb_len, bmp_cr_len;
     int kept_count = 0;
     ret = entropy_classify_subgrids(item, w, h, chr_w, chr_h,
+                                      need_layout_opt,
+                                      offset_x_px, offset_y_px,
+                                      base_item,
                                       &kept_bmp,
                                       &sg_y_cols, &sg_y_rows,
                                       &sg_cb_cols, &sg_cb_rows,

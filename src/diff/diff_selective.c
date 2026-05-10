@@ -69,73 +69,6 @@ static void compute_dct_residual(const dct_coeff_t *orig_dct,
 }
 
 /* ============================================================
- *  均值判定函数 (SELECTIVE)
- * ============================================================ */
-
-/**
- * selective_scan_plane - 单次扫描子图, 计算每个子图的差量总和与像素数
- * 同时累加全局总和与像素数, 用于后续计算 AVE
- */
-static void selective_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
-                                   int grid_size,
-                                   double *sg_sums, int *sg_counts,
-                                   int *subgrid_cols, int *subgrid_rows,
-                                   double *global_sum, size_t *global_count)
-{
-    int sg_cols = (plane_w + grid_size - 1) / grid_size;
-    int sg_rows = (plane_h + grid_size - 1) / grid_size;
-    *subgrid_cols = sg_cols;
-    *subgrid_rows = sg_rows;
-
-    for (int sgy = 0; sgy < sg_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cols; sgx++) {
-            int x0 = sgx * grid_size;
-            int y0 = sgy * grid_size;
-            int x1 = x0 + grid_size; if (x1 > plane_w) x1 = plane_w;
-            int y1 = y0 + grid_size; if (y1 > plane_h) y1 = plane_h;
-
-            double sum = 0;
-            int count = 0;
-            for (int y = y0; y < y1; y++) {
-                for (int x = x0; x < x1; x++) {
-                    sum += (double)diff[y * plane_w + x];
-                    count++;
-                }
-            }
-
-            int idx = sgy * sg_cols + sgx;
-            sg_sums[idx] = sum;
-            sg_counts[idx] = count;
-            *global_sum += sum;
-            *global_count += (size_t)count;
-        }
-    }
-}
-
-/**
- * selective_classify_from_sums - 根据子图均值和阈值设置位图
- * 从已存储的子图 sum/count 计算 avg, 与 threshold 比较, 设置 bitmap
- */
-static void selective_classify_from_sums(const double *sg_sums, const int *sg_counts,
-                                          int sg_cols, int sg_rows,
-                                          double threshold,
-                                          uint8_t *kept_bmp)
-{
-    for (int sgy = 0; sgy < sg_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cols; sgx++) {
-            int idx = sgy * sg_cols + sgx;
-            int byte_idx = idx / 8;
-            int bit_idx  = idx % 8;
-            double avg = sg_counts[idx] > 0 ? sg_sums[idx] / sg_counts[idx] : 0;
-            if (avg > threshold)
-                kept_bmp[byte_idx] |= (uint8_t)(1 << bit_idx);
-            else
-                kept_bmp[byte_idx] &= (uint8_t)~(1 << bit_idx);
-        }
-    }
-}
-
-/* ============================================================
  *  熵值判定函数 (ENTROPY)
  * ============================================================ */
 
@@ -145,7 +78,9 @@ static void selective_classify_from_sums(const double *sg_sums, const int *sg_co
 void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
                                 int grid_size,
                                 uint32_t (*histograms)[256], int *sg_counts,
-                                int *subgrid_cols, int *subgrid_rows)
+                                int *subgrid_cols, int *subgrid_rows,
+                                int offset_x, int offset_y,
+                                int base_w, int base_h)
 {
     int sg_cols = (plane_w + grid_size - 1) / grid_size;
     int sg_rows = (plane_h + grid_size - 1) / grid_size;
@@ -161,6 +96,14 @@ void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
 
             int idx = sgy * sg_cols + sgx;
             memset(histograms[idx], 0, 256 * sizeof(uint32_t));
+
+            /* skip subgrids entirely outside the pixel overlap region */
+            if (x1 + offset_x <= 0 || x0 + offset_x >= base_w ||
+                y1 + offset_y <= 0 || y0 + offset_y >= base_h) {
+                sg_counts[idx] = 0;
+                continue;
+            }
+
             int count = 0;
             for (int y = y0; y < y1; y++) {
                 for (int x = x0; x < x1; x++) {
@@ -182,13 +125,29 @@ void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
 void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                               int sg_cols, int sg_rows,
                               double threshold,
-                              uint8_t *kept_bmp)
+                              uint8_t *kept_bmp,
+                              int offset_x, int offset_y,
+                              int base_w, int base_h,
+                              int grid_size)
 {
     for (int sgy = 0; sgy < sg_rows; sgy++) {
         for (int sgx = 0; sgx < sg_cols; sgx++) {
             int idx = sgy * sg_cols + sgx;
             int byte_idx = idx / 8;
             int bit_idx  = idx % 8;
+
+            /* subgrid entirely outside pixel overlap → must keep original DCT */
+            {
+                int x0 = sgx * grid_size;
+                int y0 = sgy * grid_size;
+                int x1 = x0 + grid_size;
+                int y1 = y0 + grid_size;
+                if (x1 + offset_x <= 0 || x0 + offset_x >= base_w ||
+                    y1 + offset_y <= 0 || y0 + offset_y >= base_h) {
+                    kept_bmp[byte_idx] |= (uint8_t)(1 << bit_idx);
+                    continue;
+                }
+            }
 
             double entropy = 0;
             int count = sg_counts[idx];
@@ -452,99 +411,6 @@ int selective_compute_pixel_diff(pipe_item_t *item,
 }
 
 /**
- * selective_classify_subgrids - 子图扫描和分类
- * 根据均值或熵值判定哪些子图需要保留
- */
-static int selective_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
-                                        uint8_t **out_kept_bmp, int *out_sg_y_cols, int *out_sg_y_rows,
-                                        int *out_sg_cb_cols, int *out_sg_cb_rows,
-                                        int *out_sg_cr_cols, int *out_sg_cr_rows,
-                                        size_t *out_bmp_y_len, size_t *out_bmp_cb_len, size_t *out_bmp_cr_len,
-                                        int *out_kept_count)
-{
-    int grid = SELECTIVE_SUBGRID_SIZE;
-    int sg_y_cols, sg_y_rows;
-    int sg_cb_cols, sg_cb_rows;
-    int sg_cr_cols, sg_cr_rows;
-
-    size_t sg_y_count  = (size_t)((w + grid - 1) / grid) * ((h + grid - 1) / grid);
-    size_t sg_cb_count = (size_t)((chr_w + grid - 1) / grid) * ((chr_h + grid - 1) / grid);
-    size_t sg_cr_count = sg_cb_count;
-
-    size_t bmp_y_len  = (sg_y_count + 7) / 8;
-    size_t bmp_cb_len = (sg_cb_count + 7) / 8;
-    size_t bmp_cr_len = (sg_cr_count + 7) / 8;
-    size_t total_bmp_len = bmp_y_len + bmp_cb_len + bmp_cr_len;
-
-    uint8_t *kept_bmp = g_malloc0(total_bmp_len);
-    if (!kept_bmp) {
-        return -1;
-    }
-
-    uint8_t *bmp_y  = kept_bmp;
-    uint8_t *bmp_cb = kept_bmp + bmp_y_len;
-    uint8_t *bmp_cr = kept_bmp + bmp_y_len + bmp_cb_len;
-
-    /* ---- 均值判定 (SELECTIVE 方法) ---- */
-    {
-    double total_sum = 0;
-    size_t total_count = 0;
-
-    double *y_sums  = g_malloc(sg_y_count  * sizeof(double));
-    int    *y_cnts  = g_malloc(sg_y_count  * sizeof(int));
-    selective_scan_plane(item->diff.y_diff, w, h, grid,
-                          y_sums, y_cnts, &sg_y_cols, &sg_y_rows,
-                          &total_sum, &total_count);
-
-    double *cb_sums = g_malloc(sg_cb_count * sizeof(double));
-    int    *cb_cnts = g_malloc(sg_cb_count * sizeof(int));
-    selective_scan_plane(item->diff.cb_diff, chr_w, chr_h, grid,
-                          cb_sums, cb_cnts, &sg_cb_cols, &sg_cb_rows,
-                          &total_sum, &total_count);
-
-    double *cr_sums = g_malloc(sg_cr_count * sizeof(double));
-    int    *cr_cnts = g_malloc(sg_cr_count * sizeof(int));
-    selective_scan_plane(item->diff.cr_diff, chr_w, chr_h, grid,
-                          cr_sums, cr_cnts, &sg_cr_cols, &sg_cr_rows,
-                          &total_sum, &total_count);
-
-    double ave = (total_count > 0) ? total_sum / total_count : 0;
-    double threshold = ave * SELECTIVE_THRESHOLD_FACTOR;
-
-    DPRINTF("[pipe_diff:sel] 全图差量均值 AVE=%.2f, 阈值=%.2f (AVE*%.1f)\n",
-           ave, threshold, (double)SELECTIVE_THRESHOLD_FACTOR);
-
-    selective_classify_from_sums(y_sums, y_cnts, sg_y_cols, sg_y_rows, threshold, bmp_y);
-    selective_classify_from_sums(cb_sums, cb_cnts, sg_cb_cols, sg_cb_rows, threshold, bmp_cb);
-    selective_classify_from_sums(cr_sums, cr_cnts, sg_cr_cols, sg_cr_rows, threshold, bmp_cr);
-
-    g_free(y_sums);  g_free(y_cnts);
-    g_free(cb_sums); g_free(cb_cnts);
-    g_free(cr_sums); g_free(cr_cnts);
-    }
-
-    /* 统计保留子图数 */
-    int kept_count = 0, total_sg = 0;
-    for (size_t i = 0; i < bmp_y_len; i++)  kept_count += __builtin_popcount(bmp_y[i]);
-    for (size_t i = 0; i < bmp_cb_len; i++) kept_count += __builtin_popcount(bmp_cb[i]);
-    for (size_t i = 0; i < bmp_cr_len; i++) kept_count += __builtin_popcount(bmp_cr[i]);
-    total_sg = (int)(sg_y_count + sg_cb_count + sg_cr_count);
-
-    DPRINTF("[pipe_diff:sel] 子图统计: Y %dx%d, Cb %dx%d, Cr %dx%d, 保留 %d/%d (%.1f%%)\n",
-           sg_y_cols, sg_y_rows, sg_cb_cols, sg_cb_rows, sg_cr_cols, sg_cr_rows,
-           kept_count, total_sg, total_sg > 0 ? 100.0 * kept_count / total_sg : 0);
-
-    *out_kept_bmp = kept_bmp;
-    *out_sg_y_cols = sg_y_cols; *out_sg_y_rows = sg_y_rows;
-    *out_sg_cb_cols = sg_cb_cols; *out_sg_cb_rows = sg_cb_rows;
-    *out_sg_cr_cols = sg_cr_cols; *out_sg_cr_rows = sg_cr_rows;
-    *out_bmp_y_len = bmp_y_len; *out_bmp_cb_len = bmp_cb_len; *out_bmp_cr_len = bmp_cr_len;
-    *out_kept_count = kept_count;
-
-    return 0;
-}
-
-/**
  * selective_compute_dct_residual - 计算 DCT 残差
  * 对非保留区域，计算原始DCT与模拟DCT的XOR
  */
@@ -613,10 +479,6 @@ void selective_finalize_output(pipe_item_t *item,
                                         int grid, int kept_count,
                                         size_t y_size, size_t cb_size)
 {
-    size_t bmp_y_len = (sg_y_cols * sg_y_rows + 7) / 8;
-    size_t bmp_cb_len = (sg_cb_cols * sg_cb_rows + 7) / 8;
-    size_t bmp_cr_len = (sg_cr_cols * sg_cr_rows + 7) / 8;
-
     /* 设置输出 */
     item->diff.y_diff_len  = y_size;
     item->diff.cb_diff_len = cb_size;
@@ -665,118 +527,4 @@ void selective_finalize_output(pipe_item_t *item,
            item->match_filepath, y_size, cb_size, cb_size, kept_count);
 }
 
-/* ============================================================
- *  pipe_diff_process_selective 主函数
- * ============================================================ */
 
-int pipe_diff_process_selective(pipe_item_t *item)
-{
-    pipe_item_t *base_item = NULL;
-    
-    /* 第1步: 初始化检查和验证 */
-    int ret = selective_init_check(item, &base_item);
-    if (ret < 0) return -1;
-    if (!base_item) return 0; /* 无匹配图片，跳过 */
-
-    const image_t *cur_img  = item->image;
-    const image_t *base_img = base_item->image;
-
-    int w          = cur_img->width;
-    int h          = cur_img->height;
-    int chr_w      = cur_img->chroma_width;
-    int chr_h      = cur_img->chroma_height;
-
-    size_t y_size  = (size_t)w * h;
-    size_t cb_size = (size_t)chr_w * chr_h;
-
-    /* 裁剪偏移检测 */
-    int16_t offset_x_px = 0, offset_y_px = 0;
-    detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
-    item->diff.offset_x = offset_x_px;
-    item->diff.offset_y = offset_y_px;
-    item->diff.flags = 0;
-
-    /* 第2步: 计算像素域减法差量 */
-    int need_layout_opt = 0;
-    ret = selective_compute_pixel_diff(item, base_item, offset_x_px, offset_y_px, &need_layout_opt);
-    if (ret < 0) {
-        g_free(item->diff.y_diff); g_free(item->diff.cb_diff); g_free(item->diff.cr_diff);
-        item->diff.y_diff = item->diff.cb_diff = item->diff.cr_diff = NULL;
-        pipe_search_put_item(base_item);
-        return -1;
-    }
-
-    /* 第3步: 子图扫描和分类 */
-    uint8_t *kept_bmp = NULL;
-    int sg_y_cols, sg_y_rows;
-    int sg_cb_cols, sg_cb_rows;
-    int sg_cr_cols, sg_cr_rows;
-    size_t bmp_y_len, bmp_cb_len, bmp_cr_len;
-    int kept_count = 0;
-    ret = selective_classify_subgrids(item, w, h, chr_w, chr_h,
-                                        &kept_bmp,
-                                        &sg_y_cols, &sg_y_rows,
-                                        &sg_cb_cols, &sg_cb_rows,
-                                        &sg_cr_cols, &sg_cr_rows,
-                                        &bmp_y_len, &bmp_cb_len, &bmp_cr_len,
-                                        &kept_count);
-    if (ret < 0) {
-        g_free(item->diff.y_diff); g_free(item->diff.cb_diff); g_free(item->diff.cr_diff);
-        item->diff.y_diff = item->diff.cb_diff = item->diff.cr_diff = NULL;
-        pipe_search_put_item(base_item);
-        return -1;
-    }
-
-    size_t total_bmp_len = bmp_y_len + bmp_cb_len + bmp_cr_len;
-    uint8_t *bmp_y  = kept_bmp;
-    uint8_t *bmp_cb = kept_bmp + bmp_y_len;
-    uint8_t *bmp_cr = kept_bmp + bmp_y_len + bmp_cb_len;
-
-    /* 第4步: 差量图中保留区域填0 + 第5步: 计算 DCT 残差 */
-    selective_zero_kept_regions(item->diff.y_diff, w, h, SELECTIVE_SUBGRID_SIZE,
-                                bmp_y, sg_y_cols, sg_y_rows);
-    selective_zero_kept_regions(item->diff.cb_diff, chr_w, chr_h, SELECTIVE_SUBGRID_SIZE,
-                                bmp_cb, sg_cb_cols, sg_cb_rows);
-    selective_zero_kept_regions(item->diff.cr_diff, chr_w, chr_h, SELECTIVE_SUBGRID_SIZE,
-                                bmp_cr, sg_cr_cols, sg_cr_rows);
-
-    /* 第5步: 计算 DCT 残差 */
-    size_t cur_y_size  = (size_t)cur_img->width * cur_img->height;
-    size_t cur_cb_size = (size_t)cur_img->chroma_width * cur_img->chroma_height;
-    const uint8_t *p_cur_y  = cur_img->data;
-    const uint8_t *p_cur_cb = cur_img->data + cur_y_size;
-    const uint8_t *p_cur_cr = cur_img->data + cur_y_size + cur_cb_size;
-
-    selective_compute_dct_residual(item, p_cur_y, p_cur_cb, p_cur_cr,
-                                    w, h, chr_w, chr_h,
-                                    bmp_y, bmp_cb, bmp_cr,
-                                    sg_y_cols, sg_y_rows,
-                                    sg_cb_cols, sg_cb_rows,
-                                    sg_cr_cols, sg_cr_rows,
-                                    SELECTIVE_SUBGRID_SIZE);
-
-    /* 第6步: 设置输出和统计 */
-    selective_finalize_output(item, kept_bmp, total_bmp_len,
-                                sg_y_cols, sg_y_rows,
-                                sg_cb_cols, sg_cb_rows,
-                                sg_cr_cols, sg_cr_rows,
-                                SELECTIVE_SUBGRID_SIZE, kept_count,
-                                y_size, cb_size);
-
-    pipe_search_put_item(base_item);
-    return 0;
-}
-
-/* diff_selective_process: 均值判定方法 */
-int diff_selective_process(pipe_item_t *item)
-{
-    return pipe_diff_process_selective(item);
-}
-
-int diff_selective_init(void)
-{
-    DPRINTF("[diff] 初始化完成 (方法: 选择性像素-均值判定, grid=%d, threshold=%.2f)\n",
-           SELECTIVE_SUBGRID_SIZE, SELECTIVE_THRESHOLD_FACTOR);
-    return 0;
-}
-void diff_selective_cleanup(void) {}

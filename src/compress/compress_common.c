@@ -42,43 +42,6 @@ uint8_t *decompress_plane_zstd(const uint8_t *src, size_t src_len, size_t expect
 }
 
 /* ============================================================
- *  zlib 压缩/解压
- * ============================================================ */
-
-uint8_t *compress_plane_zlib(const uint8_t *src, size_t src_len, size_t *dest_len)
-{
-    uLong bound = compressBound((uLong)src_len);
-    uint8_t *buf = g_malloc(bound);
-    if (!buf) return NULL;
-
-    uLong out_len = bound;
-    int ret = compress(buf, &out_len, (const Bytef *)src, (uLong)src_len);
-    if (ret != Z_OK) {
-        g_free(buf);
-        return NULL;
-    }
-
-    *dest_len = (size_t)out_len;
-    return buf;
-}
-
-uint8_t *decompress_plane_zlib(const uint8_t *src, size_t src_len, size_t expected_len, size_t *dest_len)
-{
-    uLong out_len = (uLong)expected_len;
-    uint8_t *buf = g_malloc(out_len);
-    if (!buf) return NULL;
-
-    int ret = uncompress(buf, &out_len, (const Bytef *)src, (uLong)src_len);
-    if (ret != Z_OK) {
-        g_free(buf);
-        return NULL;
-    }
-
-    *dest_len = (size_t)out_len;
-    return buf;
-}
-
-/* ============================================================
  *  通用分发: 根据 compress_method_id 选择压缩/解压算法
  * ============================================================ */
 
@@ -88,7 +51,6 @@ const char *compress_name(void)
     const method_desc_t *m = method_get_current();
     if (!m) return "unknown";
     switch (m->compress_method_id) {
-        case 0: return "zlib";
         case 1: return "zstd";
         case 2: return "png_pred+zstd";
         default: return "unknown";
@@ -98,27 +60,17 @@ const char *compress_name(void)
 /* 压缩单个平面 (根据当前方法选择) */
 uint8_t *compress_plane(const uint8_t *src, size_t src_len, size_t *dest_len)
 {
-    const method_desc_t *m = method_get_current();
-    if (!m) return NULL;
-    switch (m->compress_method_id) {
-        case 0: return compress_plane_zlib(src, src_len, dest_len);
-        case 1: return compress_plane_zstd(src, src_len, dest_len);
-        case 2: return compress_plane_zstd(src, src_len, dest_len);  /* PNG pred 内部处理 */
-        default: return compress_plane_zstd(src, src_len, dest_len);
-    }
+    return compress_plane_zstd(src, src_len, dest_len);
 }
 
 uint8_t *cmp_decompress_plane(const uint8_t *src, size_t src_len,
                                size_t expected_len, int method,
                                size_t *dest_len)
 {
-    if (method == 0) {
-        return decompress_plane_zlib(src, src_len, expected_len, dest_len);
-    } else {
-        /* method 1 (zstd) 和 method 2 (PNG_pred+zstd) 都先用 zstd 解压
-         * method 2 的调用者需要后续使用 png_pred_decompress_plane 进行逆向滤波 */
-        return decompress_plane_zstd(src, src_len, expected_len, dest_len);
-    }
+    (void)method;
+    /* method 1 (zstd) 和 method 2 (PNG_pred+zstd) 都先用 zstd 解压
+     * method 2 的调用者需要后续使用 png_pred_decompress_plane 进行逆向滤波 */
+    return decompress_plane_zstd(src, src_len, expected_len, dest_len);
 }
 
 /* ============================================================

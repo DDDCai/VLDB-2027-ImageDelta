@@ -291,22 +291,6 @@ void exp_stats_finish(void)
     g_result_fp = NULL;
 }
 
-void exp_stats_update(int is_base, size_t orig_size, size_t cmp_size)
-{
-    g_exp_stats.total_images++;
-    g_exp_stats.orig_total += (uint64_t)orig_size;
-
-    if (is_base) {
-        g_exp_stats.base_images++;
-        g_exp_stats.output_total += (uint64_t)orig_size;
-    } else {
-        g_exp_stats.nonbase_images++;
-        g_exp_stats.nonbase_orig += (uint64_t)orig_size;
-        g_exp_stats.nonbase_output += (uint64_t)cmp_size;
-        g_exp_stats.output_total += (uint64_t)cmp_size;
-    }
-}
-
 uint64_t exp_stats_pipe_start(int pipe_index)
 {
     (void)pipe_index;

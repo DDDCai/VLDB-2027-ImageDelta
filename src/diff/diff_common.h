@@ -127,6 +127,22 @@ void selective_compute_dct_residual(pipe_item_t *item,
                                       int sg_cr_cols, int sg_cr_rows,
                                       int grid);
 
+/* 熵值判定共享函数 (diff_selective.c 中定义, diff_entropy.c 中调用) */
+void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
+                        int grid_size,
+                        uint32_t (*histograms)[256], int *sg_counts,
+                        int *subgrid_cols, int *subgrid_rows,
+                        int offset_x, int offset_y,
+                        int base_w, int base_h);
+
+void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
+                      int sg_cols, int sg_rows,
+                      double threshold,
+                      uint8_t *kept_bmp,
+                      int offset_x, int offset_y,
+                      int base_w, int base_h,
+                      int grid_size);
+
 #if DEBUG_DIFF_VISUALIZE
 void visualize_dct_diff(const char *base_name,
                         const char *comp_name,

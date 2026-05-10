@@ -35,6 +35,7 @@ EXPERIMENTS=(
     "3|ImDedup_zstd|0|DCT块去重 + zstd压缩"
     "4|PixelSub_PNGzstd|0|像素减法 + PNG_pred+zstd压缩"
     "5|PixelEntropy_JPEG|0|选择性像素(熵值判定) + JPEG差量"
+    "6|PixelEntropy_QUANT|0|选择性像素(熵值判定) + QUANT差量"
 )
 
 # ==================== 函数定义 ====================

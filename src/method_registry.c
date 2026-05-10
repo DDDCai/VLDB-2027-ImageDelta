@@ -39,8 +39,6 @@ extern void diff_imdedup_cleanup(void);
 extern int  diff_imdedup_process(pipe_item_t *item);
 
 /* ---- Compress 方法 ---- */
-extern int  compress_general_init(void);
-extern void compress_general_cleanup(void);
 
 /* 独立压缩方法的 init/cleanup/process 函数 */
 extern int  compress_pixel_sub_init(void);

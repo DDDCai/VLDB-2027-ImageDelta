@@ -12,12 +12,6 @@ static const char *g_output_dir = NULL;
 int pipe_write_init(void) { return 0; }
 void pipe_write_cleanup(void) { g_output_dir = NULL; }
 
-/* 设置输出目录 (由 pipeline 在创建时调用) */
-void pipe_write_set_output_dir(const char *dir)
-{
-    g_output_dir = dir;
-}
-
 int pipe_write_process(pipe_item_t *item, const char *output_dir)
 {
     if (!item) return -1;

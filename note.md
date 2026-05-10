@@ -8,6 +8,9 @@
 不处理色度（现在把色度的entropy阈值乘以-1了的）
 
 新增一个方法DELTA_QUANT：该方法与METHOD_PIXEL_ENTROPY基本相同，区别在于两者对像素差量的压缩方式不同：METHOD_PIXEL_ENTROPY用RLE+ZSTD压缩差量；DELTA_QUANT则会先将差量除以一个DELTA_QUANT_DIV系数，然后再用RLE+ZSTD压缩。恢复时，DELTA_QUANT则先解压ZSTD+RLE，然后乘以DELTA_QUANT_DIV得到差量。
+现在增加一个新方法DELTA_QUANT：它与PIXEL_ENTROPY方法几乎是一样的，区别在于——新方法在diff阶段
 
 <!-- selective_encode_kept_dct、compress_dct_residuals、init_cur_pixel_buf、apply_pixel_layout_optimized、apply_base_plus_diff、decode_kept_jpeg、fill_kept_pixels、decompress_dct_residuals、apply_dct_residuals、apply_kept_dct出现重复，可以提取成公共函数放进单独的文件。可以不放进compress.common.c，因为那个文件已经很大了。可以为这两个两方法单独开一个公共c文件保存公共函数。并且，数据结构pixel_diff_t、dct_residual_t、kept_data_t也是重复的。 -->
 <!-- jpeg_encode_delta为什么4：4：4的时候不能用write_raw_data？为什么要分两种情况讨论？ -->
+
+<!-- entropy_classify_subgrids没有考虑offset对齐，没对齐的部分没必要计算熵值 -->
