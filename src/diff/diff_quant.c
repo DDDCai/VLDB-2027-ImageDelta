@@ -6,7 +6,6 @@
  * 目的是降低差量精度从而提高压缩率（更多子图判为可丢弃）。
  */
 #include "diff_common.h"
-#include <math.h>
 
 /* 声明在 diff_selective.c 中定义的共享函数 */
 extern int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
@@ -28,6 +27,7 @@ extern void selective_finalize_output(pipe_item_t *item,
 
 /* entropy_scan_plane / entropy_classify / entropy_classify_subgrids 声明在 diff_common.h */
 
+#if DEBUG_DIFF_VISUALIZE
 /**
  * dump_y_diff - 将 Y 分量像素差量写入文本文件供分析
  * 格式: 空格分隔的二维网格，每个值是 uint8_t 差量
@@ -65,6 +65,7 @@ static void dump_y_diff(const uint8_t *diff, int w, int h,
     fclose(fp);
     DPRINTF("[diff:quant] Y差量dump: %s (%dx%d)\n", path, w, h);
 }
+#endif  /* DEBUG_DIFF_VISUALIZE */
 
 /**
  * quantize_diff - 对像素差量进行量化 (lossy)
@@ -114,10 +115,12 @@ int diff_quant_process(pipe_item_t *item)
         return -1;
     }
 
+    #if DEBUG_DIFF_VISUALIZE
     /* 量化前 dump Y 差量到文件，供分析差量分布规律 */
-    // dump_y_diff(item->diff.y_diff, w, h,
-    //             item->filepath,
-    //             item->output_dir ? item->output_dir : ".");
+    dump_y_diff(item->diff.y_diff, w, h,
+                item->filepath,
+                item->output_dir ? item->output_dir : ".");
+    #endif  /* DEBUG_DIFF_VISUALIZE */
 
     /* 量化像素差量 (与 diff_entropy_process 的关键区别) */
     quantize_diff(item->diff.y_diff, y_size);

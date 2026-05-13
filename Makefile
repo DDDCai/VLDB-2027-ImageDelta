@@ -101,7 +101,7 @@ SRCS = $(SRC_DIR)/main.c \
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup
 
-.PHONY: all clean
+.PHONY: all clean clangd
 
 all: dirs $(TARGET)
 
@@ -113,6 +113,36 @@ $(TARGET): $(OBJS)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 从当前 CFLAGS 生成 clangd 配置文件 (.clangd), 使用绝对路径
+clangd:
+	@{ \
+	  echo "CompileFlags:"; \
+	  echo "  Add:"; \
+	  echo "    - -Wall"; \
+	  echo "    - -Wextra"; \
+	  echo "    - -std=c11"; \
+	  echo "    - -O2"; \
+	  echo "    - -D_DEFAULT_SOURCE"; \
+	  echo "    - -I$(PROJECT_ROOT)/include"; \
+	  echo "    - -I$(PROJECT_ROOT)/$(JPEG_TURBO_DIR)/include"; \
+	  pkg-config --cflags glib-2.0 2>/dev/null | tr ' ' '\n' | while read -r flag; do \
+	    [ -n "$$flag" ] && echo "    - $$flag"; \
+	  done; \
+	  echo "    - -DMETHOD=$(METHOD)"; \
+	  echo "    - -DDEBUG_DIFF_VISUALIZE=$(DEBUG_DIFF_VISUALIZE)"; \
+	  echo "    - -DDEBUG_DIFF_DISTRIBUTION=$(DEBUG_DIFF_DISTRIBUTION)"; \
+	  echo "    - -DDEBUG_SECTION_SIZE=$(DEBUG_SECTION_SIZE)"; \
+	  echo "    - -DDEBUG_PRINTF=$(DEBUG_PRINTF)"; \
+	  echo "    - -DSELECTIVE_THRESHOLD_FACTOR=$(SELECTIVE_THRESHOLD_FACTOR)"; \
+	  echo "    - -DSELECTIVE_ENTROPY_THRESHOLD=$(SELECTIVE_ENTROPY_THRESHOLD)"; \
+	  echo "    - -DSELECTIVE_SUBGRID_SIZE=$(SELECTIVE_SUBGRID_SIZE)"; \
+	  echo "    - -DDELTA_QUANT_DIV=$(DELTA_QUANT_DIV)"; \
+	  echo "    - -DOPTIMIZE_PIXEL_LAYOUT=$(OPTIMIZE_PIXEL_LAYOUT)"; \
+	  echo "    - -DQUANT_DIV=$(QUANT_DIV)"; \
+	  echo "    - -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE)"; \
+	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \
+	} > .clangd
 
 clean:
 	rm -rf $(OBJ_DIR) $(BIN_DIR)

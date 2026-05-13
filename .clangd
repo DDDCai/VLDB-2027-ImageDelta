@@ -1,0 +1,24 @@
+CompileFlags:
+  Add:
+    - -Wall
+    - -Wextra
+    - -std=c11
+    - -O2
+    - -D_DEFAULT_SOURCE
+    - -I/home/dc/atc26/include
+    - -I/home/dc/atc26/libjpeg-turbo-1.5.2/install/include
+    - -I/usr/include/glib-2.0
+    - -I/usr/lib64/glib-2.0/include
+    - -DMETHOD=6
+    - -DDEBUG_DIFF_VISUALIZE=0
+    - -DDEBUG_DIFF_DISTRIBUTION=1
+    - -DDEBUG_SECTION_SIZE=1
+    - -DDEBUG_PRINTF=1
+    - -DSELECTIVE_THRESHOLD_FACTOR=1
+    - -DSELECTIVE_ENTROPY_THRESHOLD=0.1 
+    - -DSELECTIVE_SUBGRID_SIZE=32
+    - -DDELTA_QUANT_DIV=2
+    - -DOPTIMIZE_PIXEL_LAYOUT=0
+    - -DQUANT_DIV=16
+    - -DFEATURE_WIN_SIZE=64
+    - -DPROJECT_ROOT_DIR="/home/dc/atc26"
