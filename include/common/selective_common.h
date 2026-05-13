@@ -80,6 +80,17 @@ int apply_base_plus_diff(const cmp_data_t *cmp,
                          const pixel_diff_t *diff,
                          cur_pixel_buf_t *buf);
 
+/* signed 版本 (diff 按 int8 符号扩展后相加, METHOD_DELTA_SIGNED_QUANT 用) */
+int apply_pixel_layout_optimized_signed(const cmp_data_t *cmp,
+                                        const image_t *base_img,
+                                        const pixel_diff_t *diff,
+                                        cur_pixel_buf_t *buf);
+
+int apply_base_plus_diff_signed(const cmp_data_t *cmp,
+                                const image_t *base_img,
+                                const pixel_diff_t *diff,
+                                cur_pixel_buf_t *buf);
+
 /* 解码 kept_jpeg 为 DCT 和像素 */
 int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept);
 

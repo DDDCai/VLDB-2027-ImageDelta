@@ -80,6 +80,33 @@ void compute_plane_sub_offset(const uint8_t *cur, int cur_w, int cur_h,
     }
 }
 
+/**
+ * compute_plane_sub_s16 - 计算 int16 像素差量 (与 compute_plane_sub_offset 同逻辑, 保留符号)
+ * 供 signed_quant 等需要带符号差量的方法使用。
+ */
+void compute_plane_sub_s16(const uint8_t *cur, int cur_w, int cur_h,
+                           const uint8_t *base, int base_w, int base_h,
+                           int offset_x_px, int offset_y_px,
+                           int16_t *diff_out)
+{
+    /* 非重叠区域: diff = cur - 0 = cur */
+    for (int y = 0; y < cur_h; y++)
+        for (int x = 0; x < cur_w; x++)
+            diff_out[y * cur_w + x] = (int16_t)cur[y * cur_w + x];
+
+    /* 重叠区域: diff = cur - base */
+    for (int cy = 0; cy < cur_h; cy++) {
+        int by = cy + offset_y_px;
+        if (by < 0 || by >= base_h) continue;
+        for (int cx = 0; cx < cur_w; cx++) {
+            int bx = cx + offset_x_px;
+            if (bx < 0 || bx >= base_w) continue;
+            diff_out[cy * cur_w + cx] =
+                (int16_t)cur[cy * cur_w + cx] - (int16_t)base[by * base_w + bx];
+        }
+    }
+}
+
 /* ============================================================
  *  像素布局优化: DCT 拟合像素 (OPTIMIZE_PIXEL_LAYOUT)
  * ============================================================ */

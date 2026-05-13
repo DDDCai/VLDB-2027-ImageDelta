@@ -248,6 +248,106 @@ int apply_pixel_layout_optimized(const cmp_data_t *cmp,
     return 0;
 }
 
+/**
+ * apply_pixel_layout_optimized_signed - signed 版本: 拟合 base + diff
+ *
+ * 与 apply_pixel_layout_optimized 结构相同, 但 diff 按 (int8_t) 符号扩展:
+ *   buf = (uint8_t)((int16_t)(uint16_t)fitted_base + (int16_t)(int8_t)diff)
+ */
+int apply_pixel_layout_optimized_signed(const cmp_data_t *cmp,
+                                        const image_t *base_img,
+                                        const pixel_diff_t *diff,
+                                        cur_pixel_buf_t *buf)
+{
+    int off_x_px = (int)cmp->offset_x;
+    int off_y_px = (int)cmp->offset_y;
+    int cur_w = buf->w, cur_h = buf->h;
+    int cur_cw = buf->cw, cur_ch = buf->ch;
+    int bw = base_img->width, bh = base_img->height;
+    int bcw = base_img->chroma_width, bch = base_img->chroma_height;
+    size_t base_y_sz = (size_t)bw * bh;
+    size_t base_cb_sz = (size_t)bcw * bch;
+    const uint8_t *by_ptr = base_img->data;
+    const uint8_t *bcb_ptr = base_img->data + base_y_sz;
+    const uint8_t *bcr_ptr = base_img->data + base_y_sz + base_cb_sz;
+
+    int cur_subsampled = (cur_cw < cur_w || cur_ch < cur_h);
+    int base_subsampled = (bcw < bw || bch < bh);
+    int optimize_chroma = (cur_subsampled == base_subsampled);
+
+    size_t cur_y_sz = (size_t)cur_w * cur_h;
+    size_t cur_cb_sz = (size_t)cur_cw * cur_ch;
+    uint8_t *fit_buf_y = g_malloc(cur_y_sz);
+    uint8_t *fit_buf_cb = g_malloc(cur_cb_sz);
+    uint8_t *fit_buf_cr = g_malloc(cur_cb_sz);
+    if (!fit_buf_y || !fit_buf_cb || !fit_buf_cr) {
+        g_free(fit_buf_y); g_free(fit_buf_cb); g_free(fit_buf_cr);
+        return -1;
+    }
+    memset(fit_buf_y, 128, cur_y_sz);
+    memset(fit_buf_cb, 128, cur_cb_sz);
+    memset(fit_buf_cr, 128, cur_cb_sz);
+
+    for (int cy = 0; cy < cur_h; cy++) {
+        int by = cy + off_y_px;
+        if (by < 0 || by >= bh) continue;
+        for (int cx = 0; cx < cur_w; cx++) {
+            int bx = cx + off_x_px;
+            if (bx < 0 || bx >= bw) continue;
+            fit_buf_y[cy * cur_w + cx] = by_ptr[by * bw + bx];
+        }
+    }
+    if (optimize_chroma) {
+        int chr_ox = (cur_w > 0) ? off_x_px * cur_cw / cur_w : 0;
+        int chr_oy = (cur_h > 0) ? off_y_px * cur_ch / cur_h : 0;
+        for (int cy = 0; cy < cur_ch; cy++) {
+            int by = cy + chr_oy;
+            if (by < 0 || by >= bch) continue;
+            for (int cx = 0; cx < cur_cw; cx++) {
+                int bx = cx + chr_ox;
+                if (bx < 0 || bx >= bcw) continue;
+                fit_buf_cb[cy * cur_cw + cx] = bcb_ptr[by * bcw + bx];
+                fit_buf_cr[cy * cur_cw + cx] = bcr_ptr[by * bcw + bx];
+            }
+        }
+    }
+
+    image_t *fitted_img = NULL;
+    int fit_ret = jpeg_pixels_roundtrip(fit_buf_y, fit_buf_cb, fit_buf_cr,
+                                         cur_w, cur_h, cur_cw, cur_ch,
+                                         cmp->jpeg_head, cmp->jpeg_head_len,
+                                         &fitted_img);
+    g_free(fit_buf_y); g_free(fit_buf_cb); g_free(fit_buf_cr);
+
+    if (fit_ret == 0 && fitted_img) {
+        size_t fi_y_sz = (size_t)fitted_img->width * fitted_img->height;
+        size_t fi_cb_sz = (size_t)fitted_img->chroma_width * fitted_img->chroma_height;
+        const uint8_t *fi_y = fitted_img->data;
+        const uint8_t *fi_cb = fitted_img->data + fi_y_sz;
+        const uint8_t *fi_cr = fitted_img->data + fi_y_sz + fi_cb_sz;
+
+        int fi_w = fitted_img->width;
+        int fi_cw = fitted_img->chroma_width;
+        for (int y = 0; y < cur_h; y++)
+            for (int x = 0; x < cur_w; x++)
+                buf->y[y * cur_w + x] = (uint8_t)(
+                    (int16_t)(uint16_t)fi_y[y * fi_w + x] +
+                    (int16_t)(int8_t)diff->y[y * cur_w + x]);
+        for (int y = 0; y < cur_ch; y++)
+            for (int x = 0; x < cur_cw; x++) {
+                buf->cb[y * cur_cw + x] = (uint8_t)(
+                    (int16_t)(uint16_t)fi_cb[y * fi_cw + x] +
+                    (int16_t)(int8_t)diff->cb[y * cur_cw + x]);
+                buf->cr[y * cur_cw + x] = (uint8_t)(
+                    (int16_t)(uint16_t)fi_cr[y * fi_cw + x] +
+                    (int16_t)(int8_t)diff->cr[y * cur_cw + x]);
+            }
+        image_destroy(fitted_img);
+    }
+
+    return 0;
+}
+
 int apply_base_plus_diff(const cmp_data_t *cmp,
                          const image_t *base_img,
                          const pixel_diff_t *diff,
@@ -332,6 +432,113 @@ int apply_base_plus_diff(const cmp_data_t *cmp,
             if (bx < 0 || bx >= use_bcw) continue;
             buf->cb[cy * cur_cw + cx] = use_bcb[by * use_bcw + bx] + diff->cb[cy * cur_cw + cx];
             buf->cr[cy * cur_cw + cx] = use_bcr[by * use_bcw + bx] + diff->cr[cy * cur_cw + cx];
+        }
+    }
+    g_free(tmp_cb_buf);
+    g_free(tmp_cr_buf);
+
+    return 0;
+}
+
+/**
+ * apply_base_plus_diff_signed - signed 版本: base + diff (diff 为 int8 存于 uint8)
+ *
+ * 与 apply_base_plus_diff 结构相同, 但 diff 按 (int8_t) 符号扩展后与 base 相加:
+ *   buf = (uint8_t)((int16_t)(uint16_t)base + (int16_t)(int8_t)diff)
+ * 保证 int8 符号位正确解释。
+ */
+int apply_base_plus_diff_signed(const cmp_data_t *cmp,
+                                const image_t *base_img,
+                                const pixel_diff_t *diff,
+                                cur_pixel_buf_t *buf)
+{
+    int off_x_px = (int)cmp->offset_x;
+    int off_y_px = (int)cmp->offset_y;
+    int cur_w = buf->w, cur_h = buf->h;
+    int cur_cw = buf->cw, cur_ch = buf->ch;
+    int bw = base_img->width, bh = base_img->height;
+    int bcw = base_img->chroma_width, bch = base_img->chroma_height;
+    size_t base_y_sz = (size_t)bw * bh;
+    size_t base_cb_sz = (size_t)bcw * bch;
+    const uint8_t *by_ptr = base_img->data;
+    const uint8_t *bcb_ptr = base_img->data + base_y_sz;
+    const uint8_t *bcr_ptr = base_img->data + base_y_sz + base_cb_sz;
+
+    /* Y 分量 */
+    if (off_x_px != 0 || off_y_px != 0) {
+        for (int y = 0; y < cur_h; y++)
+            memcpy(buf->y + y * cur_w, diff->y + y * cur_w, cur_w);
+        for (int cy = 0; cy < cur_h; cy++) {
+            int by = cy + off_y_px;
+            if (by < 0 || by >= bh) continue;
+            for (int cx = 0; cx < cur_w; cx++) {
+                int bx = cx + off_x_px;
+                if (bx < 0 || bx >= bw) continue;
+                buf->y[cy * cur_w + cx] = (uint8_t)(
+                    (int16_t)(uint16_t)by_ptr[by * bw + bx] +
+                    (int16_t)(int8_t)diff->y[cy * cur_w + cx]);
+            }
+        }
+    } else {
+        int overlap_w = cur_w < bw ? cur_w : bw;
+        int overlap_h = cur_h < bh ? cur_h : bh;
+        for (int y = 0; y < cur_h; y++) {
+            for (int x = 0; x < cur_w; x++) {
+                if (y < overlap_h && x < overlap_w)
+                    buf->y[y * cur_w + x] = (uint8_t)(
+                        (int16_t)(uint16_t)by_ptr[y * bw + x] +
+                        (int16_t)(int8_t)diff->y[y * cur_w + x]);
+                else
+                    buf->y[y * cur_w + x] = diff->y[y * cur_w + x];
+            }
+        }
+    }
+
+    /* Cb/Cr 分量 */
+    int chr_off_x = (cur_w > 0) ? (int)cmp->offset_x * cur_cw / cur_w : 0;
+    int chr_off_y = (cur_h > 0) ? (int)cmp->offset_y * cur_ch / cur_h : 0;
+    int cur_subsampled = (cur_cw < cur_w || cur_ch < cur_h);
+    int base_subsampled = (bcw < bw || bch < bh);
+    const uint8_t *use_bcb = bcb_ptr;
+    const uint8_t *use_bcr = bcr_ptr;
+    int use_bcw = bcw, use_bch = bch;
+    uint8_t *tmp_cb_buf = NULL;
+    uint8_t *tmp_cr_buf = NULL;
+
+    if (cur_subsampled && !base_subsampled) {
+        int ds_w, ds_h;
+        tmp_cb_buf = downsample_plane_2x(bcb_ptr, bcw, bch, &ds_w, &ds_h);
+        tmp_cr_buf = downsample_plane_2x(bcr_ptr, bcw, bch, &ds_w, &ds_h);
+        if (tmp_cb_buf && tmp_cr_buf) {
+            use_bcb = tmp_cb_buf; use_bcr = tmp_cr_buf;
+            use_bcw = ds_w; use_bch = ds_h;
+        }
+    } else if (!cur_subsampled && base_subsampled) {
+        int us_w, us_h;
+        tmp_cb_buf = upsample_plane_2x(bcb_ptr, bcw, bch, &us_w, &us_h);
+        tmp_cr_buf = upsample_plane_2x(bcr_ptr, bcw, bch, &us_w, &us_h);
+        if (tmp_cb_buf && tmp_cr_buf) {
+            use_bcb = tmp_cb_buf; use_bcr = tmp_cr_buf;
+            use_bcw = us_w; use_bch = us_h;
+        }
+    }
+
+    for (int y = 0; y < cur_ch; y++)
+        memcpy(buf->cb + y * cur_cw, diff->cb + y * cur_cw, cur_cw);
+    for (int y = 0; y < cur_ch; y++)
+        memcpy(buf->cr + y * cur_cw, diff->cr + y * cur_cw, cur_cw);
+    for (int cy = 0; cy < cur_ch; cy++) {
+        int by = cy + chr_off_y;
+        if (by < 0 || by >= use_bch) continue;
+        for (int cx = 0; cx < cur_cw; cx++) {
+            int bx = cx + chr_off_x;
+            if (bx < 0 || bx >= use_bcw) continue;
+            buf->cb[cy * cur_cw + cx] = (uint8_t)(
+                (int16_t)(uint16_t)use_bcb[by * use_bcw + bx] +
+                (int16_t)(int8_t)diff->cb[cy * cur_cw + cx]);
+            buf->cr[cy * cur_cw + cx] = (uint8_t)(
+                (int16_t)(uint16_t)use_bcr[by * use_bcw + bx] +
+                (int16_t)(int8_t)diff->cr[cy * cur_cw + cx]);
         }
     }
     g_free(tmp_cb_buf);

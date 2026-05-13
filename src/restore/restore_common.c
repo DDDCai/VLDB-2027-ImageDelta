@@ -7,6 +7,8 @@
 #include <jpeglib.h>
 #include "../include/image_dedup.h"
 #include "common/image_utils.h"
+#include "common/selective_common.h"
+#include "../compress/compress_common.h"
 #include "restore_common.h"
 
 /* ============================================================
@@ -314,6 +316,7 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
         case METHOD_PIXEL_ENTROPY:
         case METHOD_DELTA_JPEG:
         case METHOD_DELTA_QUANT:
+        case METHOD_DELTA_SIGNED_QUANT:
         case METHOD_PIXEL_SUB:
         case METHOD_DCT_XOR:
             /* 非 IMDEDUP 方法共享相同的数据结构 */
@@ -345,6 +348,62 @@ void cmp_data_free(cmp_data_t *cmp)
     g_free(cmp->cr_dct_res_comp);
     g_free(cmp->cmds_comp);
     g_free(cmp->unique_jpeg_data);
+}
+
+/* ============================================================
+ *  像素差量解压 (zstd + RLE) — shared by selective/quant/signed_quant
+ * ============================================================ */
+
+int decompress_pixel_diff(const cmp_data_t *cmp,
+                          const int cur_bw[3], const int cur_bh[3],
+                          pixel_diff_t *diff)
+{
+    int cur_w = cur_bw[0] * 8;
+    int cur_h = cur_bh[0] * 8;
+    int cur_cw = cur_bw[1] * 8;
+    int cur_ch = cur_bh[1] * 8;
+    get_pixel_dims_from_jpeg_head(cmp->jpeg_head, cmp->jpeg_head_len,
+                                  &cur_w, &cur_h, &cur_cw, &cur_ch);
+
+    size_t y_plane_size = (size_t)cur_w * cur_h;
+    size_t cb_plane_size = (size_t)cur_cw * cur_ch;
+
+    uint8_t *y_decomp = cmp_decompress_plane(cmp->y_comp, cmp->y_comp_len,
+                                              y_plane_size * 2, cmp->compress_method, &diff->y_len);
+    uint8_t *cb_decomp = cmp_decompress_plane(cmp->cb_comp, cmp->cb_comp_len,
+                                               cb_plane_size * 4, cmp->compress_method, &diff->cb_len);
+    uint8_t *cr_decomp = cmp_decompress_plane(cmp->cr_comp, cmp->cr_comp_len,
+                                               cb_plane_size * 4, cmp->compress_method, &diff->cr_len);
+
+    if (!y_decomp || !cb_decomp || !cr_decomp) {
+        fprintf(stderr, "[restore] 差量解压失败\n");
+        g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+        return -1;
+    }
+
+    DPRINTF("[restore] 像素差量解压完成 (RLE前): Y=%zu, Cb=%zu, Cr=%zu bytes\n",
+           diff->y_len, diff->cb_len, diff->cr_len);
+
+    size_t y_rle_len = 0, cb_rle_len = 0, cr_rle_len = 0;
+    diff->y = rle_decode_zeros(y_decomp, diff->y_len, &y_rle_len);
+    diff->cb = rle_decode_zeros(cb_decomp, diff->cb_len, &cb_rle_len);
+    diff->cr = rle_decode_zeros(cr_decomp, diff->cr_len, &cr_rle_len);
+
+    g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+
+    if (!diff->y || !diff->cb || !diff->cr) {
+        fprintf(stderr, "[restore] RLE 解码失败\n");
+        g_free(diff->y); g_free(diff->cb); g_free(diff->cr);
+        return -1;
+    }
+
+    diff->y_len = y_rle_len;
+    diff->cb_len = cb_rle_len;
+    diff->cr_len = cr_rle_len;
+
+    DPRINTF("[restore] 像素差量RLE解码完成: Y=%zu, Cb=%zu, Cr=%zu bytes\n",
+           diff->y_len, diff->cb_len, diff->cr_len);
+    return 0;
 }
 
 /* ============================================================

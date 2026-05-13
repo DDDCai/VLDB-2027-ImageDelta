@@ -411,6 +411,151 @@ int selective_compute_pixel_diff(pipe_item_t *item,
 }
 
 /**
+ * selective_compute_pixel_diff_s16 - int16 版本像素域减法差量
+ *
+ * 与 selective_compute_pixel_diff 结构相同, 但输出 int16_t* (保留符号),
+ * 供 signed_quant 等需要带符号差量的方法使用。
+ * 调用者负责释放返回的 int16_t 缓冲区。
+ */
+int selective_compute_pixel_diff_s16(pipe_item_t *item,
+                                      const pipe_item_t *base_item,
+                                      int16_t offset_x_px, int16_t offset_y_px,
+                                      int *out_need_layout_opt,
+                                      int16_t **out_y_diff, size_t *out_y_size,
+                                      int16_t **out_cb_diff, size_t *out_cb_size,
+                                      int16_t **out_cr_diff, size_t *out_cr_size)
+{
+    const image_t *cur_img  = item->image;
+    const image_t *base_img = base_item->image;
+
+    int w          = cur_img->width;
+    int h          = cur_img->height;
+    int chr_w      = cur_img->chroma_width;
+    int chr_h      = cur_img->chroma_height;
+    int base_w     = base_img->width;
+    int base_h     = base_img->height;
+    int base_chr_w = base_img->chroma_width;
+    int base_chr_h = base_img->chroma_height;
+
+    size_t y_size  = (size_t)w * h;
+    size_t cb_size = (size_t)chr_w * chr_h;
+
+    int16_t *y_s16  = g_malloc_n(y_size, sizeof(int16_t));
+    int16_t *cb_s16 = g_malloc_n(cb_size, sizeof(int16_t));
+    int16_t *cr_s16 = g_malloc_n(cb_size, sizeof(int16_t));
+    if (!y_s16 || !cb_s16 || !cr_s16) {
+        g_free(y_s16); g_free(cb_s16); g_free(cr_s16);
+        return -1;
+    }
+
+    size_t cur_y_size  = (size_t)cur_img->width * cur_img->height;
+    size_t cur_cb_size = (size_t)cur_img->chroma_width * cur_img->chroma_height;
+    size_t base_y_size = (size_t)base_img->width * base_img->height;
+    size_t base_cb_size = (size_t)base_img->chroma_width * base_img->chroma_height;
+
+    const uint8_t *p_cur_y  = cur_img->data;
+    const uint8_t *p_cur_cb = cur_img->data + cur_y_size;
+    const uint8_t *p_cur_cr = cur_img->data + cur_y_size + cur_cb_size;
+    const uint8_t *p_base_y  = base_img->data;
+    const uint8_t *p_base_cb = base_img->data + base_y_size;
+    const uint8_t *p_base_cr = base_img->data + base_y_size + base_cb_size;
+
+    int cur_subsampled  = (chr_w < w || chr_h < h);
+    int base_subsampled = (base_chr_w < base_w || base_chr_h < base_h);
+    int same_subsampling = (cur_subsampled == base_subsampled);
+
+    int need_layout_opt = OPTIMIZE_PIXEL_LAYOUT &&
+        (offset_x_px % 8 != 0 || offset_y_px % 8 != 0) &&
+        item->jpeg_head && item->jpeg_head_len > 0;
+
+    if (need_layout_opt) {
+        image_t *fitted_img = NULL;
+        int optimize_chroma = same_subsampling;
+        int ret = create_fitted_base_image(
+            w, h, chr_w, chr_h,
+            p_base_y, base_w, base_h, p_base_cb, p_base_cr, base_chr_w, base_chr_h,
+            offset_x_px, offset_y_px,
+            optimize_chroma,
+            item->jpeg_head, item->jpeg_head_len,
+            &fitted_img);
+
+        if (ret == 0 && fitted_img) {
+            item->diff.flags = CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED;
+            size_t fit_y_sz = (size_t)fitted_img->width * fitted_img->height;
+            size_t fit_cb_sz = (size_t)fitted_img->chroma_width * fitted_img->chroma_height;
+            const uint8_t *fit_y = fitted_img->data;
+            const uint8_t *fit_cb = fitted_img->data + fit_y_sz;
+            const uint8_t *fit_cr = fitted_img->data + fit_y_sz + fit_cb_sz;
+
+            compute_plane_sub_s16(p_cur_y, w, h, fit_y,
+                                  fitted_img->width, fitted_img->height,
+                                  0, 0, y_s16);
+            compute_plane_sub_s16(p_cur_cb, chr_w, chr_h, fit_cb,
+                                  fitted_img->chroma_width, fitted_img->chroma_height,
+                                  0, 0, cb_s16);
+            compute_plane_sub_s16(p_cur_cr, chr_w, chr_h, fit_cr,
+                                  fitted_img->chroma_width, fitted_img->chroma_height,
+                                  0, 0, cr_s16);
+
+            image_destroy(fitted_img);
+            *out_need_layout_opt = 1;
+            *out_y_diff = y_s16;  *out_y_size = y_size;
+            *out_cb_diff = cb_s16; *out_cb_size = cb_size;
+            *out_cr_diff = cr_s16; *out_cr_size = cb_size;
+            return 0;
+        } else {
+            need_layout_opt = 0;
+            fprintf(stderr, "[pipe_diff:signed_quant] 像素布局优化失败, 回退到旧方法\n");
+        }
+    }
+
+    *out_need_layout_opt = 0;
+
+    compute_plane_sub_s16(p_cur_y, w, h, p_base_y, base_w, base_h,
+                          offset_x_px, offset_y_px, y_s16);
+
+    int chr_offset_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
+    int chr_offset_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
+
+    const uint8_t *use_base_cb = p_base_cb;
+    const uint8_t *use_base_cr = p_base_cr;
+    int use_base_chr_w = base_chr_w;
+    int use_base_chr_h = base_chr_h;
+    uint8_t *tmp_cb_buf2 = NULL;
+    uint8_t *tmp_cr_buf2 = NULL;
+
+    if (cur_subsampled && !base_subsampled) {
+        int ds_w, ds_h;
+        tmp_cb_buf2 = downsample_plane_2x(p_base_cb, base_chr_w, base_chr_h, &ds_w, &ds_h);
+        tmp_cr_buf2 = downsample_plane_2x(p_base_cr, base_chr_w, base_chr_h, &ds_w, &ds_h);
+        if (tmp_cb_buf2 && tmp_cr_buf2) {
+            use_base_cb = tmp_cb_buf2; use_base_cr = tmp_cr_buf2;
+            use_base_chr_w = ds_w; use_base_chr_h = ds_h;
+        }
+    } else if (!cur_subsampled && base_subsampled) {
+        int us_w, us_h;
+        tmp_cb_buf2 = upsample_plane_2x(p_base_cb, base_chr_w, base_chr_h, &us_w, &us_h);
+        tmp_cr_buf2 = upsample_plane_2x(p_base_cr, base_chr_w, base_chr_h, &us_w, &us_h);
+        if (tmp_cb_buf2 && tmp_cr_buf2) {
+            use_base_cb = tmp_cb_buf2; use_base_cr = tmp_cr_buf2;
+            use_base_chr_w = us_w; use_base_chr_h = us_h;
+        }
+    }
+
+    compute_plane_sub_s16(p_cur_cb, chr_w, chr_h, use_base_cb, use_base_chr_w, use_base_chr_h,
+                          chr_offset_x, chr_offset_y, cb_s16);
+    compute_plane_sub_s16(p_cur_cr, chr_w, chr_h, use_base_cr, use_base_chr_w, use_base_chr_h,
+                          chr_offset_x, chr_offset_y, cr_s16);
+    g_free(tmp_cb_buf2);
+    g_free(tmp_cr_buf2);
+
+    *out_y_diff = y_s16;  *out_y_size = y_size;
+    *out_cb_diff = cb_s16; *out_cb_size = cb_size;
+    *out_cr_diff = cr_s16; *out_cr_size = cb_size;
+    return 0;
+}
+
+/**
  * selective_compute_dct_residual - 计算 DCT 残差
  * 对非保留区域，计算原始DCT与模拟DCT的XOR
  */

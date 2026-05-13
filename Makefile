@@ -15,6 +15,7 @@ PROJECT_ROOT ?= $(shell pwd)
 #    4 = METHOD_PIXEL_SUB_PNG     (像素减法 + PNG_pred+zstd)
 #    5 = METHOD_DELTA_JPEG        (选择性像素-熵值 + JPEG差量)
 #    6 = METHOD_DELTA_QUANT       (量化差量-熵值 + zstd)
+#    7 = METHOD_DELTA_SIGNED_QUANT(带符号有损量化差量-熵值 + zstd)
 # ============================================================
 METHOD ?= 2
 
@@ -26,7 +27,7 @@ FEATURE_WIN_SIZE ?= 64
 SELECTIVE_THRESHOLD_FACTOR ?= 1
 SELECTIVE_ENTROPY_THRESHOLD ?= 0.1 # useless
 SELECTIVE_SUBGRID_SIZE ?= 32
-DELTA_QUANT_DIV ?= 2
+DELTA_QUANT_DIV ?= 10
 
 # 像素布局优化
 OPTIMIZE_PIXEL_LAYOUT ?= 0
@@ -80,6 +81,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/diff/diff_selective.c \
        $(SRC_DIR)/diff/diff_entropy.c \
        $(SRC_DIR)/diff/diff_quant.c \
+       $(SRC_DIR)/diff/diff_signed_quant.c \
        $(SRC_DIR)/diff/diff_imdedup.c \
        $(SRC_DIR)/compress/compress_common.c \
        $(SRC_DIR)/compress/compress_format.c \
@@ -96,7 +98,8 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/restore/restore_selective.c \
        $(SRC_DIR)/restore/restore_imdedup.c \
        $(SRC_DIR)/restore/restore_delta_jpeg.c \
-       $(SRC_DIR)/restore/restore_quant.c
+       $(SRC_DIR)/restore/restore_quant.c \
+       $(SRC_DIR)/restore/restore_signed_quant.c
 
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup

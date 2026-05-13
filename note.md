@@ -7,7 +7,7 @@
 
 不处理色度（现在把色度的entropy阈值乘以-1了的）
 
-现在增加一个新方法DELTA_QUANT：它与PIXEL_ENTROPY方法几乎是一样的，区别在于——新方法在diff阶段对像素差量先进行量化（即每个像素差量除以一个系数DELTA_QUANT_DIV），然后再进入entropy_classify_subgrids阶段，此后的流程不变。在恢复阶段对解压后的差量需要进行反量化（即乘以DELTA_QUANT_DIV）。这个方法的目的是通过降低差量的精度来进一步减少需要保留的像素数量，从而提高压缩率。
+<!-- 现在增加一个新方法DELTA_QUANT：它与PIXEL_ENTROPY方法几乎是一样的，区别在于——新方法在diff阶段对像素差量先进行量化（即每个像素差量除以一个系数DELTA_QUANT_DIV），然后再进入entropy_classify_subgrids阶段，此后的流程不变。在恢复阶段对解压后的差量需要进行反量化（即乘以DELTA_QUANT_DIV）。这个方法的目的是通过降低差量的精度来进一步减少需要保留的像素数量，从而提高压缩率。 -->
 ------中途问题：现在的quant方法在把像素编码成JPEG的时候是直接用原始JPEG head并且最后写进文件的。应该用最佳哈夫曼编码表。
 
 <!-- selective_encode_kept_dct、compress_dct_residuals、init_cur_pixel_buf、apply_pixel_layout_optimized、apply_base_plus_diff、decode_kept_jpeg、fill_kept_pixels、decompress_dct_residuals、apply_dct_residuals、apply_kept_dct出现重复，可以提取成公共函数放进单独的文件。可以不放进compress.common.c，因为那个文件已经很大了。可以为这两个两方法单独开一个公共c文件保存公共函数。并且，数据结构pixel_diff_t、dct_residual_t、kept_data_t也是重复的。 -->
@@ -17,6 +17,14 @@
 
 
 每个子图差量取最小值，然后算与最小值的差值（或者均值）
+
+<!-- 增加一个新的DELTA_SIGNED_QUANT方法。目的是为了解决DELTA_QUANT方法的负数差量的量化精度损失问题。
+（1）在计算像素差量时，该方法改用int16保存初步差量。
+（2）不再有单独的量化环节，而是与子图分类合并到一起。
+（3）首先扫描子图，如果一个子图包含绝对值大于127的差量（>+127或<-127），则该子图保留DCT。剩下的子图差量绝对值均小于127，所以都可以用int8保存。
+（3）按int8类型量化剩下的差量。后续步骤与PIXEL_ENTROPY相同，选择熵小的子图压缩，熵大的保留DCT。
+（4）恢复时，差量按照int8类型进行反量化和恢复。
+这么做的目的是在使用单字节的情况下保留差量的符号，避免了精度损失。 -->
 
 
 

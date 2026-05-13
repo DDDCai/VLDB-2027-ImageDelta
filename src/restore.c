@@ -8,7 +8,6 @@
  *   4. 用 JPEG 头 + 恢复的 DCT 系数重新编码为 JPG
  */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -44,7 +43,8 @@ static int restore_single(const char *cmp_path, const char *output_dir)
         cmp.diff_method != METHOD_IMDEDUP &&
         cmp.diff_method != METHOD_PIXEL_SUB_PNG &&
         cmp.diff_method != METHOD_DELTA_JPEG &&
-        cmp.diff_method != METHOD_DELTA_QUANT) {
+        cmp.diff_method != METHOD_DELTA_QUANT &&
+        cmp.diff_method != METHOD_DELTA_SIGNED_QUANT) {
         fprintf(stderr, "[restore] 不支持的差量方法 (diff_method=%u)\n", cmp.diff_method);
         cmp_data_free(&cmp);
         return -1;
@@ -97,6 +97,8 @@ static int restore_single(const char *cmp_path, const char *output_dir)
         ret = restore_by_delta_jpeg(output_path, &cmp, base_dct, cur_bw, cur_bh);
     } else if (cmp.diff_method == METHOD_DELTA_QUANT) {
         ret = restore_by_quant(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    } else if (cmp.diff_method == METHOD_DELTA_SIGNED_QUANT) {
+        ret = restore_by_signed_quant(output_path, &cmp, base_dct, cur_bw, cur_bh);
     }
 
     /* 清理公共资源 */

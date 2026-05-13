@@ -78,6 +78,11 @@ void compute_plane_sub_offset(const uint8_t *cur, int cur_w, int cur_h,
                               int offset_x_px, int offset_y_px,
                               uint8_t *diff_out);
 
+void compute_plane_sub_s16(const uint8_t *cur, int cur_w, int cur_h,
+                           const uint8_t *base, int base_w, int base_h,
+                           int offset_x_px, int offset_y_px,
+                           int16_t *diff_out);
+
 /**
  * create_fitted_base_image - 创建 DCT 拟合的 base 像素图
  *
@@ -153,6 +158,26 @@ int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int ch
                                int *out_sg_cr_cols, int *out_sg_cr_rows,
                                size_t *out_bmp_y_len, size_t *out_bmp_cb_len, size_t *out_bmp_cr_len,
                                int *out_kept_count);
+
+/* entropy_classify_subgrids_merge - OR-merge 变体，用于 signed_quant 等已有 bmp 的场景 */
+int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
+                                     int need_layout_opt,
+                                     int16_t offset_x_px, int16_t offset_y_px,
+                                     const pipe_item_t *base_item,
+                                     uint8_t *kept_bmp,
+                                     int sg_y_cols, int sg_y_rows,
+                                     int sg_cb_cols, int sg_cb_rows,
+                                     int sg_cr_cols, int sg_cr_rows,
+                                     size_t bmp_y_len, size_t bmp_cb_len, size_t bmp_cr_len);
+
+/* selective_compute_pixel_diff_s16 - int16 版像素差量计算 (signed_quant 用) */
+int selective_compute_pixel_diff_s16(pipe_item_t *item,
+                                      const pipe_item_t *base_item,
+                                      int16_t offset_x_px, int16_t offset_y_px,
+                                      int *out_need_layout_opt,
+                                      int16_t **out_y_diff, size_t *out_y_size,
+                                      int16_t **out_cb_diff, size_t *out_cb_size,
+                                      int16_t **out_cr_diff, size_t *out_cr_size);
 
 #if DEBUG_DIFF_VISUALIZE
 void visualize_dct_diff(const char *base_name,

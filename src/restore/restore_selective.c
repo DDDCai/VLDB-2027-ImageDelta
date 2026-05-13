@@ -4,76 +4,12 @@
  * 步骤1 (解压像素差量) 使用 zstd+RLE, 其余步骤使用 selective_common 共享函数。
  */
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <jpeglib.h>
 #include "image_dedup.h"
 #include "common/image_utils.h"
 #include "common/selective_common.h"
 #include "restore_common.h"
 #include "restore_methods.h"
-
-extern uint8_t *cmp_decompress_plane(const uint8_t *src, size_t src_len,
-                                      size_t expected_len, int method,
-                                      size_t *dest_len);
-
-extern uint8_t *rle_decode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len);
-
-/* ============================================================
- *  步骤1: 解压像素域差量 (zstd + RLE)
- * ============================================================ */
-
-static int decompress_pixel_diff(const cmp_data_t *cmp,
-                                  const int cur_bw[3], const int cur_bh[3],
-                                  pixel_diff_t *diff)
-{
-    int cur_w = cur_bw[0] * 8;
-    int cur_h = cur_bh[0] * 8;
-    int cur_cw = cur_bw[1] * 8;
-    int cur_ch = cur_bh[1] * 8;
-    get_pixel_dims_from_jpeg_head(cmp->jpeg_head, cmp->jpeg_head_len,
-                                  &cur_w, &cur_h, &cur_cw, &cur_ch);
-
-    size_t y_plane_size = (size_t)cur_w * cur_h;
-    size_t cb_plane_size = (size_t)cur_cw * cur_ch;
-
-    uint8_t *y_decomp = cmp_decompress_plane(cmp->y_comp, cmp->y_comp_len,
-                                              y_plane_size * 2, cmp->compress_method, &diff->y_len);
-    uint8_t *cb_decomp = cmp_decompress_plane(cmp->cb_comp, cmp->cb_comp_len,
-                                               cb_plane_size * 4, cmp->compress_method, &diff->cb_len);
-    uint8_t *cr_decomp = cmp_decompress_plane(cmp->cr_comp, cmp->cr_comp_len,
-                                               cb_plane_size * 4, cmp->compress_method, &diff->cr_len);
-
-    if (!y_decomp || !cb_decomp || !cr_decomp) {
-        fprintf(stderr, "[restore:sel] 差量解压失败\n");
-        g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
-        return -1;
-    }
-
-    DPRINTF("[restore:sel] 像素差量解压完成 (RLE前): Y=%zu, Cb=%zu, Cr=%zu bytes\n",
-           diff->y_len, diff->cb_len, diff->cr_len);
-
-    size_t y_rle_len = 0, cb_rle_len = 0, cr_rle_len = 0;
-    diff->y = rle_decode_zeros(y_decomp, diff->y_len, &y_rle_len);
-    diff->cb = rle_decode_zeros(cb_decomp, diff->cb_len, &cb_rle_len);
-    diff->cr = rle_decode_zeros(cr_decomp, diff->cr_len, &cr_rle_len);
-
-    g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
-
-    if (!diff->y || !diff->cb || !diff->cr) {
-        fprintf(stderr, "[restore:sel] RLE 解码失败\n");
-        g_free(diff->y); g_free(diff->cb); g_free(diff->cr);
-        return -1;
-    }
-
-    diff->y_len = y_rle_len;
-    diff->cb_len = cb_rle_len;
-    diff->cr_len = cr_rle_len;
-
-    DPRINTF("[restore:sel] 像素差量RLE解码完成: Y=%zu, Cb=%zu, Cr=%zu bytes\n",
-           diff->y_len, diff->cb_len, diff->cr_len);
-    return 0;
-}
 
 /* ============================================================
  *  主恢复函数

@@ -2,6 +2,7 @@
 #define RESTORE_COMMON_H
 
 #include "../include/image_dedup.h"
+#include "common/selective_common.h"
 
 /* cmp_data_t 已在 image_dedup.h 中定义 */
 
@@ -25,5 +26,10 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
                                         const uint8_t *cur_y, const uint8_t *cur_cb, const uint8_t *cur_cr,
                                         int cur_w, int cur_h, int cur_cw, int cur_ch,
                                         const uint8_t *jpeg_head, size_t jpeg_head_len);
+
+/* 像素差量解压 (zstd+RLE) — selective / quant / signed_quant 共用 */
+int decompress_pixel_diff(const cmp_data_t *cmp,
+                          const int cur_bw[3], const int cur_bh[3],
+                          pixel_diff_t *diff);
 
 #endif /* RESTORE_COMMON_H */

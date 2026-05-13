@@ -42,6 +42,10 @@ extern int  diff_quant_init(void);
 extern void diff_quant_cleanup(void);
 extern int  diff_quant_process(pipe_item_t *item);
 
+extern int  diff_signed_quant_init(void);
+extern void diff_signed_quant_cleanup(void);
+extern int  diff_signed_quant_process(pipe_item_t *item);
+
 /* ---- Compress 方法 ---- */
 
 /* 独立压缩方法的 init/cleanup/process 函数 */
@@ -89,8 +93,11 @@ extern int  restore_by_delta_jpeg(const char *output_path, const void *cmp_data,
                                    const dct_coeff_t *base_dct,
                                    const int cur_bw[3], const int cur_bh[3]);
 extern int  restore_by_quant(const char *output_path, const void *cmp_data,
-                             const dct_coeff_t *base_dct,
-                             const int cur_bw[3], const int cur_bh[3]);
+                            const dct_coeff_t *base_dct,
+                            const int cur_bw[3], const int cur_bh[3]);
+extern int  restore_by_signed_quant(const char *output_path, const void *cmp_data,
+                                     const dct_coeff_t *base_dct,
+                                     const int cur_bw[3], const int cur_bh[3]);
 
 /* ============================================================
  *  方法注册表
@@ -235,6 +242,26 @@ static const method_desc_t method_table[] = {
         .comp_cleanup       = compress_pixel_entropy_cleanup,
         .comp_process       = compress_pixel_entropy_process,
         .restore            = restore_by_quant,
+        .compress_method_id = 1,  /* zstd */
+    },
+    /* METHOD_DELTA_SIGNED_QUANT: 带符号有损量化差量(熵值判定) + zstd */
+    {
+        .method_id          = METHOD_DELTA_SIGNED_QUANT,
+        .name               = "delta_signed_quant",
+        .description        = "Signed quantized diff (entropy) + zstd",
+        .feat_init          = feature_window_init,
+        .feat_cleanup       = feature_window_cleanup,
+        .feat_process       = feature_window_process,
+        .need_pixel_decode  = 1,
+        .diff_init          = diff_signed_quant_init,
+        .diff_cleanup       = diff_signed_quant_cleanup,
+        .diff_process       = diff_signed_quant_process,
+        .diff_need_pixel    = 1,
+        .diff_need_dct      = 0,  /* 有损，不计算DCT残差 */
+        .comp_init          = compress_pixel_entropy_init,
+        .comp_cleanup       = compress_pixel_entropy_cleanup,
+        .comp_process       = compress_pixel_entropy_process,
+        .restore            = restore_by_signed_quant,
         .compress_method_id = 1,  /* zstd */
     },
 };
