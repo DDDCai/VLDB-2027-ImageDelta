@@ -29,6 +29,44 @@ extern void selective_finalize_output(pipe_item_t *item,
 /* entropy_scan_plane / entropy_classify / entropy_classify_subgrids 声明在 diff_common.h */
 
 /**
+ * dump_y_diff - 将 Y 分量像素差量写入文本文件供分析
+ * 格式: 空格分隔的二维网格，每个值是 uint8_t 差量
+ * 文件路径: <output_dir>/diffdumps/<basename>.y_diff.txt
+ */
+static void dump_y_diff(const uint8_t *diff, int w, int h,
+                        const char *filepath, const char *output_dir)
+{
+    if (!diff || !filepath || !output_dir || w <= 0 || h <= 0)
+        return;
+
+    const char *bname = get_filename_from_path(filepath);
+    if (!bname) bname = "unknown";
+
+    char dirpath[MAX_PATH_LEN * 2];
+    snprintf(dirpath, sizeof(dirpath), "%s/diffdumps", output_dir);
+    g_mkdir_with_parents(dirpath, 0755);
+
+    char path[MAX_PATH_LEN * 2];
+    snprintf(path, sizeof(path), "%s/%s.y_diff.txt", dirpath, bname);
+
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "[diff:quant] 无法创建差量dump文件: %s\n", path);
+        return;
+    }
+
+    fprintf(fp, "# %s  w=%d h=%d\n", bname, w, h);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            fprintf(fp, "%3u%s", diff[y * w + x],
+                    (x == w - 1) ? "\n" : " ");
+        }
+    }
+    fclose(fp);
+    DPRINTF("[diff:quant] Y差量dump: %s (%dx%d)\n", path, w, h);
+}
+
+/**
  * quantize_diff - 对像素差量进行量化 (lossy)
  * 每个像素差量除以 DELTA_QUANT_DIV，降低精度以减少熵值，
  * 使更多子图被判为可丢弃。
@@ -75,6 +113,11 @@ int diff_quant_process(pipe_item_t *item)
         pipe_search_put_item(base_item);
         return -1;
     }
+
+    /* 量化前 dump Y 差量到文件，供分析差量分布规律 */
+    // dump_y_diff(item->diff.y_diff, w, h,
+    //             item->filepath,
+    //             item->output_dir ? item->output_dir : ".");
 
     /* 量化像素差量 (与 diff_entropy_process 的关键区别) */
     quantize_diff(item->diff.y_diff, y_size);

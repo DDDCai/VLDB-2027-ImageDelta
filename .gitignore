@@ -5,3 +5,5 @@ libjpeg-turbo-1.5.2/
 obj/
 .vscode/
 .codebuddy/
+diffdumps/
+diff.png

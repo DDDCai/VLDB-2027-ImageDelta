@@ -14,3 +14,53 @@
 <!-- jpeg_encode_delta为什么4：4：4的时候不能用write_raw_data？为什么要分两种情况讨论？ -->
 
 <!-- entropy_classify_subgrids没有考虑offset对齐，没对齐的部分没必要计算熵值 -->
+
+
+每个子图差量取最小值，然后算与最小值的差值（或者均值）
+
+
+
+
+# 2026-05-10: 量化精度损失问题修复
+
+## 问题描述
+DELTA_QUANT 方法的量化算法存在精度损失问题。
+
+例子：`cur=0, base=1`
+1. 差量计算：`0 - 1 = -1`，存储在 uint8_t 中为 `0xFF` (有符号解释为 -1)
+2. 旧量化：`0xFF / 2 = 0x7F` (无符号除法，255/2 = 127)
+3. 旧反量化：`0x7F * 2 = 0xFE` (127 * 2 = 254)
+4. 恢复：`0xFE + 1 = 0xFF` (254 + 1 = 255，有符号为 -1)
+5. 结果：恢复了 -1，但原始是 0！错误！
+
+## 根本原因
+量化算法将 `uint8_t` 差量直接除以 DELTA_QUANT_DIV，但差量实际表示的是有符号值 [-128, 127]。
+使用无符号除法导致负数差量被错误量化。
+
+## 解决方案
+使用对称量化，将有符号差量正确量化：
+
+**量化时：**
+```c
+int8_t signed_diff = (int8_t)diff[i];
+int quantized;
+if (signed_diff >= 0) {
+    quantized = (signed_diff + DELTA_QUANT_DIV / 2) / DELTA_QUANT_DIV;
+} else {
+    quantized = (signed_diff - DELTA_QUANT_DIV / 2) / DELTA_QUANT_DIV;
+}
+```
+
+**反量化时：**
+```c
+int8_t signed_diff = (int8_t)diff[i];
+int dequantized = signed_diff * DELTA_QUANT_DIV;
+```
+
+这样保持了有符号数的对称性，避免了负数差量的错误量化。
+
+## 测试验证
+- 重新编译 METHOD=6 (DELTA_QUANT)
+- 压缩和恢复测试成功
+- 解析正常，没有错误
+
