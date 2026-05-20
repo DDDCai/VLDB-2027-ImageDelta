@@ -104,12 +104,31 @@ SRCS = $(SRC_DIR)/main.c \
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup
 
-.PHONY: all clean clangd
+# ============================================================
+#  IQA (Image Quality Assessment) 工具
+# ============================================================
+IQA_SRC_DIR  = iqa
+IQA_OBJ_DIR  = obj/iqa
+IQA_SRCS = $(IQA_SRC_DIR)/main.c \
+           $(IQA_SRC_DIR)/iqa_psnr.c \
+           $(IQA_SRC_DIR)/iqa_ssim.c
+IQA_OBJS = $(patsubst $(IQA_SRC_DIR)/%.c, $(IQA_OBJ_DIR)/%.o, $(IQA_SRCS))
+IQA_TARGET = $(BIN_DIR)/iqa
+IQA_CFLAGS = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE \
+             -I$(IQA_SRC_DIR) -I$(JPEG_TURBO_DIR)/include
+IQA_LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lm
 
-all: dirs $(TARGET)
+.PHONY: all clean clangd iqa
+all: dirs $(TARGET) $(IQA_TARGET)
 
 dirs:
-	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common
+	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common $(IQA_OBJ_DIR)
+
+$(IQA_OBJ_DIR)/%.o: $(IQA_SRC_DIR)/%.c
+	$(CC) $(IQA_CFLAGS) -c -o $@ $<
+
+$(IQA_TARGET): $(IQA_OBJS)
+	$(CC) $(IQA_CFLAGS) -o $@ $^ $(IQA_LDFLAGS)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
