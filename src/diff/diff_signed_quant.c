@@ -19,6 +19,7 @@
  *   - detect_crop_offset (diff_common.c)
  */
 #include "diff_common.h"
+#include <stdint.h>
 
 #define OVERFLOW_THRESHOLD 127
 

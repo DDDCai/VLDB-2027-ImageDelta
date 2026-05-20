@@ -2,9 +2,9 @@
  * restore_signed_quant.c - METHOD_DELTA_SIGNED_QUANT 恢复
  *
  * 步骤:
- *   1. 解压像素域差量 (zstd+RLE)
+ *   1. 解压像素域差量 (zstd+RLE) — decompress_pixel_diff (共享)
  *   2. signed 反量化: diff = (int8_t)diff * DELTA_QUANT_DIV
- *   3. base+diff 恢复像素 (uint8 加法自动处理 signed diff)
+ *   3. base+diff 恢复像素 — apply_base_plus_diff_signed / apply_pixel_layout_optimized_signed
  *   4. fill kept 像素
  *   5. 用像素编码为 JPEG
  */
@@ -54,7 +54,7 @@ int restore_by_signed_quant(const char *output_path, const cmp_data_t *cmp,
     dequantize_diff_signed(diff.cr, diff.cr_len);
     DPRINTF("[restore:signed_quant] signed反量化完成 (Q=%d)\n", DELTA_QUANT_DIV);
 
-    /* 3. base+diff 恢复像素 + fill kept 像素 → 得到完整像素图 */
+    /* 3. base+diff 恢复像素 + fill kept 像素 */
     if (jpeg_decode_file_to_pixels(cmp->base_path, &base_img) != 0) goto cleanup;
     if (init_cur_pixel_buf(cmp, cur_bw, cur_bh, &cur_buf) != 0) goto cleanup;
 
@@ -67,7 +67,7 @@ int restore_by_signed_quant(const char *output_path, const cmp_data_t *cmp,
     if (decode_kept_jpeg(cmp, &kept) != 0) goto cleanup;
     fill_kept_pixels(cmp, &kept, &cur_buf);
 
-    /* 5. 直接用像素编码为 JPEG (有损方法，无需 DCT 残差) */
+    /* 4. 用像素编码为 JPEG (有损方法, 无需 DCT 残差) */
     ret = encode_jpeg_pixels_with_head_replace(output_path,
                                                 cur_buf.y, cur_buf.cb, cur_buf.cr,
                                                 cur_buf.w, cur_buf.h, cur_buf.cw, cur_buf.ch,

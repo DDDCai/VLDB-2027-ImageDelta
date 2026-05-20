@@ -340,6 +340,10 @@ uint8_t *rle_encode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len)
                 uint8_t len_byte = (zero_len > 255) ? 255 : (uint8_t)zero_len;
                 dest[dest_idx++] = len_byte;
                 zero_len -= len_byte;
+                /* 若 len_byte==255 且 zero_len 归零, 写 [0] 终止标记,
+                 * 防止解码器误把后续非零数据字节当计数 */
+                if (len_byte == 255 && zero_len == 0)
+                    dest[dest_idx++] = 0;
             }
         }
     }
@@ -379,6 +383,8 @@ uint8_t *rle_decode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len)
                 zero_len += src[i];
                 i++;
                 if (src[i-1] < 255) break;
+                /* count==255: 检查下一字节是否为 [0] 终止标记 */
+                if (i < src_len && src[i] == 0) { i++; break; }
             }
 
             if (dest_idx + zero_len > max_len) {

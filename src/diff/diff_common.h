@@ -6,7 +6,6 @@
 #include <stdint.h>
 #include <jpeglib.h>
 #include "image_dedup.h"
-#include "common/image_utils.h"
 
 #if DEBUG_DIFF_VISUALIZE
 /**

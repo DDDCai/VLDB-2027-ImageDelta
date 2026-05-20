@@ -122,6 +122,8 @@ clangd:
 	@{ \
 	  echo "CompileFlags:"; \
 	  echo "  Add:"; \
+	  echo "    - -x"; \
+	  echo "    - c"; \
 	  echo "    - -Wall"; \
 	  echo "    - -Wextra"; \
 	  echo "    - -std=c11"; \
