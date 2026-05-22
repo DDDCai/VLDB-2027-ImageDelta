@@ -1,0 +1,87 @@
+/**
+ * main.c - recompress 入口
+ *
+ * 用法: ./recompress -m <method> -i <input_dir> -o <output_dir>
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "recompress.h"
+
+static void print_usage(const char *prog)
+{
+    fprintf(stderr, "用法: %s -m <method> -i <input_dir> -o <output_dir>\n", prog);
+    fprintf(stderr, "\n可用方法:\n");
+    const recompress_method_t *methods = get_method_registry(NULL);
+    int count;
+    get_method_registry(&count);
+    for (int i = 0; i < count; i++) {
+        fprintf(stderr, "  %s\n", methods[i].name);
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    char *method     = NULL;
+    char *input_dir  = NULL;
+    char *output_dir = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+            method = argv[++i];
+        } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            input_dir = argv[++i];
+        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            output_dir = argv[++i];
+        } else {
+            fprintf(stderr, "未知参数: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (!method || !input_dir || !output_dir) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    /* 查找方法 */
+    const recompress_method_t *methods = get_method_registry(NULL);
+    int count;
+    get_method_registry(&count);
+
+    recompress_func_t selected_fn = NULL;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(methods[i].name, method) == 0) {
+            selected_fn = methods[i].process;
+            break;
+        }
+    }
+
+    if (!selected_fn) {
+        fprintf(stderr, "未知方法: %s\n", method);
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    printf("[recompress] 方法: %s, 输入: %s, 输出: %s\n",
+           method, input_dir, output_dir);
+
+    /* 创建并运行流水线 */
+    pipeline_t *pl = pipeline_create(input_dir, output_dir, selected_fn);
+    if (!pl) {
+        fprintf(stderr, "[recompress] 流水线创建失败\n");
+        return 1;
+    }
+
+    int ret = pipeline_run(pl);
+    pipeline_destroy(pl);
+
+    if (ret != 0) {
+        fprintf(stderr, "[recompress] 流水线执行失败\n");
+        return 1;
+    }
+
+    printf("[recompress] 完成\n");
+    return 0;
+}

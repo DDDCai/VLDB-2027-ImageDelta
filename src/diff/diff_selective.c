@@ -1,4 +1,5 @@
 #include "diff_common.h"
+#include "common/image_utils.h"
 #include <math.h>
 
 /* ============================================================

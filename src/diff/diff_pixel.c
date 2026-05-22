@@ -1,4 +1,5 @@
 #include "diff_common.h"
+#include "common/image_utils.h"
 
 /* ============================================================
  *  像素域减法差量计算 (DIFF_METHOD_PIXEL)

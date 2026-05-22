@@ -9,6 +9,7 @@ CompileFlags:
     - -D_DEFAULT_SOURCE
     - -I/home/dc/atc26/include
     - -I/home/dc/atc26/libjpeg-turbo-1.5.2/install/include
+    - -I/home/dc/atc26/libjxl-0.7.2/install/include
     - -I/usr/include/glib-2.0
     - -I/usr/lib64/glib-2.0/include
     - -DMETHOD=6
