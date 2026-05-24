@@ -8,3 +8,4 @@ obj/
 diffdumps/
 diff.png
 libjxl-0.7.2/
+__pycache__/

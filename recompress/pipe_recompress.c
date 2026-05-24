@@ -3,13 +3,16 @@
  */
 #include "recompress.h"
 
-static recompress_func_t g_method_fn = NULL;
+static const recompress_method_t *g_method = NULL;
+static int                        g_quality = 6;
 
 /* 方法注册表: 新增方法只需在这里加一项即可 */
 static const recompress_method_t g_methods[] = {
-    { "naive",        method_naive_process        },
-    { "jxl",          method_jxl_process          },
-    { "jxl_restore",  method_jxl_restore_process  },
+    { "naive",          method_naive_init,           method_naive_fini,           method_naive_process          },
+    { "jxl",            NULL,                        NULL,                        method_jxl_process            },
+    { "jxl_restore",    NULL,                        NULL,                        method_jxl_restore_process    },
+    { "cheng",          method_cheng_init,           method_cheng_fini,           method_cheng_process          },
+    { "cheng_restore",  method_cheng_restore_init,   method_cheng_restore_fini,   method_cheng_restore_process  },
 };
 static const int g_method_count = sizeof(g_methods) / sizeof(g_methods[0]);
 
@@ -19,26 +22,40 @@ const recompress_method_t *get_method_registry(int *count_out)
     return g_methods;
 }
 
-int pipe_recompress_init(recompress_func_t method_fn)
+int pipe_recompress_init(const recompress_method_t *method, int quality)
 {
-    g_method_fn = method_fn;
-    DPRINTF("[pipe_recompress] 初始化完成\n");
+    g_method  = method;
+    g_quality = quality;
+
+    if (g_method && g_method->init) {
+        if (g_method->init(g_quality) != 0) {
+            fprintf(stderr, "[pipe_recompress] 方法初始化失败: %s\n", g_method->name);
+            return -1;
+        }
+    }
+
+    DPRINTF("[pipe_recompress] 初始化完成, 方法: %s, 质量: %d\n",
+            g_method ? g_method->name : "NULL", g_quality);
     return 0;
 }
 
 int pipe_recompress_process(pipe_item_t *item)
 {
-    if (!item || !g_method_fn)
+    if (!item || !g_method || !g_method->process)
         return -1;
 
     DPRINTF("[pipe_recompress] 处理: %s (%zu bytes)\n",
             item->filepath, item->raw_size);
 
-    return g_method_fn(item);
+    return g_method->process(item);
 }
 
 void pipe_recompress_cleanup(void)
 {
-    g_method_fn = NULL;
+    if (g_method && g_method->fini)
+        g_method->fini();
+
+    g_method  = NULL;
+    g_quality = 6;
     DPRINTF("[pipe_recompress] 资源已释放\n");
 }

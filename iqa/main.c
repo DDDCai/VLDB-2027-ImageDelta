@@ -168,7 +168,9 @@ int main(int argc, char **argv)
         }
 
         double score = iqa_func(po, pr, wo, ho);
+#ifdef IQA_DEBUG_PER_IMAGE
         printf("  %-40s  %s = %.4f%s\n", ent->d_name, method_name, score, unit);
+#endif
         sum += score;
         count++;
 

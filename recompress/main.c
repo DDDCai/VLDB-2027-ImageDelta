@@ -4,13 +4,12 @@
  * 用法: ./recompress -m <method> -i <input_dir> -o <output_dir>
  */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "recompress.h"
 
 static void print_usage(const char *prog)
 {
-    fprintf(stderr, "用法: %s -m <method> -i <input_dir> -o <output_dir>\n", prog);
+    fprintf(stderr, "用法: %s -m <method> [-q <quality>] -i <input_dir> -o <output_dir>\n", prog);
     fprintf(stderr, "\n可用方法:\n");
     const recompress_method_t *methods = get_method_registry(NULL);
     int count;
@@ -25,10 +24,14 @@ int main(int argc, char *argv[])
     char *method     = NULL;
     char *input_dir  = NULL;
     char *output_dir = NULL;
+    int   quality    = 6;   /* cheng2020 质量等级 1-6, 默认 6 */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             method = argv[++i];
+        } else if (strcmp(argv[i], "-q") == 0 && i + 1 < argc) {
+            quality = atoi(argv[++i]);
+            if (quality < 1) quality = 1;
         } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
             input_dir = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -50,25 +53,25 @@ int main(int argc, char *argv[])
     int count;
     get_method_registry(&count);
 
-    recompress_func_t selected_fn = NULL;
+    const recompress_method_t *selected = NULL;
     for (int i = 0; i < count; i++) {
         if (strcmp(methods[i].name, method) == 0) {
-            selected_fn = methods[i].process;
+            selected = &methods[i];
             break;
         }
     }
 
-    if (!selected_fn) {
+    if (!selected) {
         fprintf(stderr, "未知方法: %s\n", method);
         print_usage(argv[0]);
         return 1;
     }
 
-    printf("[recompress] 方法: %s, 输入: %s, 输出: %s\n",
-           method, input_dir, output_dir);
+    printf("[recompress] 方法: %s, 质量: %d, 输入: %s, 输出: %s\n",
+           method, quality, input_dir, output_dir);
 
     /* 创建并运行流水线 */
-    pipeline_t *pl = pipeline_create(input_dir, output_dir, selected_fn);
+    pipeline_t *pl = pipeline_create(input_dir, output_dir, selected, quality);
     if (!pl) {
         fprintf(stderr, "[recompress] 流水线创建失败\n");
         return 1;

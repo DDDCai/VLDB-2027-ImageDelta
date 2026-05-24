@@ -119,7 +119,7 @@ IQA_CFLAGS = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE \
 IQA_LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lm
 
 .PHONY: all clean clangd iqa
-all: dirs $(TARGET) $(IQA_TARGET)
+all: dirs $(TARGET)
 
 dirs:
 	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common $(IQA_OBJ_DIR)

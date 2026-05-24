@@ -220,10 +220,12 @@ int estimate_jpeg_quality(const uint8_t *raw_data, size_t raw_size, int *q_out)
         if (valid_count > 0) {
             double avg_scale = sum_ratio / (double)valid_count;
 
-            if (avg_scale >= 100.0) {
-                Q = (int)(5000.0 / avg_scale + 0.5);
+            /* IJG 反解: avg_scale ≈ 100/S, S=5000/Q(Q<50) 或 200-2Q(Q≥50)
+             * avg_scale ≤ 1 → Q = 50*avg_scale;  avg_scale > 1 → Q = 100-50/avg_scale */
+            if (avg_scale <= 1.0) {
+                Q = (int)(50.0 * avg_scale + 0.5);
             } else {
-                Q = (int)((200.0 - avg_scale) / 2.0 + 0.5);
+                Q = (int)(100.0 - 50.0 / avg_scale + 0.5);
             }
 
             if (Q < 1)  Q = 1;
@@ -235,6 +237,63 @@ int estimate_jpeg_quality(const uint8_t *raw_data, size_t raw_size, int *q_out)
 
     *q_out = Q;
     DPRINTF("[jpeg_utils] 估计质量系数 Q = %d\n", Q);
+    return 0;
+}
+
+/* ============================================================
+ *  RGB → JPEG 编码 (interleaved 模式, 简单接口)
+ * ============================================================ */
+
+int jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
+                          int crop_w, int crop_h, int quality,
+                          uint8_t **out_data, size_t *out_len)
+{
+    if (!rgb_full || w_full < crop_w || h_full < crop_h || !out_data || !out_len)
+        return -1;
+    if (quality < 1) quality = 1;
+    if (quality > 100) quality = 100;
+
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+
+    uint8_t *enc_buf = NULL;
+    unsigned long enc_sz = 0;
+    jpeg_mem_dest(&cinfo, &enc_buf, &enc_sz);
+
+    cinfo.image_width      = (JDIMENSION)crop_w;
+    cinfo.image_height     = (JDIMENSION)crop_h;
+    cinfo.input_components = 3;
+    cinfo.in_color_space   = JCS_RGB;
+
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, quality, TRUE);
+
+    jpeg_start_compress(&cinfo, TRUE);
+
+    /* 按行写入, 从 rgb_full 中 crop */
+    size_t row_stride = (size_t)w_full * 3;
+    JSAMPROW row_buf = g_malloc((size_t)crop_w * 3);
+    if (!row_buf) {
+        jpeg_destroy_compress(&cinfo);
+        return -1;
+    }
+
+    while (cinfo.next_scanline < cinfo.image_height) {
+        memcpy(row_buf, rgb_full + cinfo.next_scanline * row_stride,
+               (size_t)crop_w * 3);
+        jpeg_write_scanlines(&cinfo, &row_buf, 1);
+    }
+
+    g_free(row_buf);
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+
+    *out_data = enc_buf;
+    *out_len  = (size_t)enc_sz;
     return 0;
 }
 

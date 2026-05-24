@@ -232,16 +232,12 @@ int estimate_jpeg_quality(const uint8_t *raw_data, size_t raw_size, int *q_out)
         if (valid_count > 0) {
             double avg_scale = sum_ratio / (double)valid_count;
 
-            /* libjpeg-turbo 质量推导公式:
-             *   quality <= 50: scale = 5000 / quality
-             *   quality > 50:  scale = 200 - 2 * quality
-             */
-            if (avg_scale >= 100.0) {
-                /* scale >= 100 → quality <= 50 */
-                Q = (int)(5000.0 / avg_scale + 0.5);
+            /* IJG 反解: avg_scale ≈ 100/S, S=5000/Q(Q<50) 或 200-2Q(Q≥50)
+             * avg_scale ≤ 1 → Q = 50*avg_scale;  avg_scale > 1 → Q = 100-50/avg_scale */
+            if (avg_scale <= 1.0) {
+                Q = (int)(50.0 * avg_scale + 0.5);
             } else {
-                /* scale < 100 → quality > 50 */
-                Q = (int)((200.0 - avg_scale) / 2.0 + 0.5);
+                Q = (int)(100.0 - 50.0 / avg_scale + 0.5);
             }
 
             if (Q < 1)  Q = 1;

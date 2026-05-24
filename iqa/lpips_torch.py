@@ -3,9 +3,10 @@
 LPIPS 测量脚本 (使用官方 lpips 包)
 
 用法:
-  python3 lpips_torch.py <dir_a> <dir_b> [alex|vgg|squeeze]
+  python3 lpips_torch.py <dir_a> <dir_b> [alex|vgg|squeeze] [--verbose]
 
 遍历 dir_b 下的 .jpg, 与 dir_a 下同名文件比较, 输出每文件和均值.
+默认只输出最终均值，--verbose 输出每个文件的详情。
 """
 import sys, os
 import lpips
@@ -19,10 +20,16 @@ transform = transforms.Compose([
 ])
 
 if len(sys.argv) < 3:
-    sys.exit(f'用法: {sys.argv[0]} <dir_a> <dir_b> [alex|vgg|squeeze]')
+    sys.exit(f'用法: {sys.argv[0]} <dir_a> <dir_b> [alex|vgg|squeeze] [--verbose]')
 
 a_dir, b_dir = sys.argv[1], sys.argv[2]
-model = sys.argv[3] if len(sys.argv) > 3 else 'alex'
+model = 'alex'
+verbose = False
+for a in sys.argv[3:]:
+    if a == '--verbose':
+        verbose = True
+    else:
+        model = a
 
 loss_fn = lpips.LPIPS(net=model)
 
@@ -40,7 +47,8 @@ for fn in files:
     b = transform(Image.open(bp).convert('RGB')).unsqueeze(0)
     d = loss_fn(a, b).item()
     scores.append(d)
-    print(f'  {fn:40s}  lpips_{model} = {d:.6f}')
+    if verbose:
+        print(f'  {fn:40s}  lpips_{model} = {d:.6f}')
 
 if scores:
     print(f'\n  均值 ({len(scores)} 文件): {sum(scores)/len(scores):.4f}')

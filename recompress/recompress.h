@@ -19,8 +19,6 @@
 #define MAX_PATH_LEN      512
 #define PIPE_QUEUE_LIMIT   16
 
-#define NAIVE_QUALITY_DROP  5
-
 #define DPRINTF(...) do { printf(__VA_ARGS__); fflush(stdout); } while(0)
 
 /* ============================================================
@@ -45,6 +43,11 @@ typedef struct pipe_item_s {
     size_t   raw_size;
     size_t   orig_size;
 
+    /* pipe_decode 产出: RGB 像素 (w*h*3 连续存储) */
+    uint8_t *dec_data;
+    int      dec_w;
+    int      dec_h;
+
     /* pipe_recompress 产出 */
     uint8_t *cmp_data;
     size_t   cmp_len;
@@ -54,10 +57,14 @@ typedef struct pipe_item_s {
 
 /* 重压缩方法统一接口 */
 typedef int (*recompress_func_t)(struct pipe_item_s *item);
+typedef int (*recompress_init_func_t)(int quality);
+typedef void (*recompress_fini_func_t)(void);
 
 typedef struct {
-    const char        *name;
-    recompress_func_t  process;
+    const char              *name;
+    recompress_init_func_t   init;
+    recompress_fini_func_t   fini;
+    recompress_func_t        process;
 } recompress_method_t;
 
 /* 流水线 stage */
@@ -69,13 +76,14 @@ typedef struct {
 } pipe_stage_t;
 
 typedef struct {
-    pipe_stage_t      *stages;
-    int                count;
-    const char        *input_dir;
-    const char        *output_dir;
-    GAsyncQueue       **queues;
-    GThread           **threads;
-    recompress_func_t  recompress_fn;  /* 选中的方法 */
+    pipe_stage_t         *stages;
+    int                   count;
+    const char           *input_dir;
+    const char           *output_dir;
+    GAsyncQueue          **queues;
+    GThread              **threads;
+    const recompress_method_t *method;  /* 选中的方法 */
+    int                   quality;      /* 选中的质量等级 */
 } pipeline_t;
 
 /* ============================================================
@@ -86,7 +94,7 @@ typedef struct {
 pipe_item_t *pipe_item_create(void);
 void         pipe_item_destroy(pipe_item_t *item);
 pipeline_t  *pipeline_create(const char *input_dir, const char *output_dir,
-                             recompress_func_t method_fn);
+                             const recompress_method_t *method, int quality);
 int          pipeline_run(pipeline_t *pl);
 void         pipeline_destroy(pipeline_t *pl);
 
@@ -95,8 +103,13 @@ int  pipe_read_init(const char *input_dir);
 int  pipe_read_process(pipe_item_t *item);
 void pipe_read_cleanup(void);
 
+/* pipe_decode.c */
+int  pipe_decode_init(void);
+int  pipe_decode_process(pipe_item_t *item);
+void pipe_decode_cleanup(void);
+
 /* pipe_recompress.c */
-int  pipe_recompress_init(recompress_func_t method_fn);
+int  pipe_recompress_init(const recompress_method_t *method, int quality);
 int  pipe_recompress_process(pipe_item_t *item);
 void pipe_recompress_cleanup(void);
 const recompress_method_t *get_method_registry(int *count_out);
@@ -108,17 +121,30 @@ void pipe_write_cleanup(void);
 
 /* jpeg_utils.c */
 int  jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_out);
+int  jpeg_decode_to_rgb(const uint8_t *data, size_t data_len,
+                        uint8_t **rgb_out, int *w_out, int *h_out);
 int  estimate_jpeg_quality(const uint8_t *raw_data, size_t raw_size, int *q_out);
 int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
                                      int w, int h, int cw, int ch,
                                      const uint8_t *jpeg_head, size_t jpeg_head_len,
                                      int quality, int include_head,
                                      uint8_t **out_data, size_t *out_len);
+int  jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
+                           int crop_w, int crop_h, int quality,
+                           uint8_t **out_data, size_t *out_len);
 
 /* 方法声明 */
 int method_naive_process(pipe_item_t *item);
+int method_naive_init(int quality);
+void method_naive_fini(void);
 int method_jxl_process(pipe_item_t *item);
 int method_jxl_restore_process(pipe_item_t *item);
+int method_cheng_process(pipe_item_t *item);
+int method_cheng_init(int quality);
+void method_cheng_fini(void);
+int method_cheng_restore_process(pipe_item_t *item);
+int method_cheng_restore_init(int quality);
+void method_cheng_restore_fini(void);
 
 /* 工具函数 */
 int  ensure_dir_exists(const char *dir_path);

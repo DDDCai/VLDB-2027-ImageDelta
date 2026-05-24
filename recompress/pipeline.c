@@ -79,6 +79,7 @@ void pipe_item_destroy(pipe_item_t *item)
     if (!item) return;
 
     g_free(item->raw_data);
+    g_free(item->dec_data);
     g_free(item->cmp_data);
 
     free(item);
@@ -174,18 +175,20 @@ static void *stage_thread_func(void *arg)
 }
 
 pipeline_t *pipeline_create(const char *input_dir, const char *output_dir,
-                            recompress_func_t method_fn)
+                            const recompress_method_t *method, int quality)
 {
     pipeline_t *pl = calloc(1, sizeof(pipeline_t));
     if (!pl) return NULL;
 
-    pl->input_dir     = input_dir;
-    pl->output_dir    = output_dir;
-    pl->recompress_fn = method_fn;
+    pl->input_dir  = input_dir;
+    pl->output_dir = output_dir;
+    pl->method     = method;
+    pl->quality    = quality;
 
-    /* 注册 3 个管道阶段 */
+    /* 注册 4 个管道阶段: read → decode → recompress → write */
     static pipe_stage_t stages[] = {
         { "read",       pipe_read_process       },
+        { "decode",     pipe_decode_process     },
         { "recompress", pipe_recompress_process },
         { "write",      pipe_write_process      },
     };
@@ -195,7 +198,7 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir,
     memcpy(pl->stages, stages, count * sizeof(pipe_stage_t));
     pl->count = count;
 
-    /* 创建阶段间队列 (0=read前, 1=read→recompress, 2=recompress→write, 3=write后) */
+    /* 创建阶段间队列 (0=输入, 1=read→decode, 2=decode→recompress, 3=recompress→write, 4=write后) */
     pl->queues = malloc((count + 1) * sizeof(GAsyncQueue *));
     for (int i = 0; i <= count; i++) {
         pl->queues[i] = g_async_queue_new();
@@ -211,7 +214,8 @@ int pipeline_run(pipeline_t *pl)
 
     /* 初始化各阶段 */
     pipe_read_init(pl->input_dir);
-    pipe_recompress_init(pl->recompress_fn);
+    pipe_decode_init();
+    pipe_recompress_init(pl->method, pl->quality);
     pipe_write_init(pl->output_dir);
 
     /* 启动线程 */
@@ -234,6 +238,7 @@ int pipeline_run(pipeline_t *pl)
 
     /* 清理 */
     pipe_read_cleanup();
+    pipe_decode_cleanup();
     pipe_recompress_cleanup();
     pipe_write_cleanup();
 

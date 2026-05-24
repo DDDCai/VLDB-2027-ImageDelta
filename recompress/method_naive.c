@@ -8,6 +8,21 @@
 #include <string.h>
 #include "recompress.h"
 
+static int g_naive_quality_drop = 5;  /* 默认下降 5 */
+
+int method_naive_init(int quality)
+{
+    if (quality < 1) quality = 1;
+    g_naive_quality_drop = quality;
+    DPRINTF("[naive] 质量下降=%d\n", g_naive_quality_drop);
+    return 0;
+}
+
+void method_naive_fini(void)
+{
+    g_naive_quality_drop = 5;
+}
+
 int method_naive_process(pipe_item_t *item)
 {
     if (!item || !item->raw_data || item->raw_size == 0)
@@ -21,14 +36,14 @@ int method_naive_process(pipe_item_t *item)
     }
 
     /* Step 2: 计算新质量 */
-    int new_Q = Q - NAIVE_QUALITY_DROP;
+    int new_Q = Q - g_naive_quality_drop;
     if (new_Q < 1) new_Q = 1;
-    if (new_Q > 100 - NAIVE_QUALITY_DROP) new_Q = 100 - NAIVE_QUALITY_DROP;
+    if (new_Q > 100 - g_naive_quality_drop) new_Q = 100 - g_naive_quality_drop;
 
-    DPRINTF("[naive] %s: Q=%d → Q'=%d\n", item->filepath, Q, new_Q);
+    DPRINTF("[naive] %s: Q=%d → Q'=%d (drop=%d)\n", item->filepath, Q, new_Q, g_naive_quality_drop);
 
-    /* 如果 Q <= NAIVE_QUALITY_DROP, 无法进一步降低, 回退原文件 */
-    if (Q <= NAIVE_QUALITY_DROP) {
+    /* 如果 Q <= g_naive_quality_drop, 无法进一步降低, 回退原文件 */
+    if (Q <= g_naive_quality_drop) {
         DPRINTF("[naive] %s: Q=%d 过低, 回退原文件\n", item->filepath, Q);
         item->cmp_data = NULL;
         item->cmp_len  = 0;

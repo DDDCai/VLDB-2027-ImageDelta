@@ -16,9 +16,10 @@ static int is_supported_file(const char *name)
 {
     const char *ext = strrchr(name, '.');
     if (!ext) return 0;
-    return (strcasecmp(ext, ".jpg")  == 0 ||
-            strcasecmp(ext, ".jpeg") == 0 ||
-            strcasecmp(ext, ".jxl")  == 0);
+    return (strcasecmp(ext, ".jpg")   == 0 ||
+            strcasecmp(ext, ".jpeg")  == 0 ||
+            strcasecmp(ext, ".jxl")   == 0 ||
+            strcasecmp(ext, ".cheng") == 0);
 }
 
 int pipe_read_init(const char *input_dir)

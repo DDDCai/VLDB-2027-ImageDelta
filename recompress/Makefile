@@ -4,12 +4,13 @@ CC       = gcc
 JPEG_TURBO_DIR = ../libjpeg-turbo-1.5.2/install
 
 CFLAGS   = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE \
+           -DCHENG_SCRIPT=\"$(CURDIR)/pants_helper.py\" \
            -I. -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0)
 
 LDFLAGS  = -L$(JPEG_TURBO_DIR)/lib \
            -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' \
            $(shell pkg-config --libs glib-2.0) \
-           -ljpeg -lz -lm
+           -ljpeg -lz -lm -lpthread
 
 # JPEG XL 本地目录: ../libjxl-0.7.2/install
 JXL_DIR = ../libjxl-0.7.2/install
@@ -18,8 +19,8 @@ LDFLAGS += -L$(JXL_DIR)/lib \
            -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' \
            -ljxl -ljxl_threads -lhwy
 
-SRCS = main.c pipeline.c pipe_read.c pipe_recompress.c pipe_write.c \
-       jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c
+SRCS = main.c pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
+       jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c method_cheng.c method_cheng_restore.c
 OBJS = $(SRCS:%.c=obj/%.o)
 TARGET = bin/recompress
 
