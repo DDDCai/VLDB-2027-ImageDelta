@@ -10,7 +10,9 @@
 #   jxl            - JPEG XL 无损压缩
 #   jxl_restore    - JPEG XL 恢复为 JPEG
 #   cheng          - Cheng2020 AI 压缩 (需 -q 指定模型质量 1-6)
-#   cheng_restore  - Cheng2020 恢复为 JPEG (需 -q 指定模型质量 1-6)
+#   cheng_restore  - Cheng2020 恢复为 JPEG (-q 可省略，自动检测)
+#   mlic           - MLIC++ AI 压缩 (需 -q 指定模型质量 1-6)
+#   mlic_restore   - MLIC++ 恢复为 JPEG (-q 可省略，自动检测)
 #
 # 示例:
 #   ./run_recompress.sh -m naive -i test/input
@@ -38,14 +40,16 @@ usage() {
     echo "  -m <方法>     压缩/恢复方法 (必选)"
     echo "  -i <目录>     输入目录 (默认: test/input)"
     echo "  -o <目录>     输出目录 (默认: recompress/test/out_<方法>)"
-    echo "  -q <质量>     cheng: 模型质量 (1-6, 默认:6) | naive: 质量下降量 (默认:5)"
+    echo "  -q <质量>     compress: 模型质量 (1-6, 默认:6) | restore: 0=自动 (从文件检测) | naive: 质量下降量 (默认:5)"
     echo "  -r <目录>     原始图片目录 (仅 restore 方法做一致性验证用)"
     echo "  -h            帮助"
     echo ""
     echo "示例:"
     echo "  $0 -m naive -i test/input"
     echo "  $0 -m cheng -q 1 -i test/input -o recompress/test/out_cheng_q1"
-    echo "  $0 -m cheng_restore -q 1 -i recompress/test/out_cheng -r test/input"
+    echo "  $0 -m cheng_restore -i recompress/test/out_cheng -r test/input   # 自动检测"
+    echo "  $0 -m mlic -q 3 -i test/input"
+    echo "  $0 -m mlic_restore -i test/output/mlic_3 -r test/input           # 自动检测"
     echo ""
     echo "可用方法:"
     echo "  naive          JPEG Q 估计 + Q-5 重压缩"
@@ -53,6 +57,8 @@ usage() {
     echo "  jxl_restore    JPEG XL 恢复为 JPEG"
     echo "  cheng          Cheng2020 AI 压缩"
     echo "  cheng_restore  Cheng2020 恢复为 JPEG"
+    echo "  mlic           MLIC++ AI 压缩"
+    echo "  mlic_restore   MLIC++ 恢复为 JPEG"
     exit 0
 }
 
@@ -74,18 +80,29 @@ if [ -z "${METHOD}" ]; then
 fi
 
 if [ -z "${QUALITY}" ]; then
-    if [ "${METHOD}" = "cheng" ]; then
+    if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "mlic" ]; then
         QUALITY=6
     fi
     if [ "${METHOD}" = "naive" ]; then
         QUALITY=5
     fi
+    # restore 方法: 未指定 -q 则自动检测
+    if [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "mlic_restore" ]; then
+        QUALITY=0
+    fi
 fi
 
 # 验证 quality
-if [ "${METHOD}" = "cheng" ]; then
+if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "mlic" ]; then
     if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 1 ] || [ "${QUALITY}" -gt 6 ]; then
         echo "错误: 质量等级必须在 1-6 之间"
+        exit 1
+    fi
+fi
+# restore 方法: quality 可为 0 (自动) 或 1-6
+if [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "mlic_restore" ]; then
+    if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 0 ] || [ "${QUALITY}" -gt 6 ]; then
+        echo "错误: 质量等级必须在 0 (自动) 或 1-6 之间"
         exit 1
     fi
 fi
@@ -94,7 +111,7 @@ cd "${SCRIPT_DIR}"
 
 # 确定输出目录
 if [ -z "${OUTPUT_DIR+x}" ]; then
-    if [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "jxl_restore" ]; then
+    if [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "jxl_restore" ] || [ "${METHOD}" = "mlic_restore" ]; then
         OUTPUT_DIR="test/restore/${METHOD}_${QUALITY}"
     else
         OUTPUT_DIR="test/output/${METHOD}_${QUALITY}"
@@ -144,7 +161,7 @@ START_NS=$(date +%s%N)
 
 # 构建参数
 ARGS=(-m "${METHOD}" -i "${INPUT_DIR}" -o "${OUTPUT_DIR}")
-if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "naive" ]; then
+if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "mlic" ] || [ "${METHOD}" = "mlic_restore" ] || [ "${METHOD}" = "naive" ]; then
     ARGS+=(-q "${QUALITY}")
 fi
 

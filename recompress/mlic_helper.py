@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""
+mlic_helper.py - MLIC++ 持久子进程
+
+MLIC++ 模型只加载一次，后续通过 stdin/stdout 循环处理请求。
+
+协议 (stdin/stdout, 二进制, LE):
+  通用: 每条请求先读 1 字节操作码
+    0x00 = 压缩
+    0x01 = 解压
+
+  ---- 压缩 ----
+  C → Python:  [op:1=0x00][w:4][h:4][rgb: w*h*3]
+  Python → C:  [status:1=0x01][w:2][h:2][pickle_len:4][pickled_out_dict]
+               [status:1=0x00]                                     (失败)
+
+  ---- 解压 ----
+  C → Python:  [op:1=0x01][pickle_len:4][pickled_out_dict]
+  Python → C:  [status:1=0x01][w:2][h:2][rgb_len:4][rgb: rgb_len]
+               [status:1=0x00]                                     (失败)
+
+用法: python3 mlic_helper.py <models_dir> <quality>
+  models_dir: checkpoint 所在目录
+  quality: 1-6, 对应 mlicpp_new_mse_q{quality}.pth.tar
+"""
+import sys
+import os
+import struct
+import pickle
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# ---- CPU 兼容: 禁用 cuda.synchronize (模型 compress/decompress 内部调用) ----
+if not torch.cuda.is_available():
+    torch.cuda.synchronize = lambda: None
+
+# ---- Path ----
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(SCRIPT_DIR, 'mlic'))
+
+from models.mlicpp import MLICPlusPlus
+
+PAD = 64
+OP_COMPRESS   = 0x00
+OP_DECOMPRESS = 0x01
+
+
+class Cfg(dict):
+    __getattr__ = dict.__getitem__
+    __setattr__ = dict.__setitem__
+
+
+def make_model(models_dir, quality):
+    path = os.path.join(models_dir, f"mlicpp_new_mse_q{quality}.pth.tar")
+    if not os.path.isfile(path):
+        sys.stderr.write(f"Checkpoint not found: {path}\n")
+        sys.exit(1)
+    config = Cfg({'N': 192, 'M': 320, 'slice_num': 10, 'context_window': 5, 'act': nn.GELU})
+    model = MLICPlusPlus(config=config)
+    ckpt = torch.load(path, map_location='cpu', weights_only=False)
+    # 旧版 CompressAI key 命名 (_matrix/_bias/_factor) → 新版 (.matrices./.)
+    sd = {}
+    for k, v in ckpt['state_dict'].items():
+        nk = k.replace('entropy_bottleneck._matrix', 'entropy_bottleneck.matrices.')
+        nk = nk.replace('entropy_bottleneck._bias', 'entropy_bottleneck.biases.')
+        nk = nk.replace('entropy_bottleneck._factor', 'entropy_bottleneck.factors.')
+        sd[nk] = v
+    model.load_state_dict(sd)
+    model.update()
+    model.eval()
+    return model
+
+
+def pad_to_multiple(x, pad):
+    _, _, h, w = x.shape
+    pad_h = ((h + pad - 1) // pad) * pad - h
+    pad_w = ((w + pad - 1) // pad) * pad - w
+    if pad_h > 0 or pad_w > 0:
+        x = F.pad(x, (0, pad_w, 0, pad_h), mode='reflect')
+    return x
+
+
+def do_compress(model, stdin, stdout):
+    header = stdin.read(8)
+    if len(header) < 8:
+        return False
+    w, h = struct.unpack('<II', header)
+    npixels = w * h * 3
+    rgb_bytes = stdin.read(npixels)
+    if len(rgb_bytes) < npixels:
+        return False
+
+    arr = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape(h, w, 3)
+    arr = arr.transpose(2, 0, 1).astype(np.float32) / 255.0
+    x = torch.from_numpy(arr).unsqueeze(0)
+    x = pad_to_multiple(x, PAD)
+
+    with torch.no_grad():
+        out = model.compress(x)
+
+    payload = pickle.dumps(out, protocol=pickle.HIGHEST_PROTOCOL)
+    stdout.write(struct.pack('<BHH', 0x01, w, h))
+    stdout.write(struct.pack('<I', len(payload)))
+    stdout.write(payload)
+    stdout.flush()
+    return True
+
+
+def do_decompress(model, stdin, stdout):
+    sz_bytes = stdin.read(4)
+    if len(sz_bytes) < 4:
+        return False
+    sz, = struct.unpack('<I', sz_bytes)
+    payload = stdin.read(sz)
+    if len(payload) < sz:
+        return False
+
+    out = pickle.loads(payload)
+
+    with torch.no_grad():
+        result = model.decompress(out["strings"], out["shape"])
+
+    x_hat = result["x_hat"].squeeze(0)  # [3, H, W]
+    if x_hat.is_cuda:
+        x_hat = x_hat.cpu()
+
+    arr = x_hat.clamp(0, 1).mul(255).byte().numpy()  # [3, H, W]
+    rgb = arr.transpose(1, 2, 0)  # [H, W, 3]
+    h_full, w_full = rgb.shape[0], rgb.shape[1]
+    rgb_bytes = rgb.tobytes()
+
+    stdout.write(struct.pack('<BHH', 0x01, w_full, h_full))
+    stdout.write(struct.pack('<I', len(rgb_bytes)))
+    stdout.write(rgb_bytes)
+    stdout.flush()
+    return True
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.stderr.write("Usage: mlic_helper.py <models_dir> <quality>\n")
+        sys.exit(1)
+
+    models_dir = sys.argv[1]
+    quality    = int(sys.argv[2])
+    if quality < 1 or quality > 6:
+        sys.stderr.write(f"quality {quality} out of range (1-6)\n")
+        sys.exit(1)
+
+    model = make_model(models_dir, quality)
+
+    # 就绪信号
+    sys.stdout.buffer.write(b'\xff')
+    sys.stdout.buffer.flush()
+
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+
+    while True:
+        op_byte = stdin.read(1)
+        if len(op_byte) < 1:
+            break
+
+        op = op_byte[0]
+
+        try:
+            if op == OP_COMPRESS:
+                ok = do_compress(model, stdin, stdout)
+                if not ok:
+                    break
+            elif op == OP_DECOMPRESS:
+                ok = do_decompress(model, stdin, stdout)
+                if not ok:
+                    break
+            else:
+                stdout.write(b'\x00')
+                stdout.flush()
+        except Exception:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            stdout.write(b'\x00')
+            stdout.flush()
+
+
+if __name__ == '__main__':
+    main()

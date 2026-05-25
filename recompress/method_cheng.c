@@ -28,6 +28,9 @@
 #define CHENG_HEADER_SIZE  13     /* magic(4) + model_q(1) + jpeg_q(1) + w(2) + h(2) + len(4) = 14, wait: 4+1+1+2+2+4=14 */
 
 #define PYTHON_BIN  "/usr/local/bin/python3"
+#ifndef CHENG_SCRIPT
+#define CHENG_SCRIPT "pants_helper.py"
+#endif
 
 static FILE       *g_cheng_wr = NULL;  /* 写管道 (C → Python stdin) */
 static FILE       *g_cheng_rd = NULL;  /* 读管道 (Python stdout → C) */

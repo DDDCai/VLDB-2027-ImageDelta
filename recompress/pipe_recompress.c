@@ -13,6 +13,8 @@ static const recompress_method_t g_methods[] = {
     { "jxl_restore",    NULL,                        NULL,                        method_jxl_restore_process    },
     { "cheng",          method_cheng_init,           method_cheng_fini,           method_cheng_process          },
     { "cheng_restore",  method_cheng_restore_init,   method_cheng_restore_fini,   method_cheng_restore_process  },
+    { "mlic",           method_mlic_init,            method_mlic_fini,            method_mlic_process           },
+    { "mlic_restore",   method_mlic_restore_init,    method_mlic_restore_fini,    method_mlic_restore_process   },
 };
 static const int g_method_count = sizeof(g_methods) / sizeof(g_methods[0]);
 

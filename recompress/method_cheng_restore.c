@@ -24,6 +24,9 @@
 #define CHENG_MAGIC  0x474E4843  /* "CHNG" LE */
 
 #define PYTHON_BIN      "/usr/local/bin/python3"
+#ifndef CHENG_SCRIPT
+#define CHENG_SCRIPT     "pants_helper.py"
+#endif
 
 static FILE       *g_cheng_wr = NULL;  /* C → Python stdin */
 static FILE       *g_cheng_rd = NULL;  /* Python stdout → C */
@@ -59,7 +62,7 @@ static int write_exact(FILE *fp, const void *buf, size_t n)
 
 /* ---- init / fini (与 cheng 共享, 各自独立一份 copy) ---- */
 
-int method_cheng_restore_init(int quality)
+static int cheng_restore_start_python(int quality)
 {
     if (g_cheng_pid > 0) return 0;
 
@@ -120,7 +123,20 @@ int method_cheng_restore_init(int quality)
         return -1;
     }
 
-    printf("[cheng_restore] 模型加载完成 (quality=%d)\n", g_cheng_quality);
+    printf("[cheng_restore] 模型加载完成 (quality=%d, 自动检测)\n", quality);
+    return 0;
+}
+
+int method_cheng_restore_init(int quality)
+{
+    if (g_cheng_pid > 0) return 0;
+
+    if (quality > 0) {
+        /* 指定了 -q，立即加载 */
+        return cheng_restore_start_python(quality);
+    }
+    /* quality == 0: 自动检测，推迟到 process 时加载 */
+    g_cheng_quality = 0;
     return 0;
 }
 
@@ -142,10 +158,6 @@ int method_cheng_restore_process(pipe_item_t *item)
         fprintf(stderr, "[cheng_restore] 无效数据: %s\n", item->filepath);
         return -1;
     }
-    if (!g_cheng_wr || !g_cheng_rd) {
-        fprintf(stderr, "[cheng_restore] 子进程未启动\n");
-        return -1;
-    }
 
     /* ---- 解析 .cheng 头 ---- */
     const uint8_t *data = item->raw_data;
@@ -160,6 +172,18 @@ int method_cheng_restore_process(pipe_item_t *item)
 
     uint8_t  model_q = data[4];
     uint8_t  jpeg_q  = data[5];
+
+    /* 自动检测: 如果未指定 -q, 从文件 header 读取 model_q 并加载 */
+    if (g_cheng_pid == 0) {
+        if (cheng_restore_start_python((int)model_q) != 0) {
+            fprintf(stderr, "[cheng_restore] 自动加载模型 (q=%d) 失败\n", model_q);
+            return -1;
+        }
+    }
+    if (!g_cheng_wr || !g_cheng_rd) {
+        fprintf(stderr, "[cheng_restore] 子进程未启动\n");
+        return -1;
+    }
     uint16_t orig_w, orig_h;
     memcpy(&orig_w, data + 6, 2);
     memcpy(&orig_h, data + 8, 2);
@@ -172,7 +196,6 @@ int method_cheng_restore_process(pipe_item_t *item)
     }
 
     const uint8_t *payload = data + 14;
-    (void)model_q;  /* 保留: 验证 model quality 是否匹配 */
 
     DPRINTF("[cheng_restore] 恢复: %s (%dx%d, jpeg_q=%d, payload=%u)\n",
             item->filepath, orig_w, orig_h, jpeg_q, payload_len);

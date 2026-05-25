@@ -24,14 +24,14 @@ int main(int argc, char *argv[])
     char *method     = NULL;
     char *input_dir  = NULL;
     char *output_dir = NULL;
-    int   quality    = 6;   /* cheng2020 质量等级 1-6, 默认 6 */
+    int   quality    = 6;   /* cheng/mlic 质量等级 1-6 (restore 时 0=自动检测) */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             method = argv[++i];
         } else if (strcmp(argv[i], "-q") == 0 && i + 1 < argc) {
             quality = atoi(argv[++i]);
-            if (quality < 1) quality = 1;
+            if (quality < 0) quality = 0;
         } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
             input_dir = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {

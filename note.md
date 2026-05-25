@@ -37,9 +37,10 @@
 <!-- JPEG recompress是不是可以直接用jpegtran完成？不需要解码到像素？ -->
 <!-- 恢复呢？ -->
 
-ms-ssim
-vvc(vtm-11.0)
+<!-- ms-ssim -->
+<!-- vvc(vtm-11.0) -->
 我直接替换呢？
+<!-- mlic -->
 
 BD-Rate是什么
 
