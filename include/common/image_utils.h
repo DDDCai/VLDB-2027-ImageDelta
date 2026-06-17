@@ -50,8 +50,48 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
 int jpeg_decode_file_to_pixels(const char *filepath, image_t **image_out);
 
 /* ============================================================
- *  JPEG 头部提取
+ *  JPEG 量化表提取
  * ============================================================ */
+
+/**
+ * jpeg_extract_quant_tables - 从 JPEG 头部提取量化表
+ *
+ * 解析 DQT 段, 提取最多 4 张量化表。
+ * q_tables 中每个表 64 个 uint16_t 值, 按 zigzag 顺序排列 (与 DCT 块一致)。
+ * 未出现的表保持为 0。
+ *
+ * @head:      JPEG 头部数据
+ * @head_len:  头部数据长度
+ * @q_tables:  [输出] 量化表数组 [4][64], 调用者分配
+ * 返回:       -1 失败, 否则为找到的量化表数量
+ */
+int jpeg_extract_quant_tables(const uint8_t *head, size_t head_len,
+                               uint16_t q_tables[4][64]);
+
+/**
+ * jpeg_get_component_quant_table - 获取指定分量的量化表
+ *
+ * 先解析 DQT 段提取量化表, 再解析 SOF 段确定分量的表 ID,
+ * 将对应表复制到 q_table_out。
+ *
+ * @head:        JPEG 头部数据
+ * @head_len:    头部数据长度
+ * @comp_idx:    分量索引 0=Y, 1=Cb, 2=Cr
+ * @q_table_out: [输出] 64 个 uint16_t, 调用者分配
+ * 返回:         0 成功, -1 失败
+ */
+int jpeg_get_component_quant_table(const uint8_t *head, size_t head_len,
+                                    int comp_idx, uint16_t q_table_out[64]);
+
+/* ============================================================
+ *  JPEG 头部提取 (从文件)
+ * ============================================================ */
+
+/**
+ * jpeg_extract_head_from_file - 从文件提取 JPEG 头部
+ */
+int jpeg_extract_head_from_file(const char *filepath,
+                                 uint8_t **head_out, size_t *head_len_out);
 
 /**
  * jpeg_extract_head - 提取 JPEG 头部数据 (SOI ~ SOS 标记前)

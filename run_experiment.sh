@@ -37,6 +37,7 @@ EXPERIMENTS=(
     "5|PixelEntropy_JPEG|0|选择性像素(熵值判定) + JPEG差量"
     "6|PixelEntropy_QUANT|0|选择性像素(熵值判定) + QUANT差量"
     "7|PixelEntropy_SIGNED_QUANT|0|选择性像素(熵值判定) + SIGNED_QUANT差量"
+    "8|DCTSub_zstd|0|DCT域减法差量 + zstd压缩"
 )
 
 # ==================== 函数定义 ====================
@@ -58,6 +59,10 @@ method_name() {
         2) echo "PixelEntropy+zstd" ;;
         3) echo "ImDedup+zstd" ;;
         4) echo "PixelSub+PNGzstd" ;;
+        5) echo "DeltaJPEG+zstd" ;;
+        6) echo "DeltaQuant+zstd" ;;
+        7) echo "SignedQuant+zstd" ;;
+        8) echo "DCTSub+zstd" ;;
         *) echo "Unknown" ;;
     esac
 }

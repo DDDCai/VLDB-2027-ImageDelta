@@ -16,6 +16,7 @@ PROJECT_ROOT ?= $(shell pwd)
 #    5 = METHOD_DELTA_JPEG        (选择性像素-熵值 + JPEG差量)
 #    6 = METHOD_DELTA_QUANT       (量化差量-熵值 + zstd)
 #    7 = METHOD_DELTA_SIGNED_QUANT(带符号有损量化差量-熵值 + zstd)
+#    8 = METHOD_DCT_SUB           (DCT域减法差量 + zstd)
 # ============================================================
 METHOD ?= 2
 
@@ -83,6 +84,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/diff/diff_quant.c \
        $(SRC_DIR)/diff/diff_signed_quant.c \
        $(SRC_DIR)/diff/diff_imdedup.c \
+       $(SRC_DIR)/diff/diff_dct_sub.c \
        $(SRC_DIR)/compress/compress_common.c \
        $(SRC_DIR)/compress/compress_format.c \
        $(SRC_DIR)/compress/compress_pixel_sub.c \
@@ -99,7 +101,8 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/restore/restore_imdedup.c \
        $(SRC_DIR)/restore/restore_delta_jpeg.c \
        $(SRC_DIR)/restore/restore_quant.c \
-       $(SRC_DIR)/restore/restore_signed_quant.c
+       $(SRC_DIR)/restore/restore_signed_quant.c \
+       $(SRC_DIR)/restore/restore_dct_sub.c
 
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup

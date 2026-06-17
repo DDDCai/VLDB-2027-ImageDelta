@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../include/image_dedup.h"
-#include "common/image_utils.h"
 #include "restore_common.h"
 #include "restore_methods.h"
 

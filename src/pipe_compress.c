@@ -1,8 +1,6 @@
 /**
  * pipe_compress.c - 压缩管道阶段 (通过方法注册表分发)
  */
-#include <stdio.h>
-#include <stdlib.h>
 #include "image_dedup.h"
 
 static const method_desc_t *g_method = NULL;

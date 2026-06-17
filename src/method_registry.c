@@ -46,6 +46,10 @@ extern int  diff_signed_quant_init(void);
 extern void diff_signed_quant_cleanup(void);
 extern int  diff_signed_quant_process(pipe_item_t *item);
 
+extern int  diff_dct_sub_init(void);
+extern void diff_dct_sub_cleanup(void);
+extern int  diff_dct_sub_process(pipe_item_t *item);
+
 /* ---- Compress 方法 ---- */
 
 /* 独立压缩方法的 init/cleanup/process 函数 */
@@ -73,6 +77,8 @@ extern int  compress_delta_jpeg_init(void);
 extern void compress_delta_jpeg_cleanup(void);
 extern int  compress_delta_jpeg_process(pipe_item_t *item);
 
+/* compress_dct_sub 复用 compress_dct_xor */
+
 /* ---- Restore 方法 ---- */
 extern int  restore_by_pixel(const char *output_path, const void *cmp_data,
                              const dct_coeff_t *base_dct,
@@ -98,6 +104,9 @@ extern int  restore_by_quant(const char *output_path, const void *cmp_data,
 extern int  restore_by_signed_quant(const char *output_path, const void *cmp_data,
                                      const dct_coeff_t *base_dct,
                                      const int cur_bw[3], const int cur_bh[3]);
+extern int  restore_by_dct_sub(const char *output_path, const void *cmp_data,
+                               const dct_coeff_t *base_dct,
+                               const int cur_bw[3], const int cur_bh[3]);
 
 /* ============================================================
  *  方法注册表
@@ -263,6 +272,26 @@ static const method_desc_t method_table[] = {
         .comp_process       = compress_pixel_entropy_process,
         .restore            = restore_by_signed_quant,
         .compress_method_id = 1,  /* zstd */
+    },
+    /* METHOD_DCT_SUB: DCT域减法差量 + zstd */
+    {
+        .method_id          = METHOD_DCT_SUB,
+        .name               = "dct_sub",
+        .description        = "DCT subtraction + zstd",
+        .feat_init          = feature_window_init,
+        .feat_cleanup       = feature_window_cleanup,
+        .feat_process       = feature_window_process,
+        .need_pixel_decode  = 1,
+        .diff_init          = diff_dct_sub_init,
+        .diff_cleanup       = diff_dct_sub_cleanup,
+        .diff_process       = diff_dct_sub_process,
+        .diff_need_pixel    = 0,
+        .diff_need_dct      = 1,
+        .comp_init          = compress_dct_xor_init,
+        .comp_cleanup       = compress_dct_xor_cleanup,
+        .comp_process       = compress_dct_xor_process,
+        .restore            = restore_by_dct_sub,
+        .compress_method_id = 1,
     },
 };
 

@@ -59,6 +59,7 @@ typedef enum {
 #define METHOD_DELTA_JPEG        5   /* 选择性像素(熵值判定) + JPEG差量 */
 #define METHOD_DELTA_QUANT       6   /* 选择性像素(量化差量+熵值判定) + zstd */
 #define METHOD_DELTA_SIGNED_QUANT 7  /* 带符号的有损量化差量(熵值判定) + zstd */
+#define METHOD_DCT_SUB           8   /* DCT域减法差量 + zstd */
 
 #ifndef METHOD
 #define METHOD  METHOD_PIXEL_ENTROPY

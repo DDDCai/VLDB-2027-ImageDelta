@@ -247,6 +247,158 @@ int jpeg_decode_file_to_pixels(const char *filepath, image_t **image_out)
 }
 
 /* ============================================================
+ *  JPEG 量化表提取
+ * ============================================================ */
+
+/* 前向声明 (jpeg_extract_head 定义在后面) */
+int jpeg_extract_head(const uint8_t *data, size_t data_len,
+                      uint8_t **head_out, size_t *head_len_out);
+
+/**
+ * jpeg_extract_quant_tables - 从 JPEG 头部提取量化表
+ *
+ * 解析 DQT 段 (0xFF 0xDB), 提取表值到 q_tables[4][64]。
+ * 每个表 64 个值, 按 zigzag 顺序。
+ */
+int jpeg_extract_quant_tables(const uint8_t *head, size_t head_len,
+                               uint16_t q_tables[4][64])
+{
+    if (!head || head_len < 4) return -1;
+    if (!q_tables) return -1;
+
+    memset(q_tables, 0, 4 * 64 * sizeof(uint16_t));
+    int found = 0;
+    size_t pos = 2;  /* 跳过 SOI */
+
+    while (pos + 3 < head_len) {
+        if (head[pos] != 0xFF) { pos++; continue; }
+        uint8_t marker = head[pos + 1];
+        if (marker == 0xFF) { pos++; continue; }
+        if (marker >= 0xD0 && marker <= 0xD7) { pos += 2; continue; }
+        if (marker == 0xDA) break;  /* SOS, 停止 */
+
+        if (pos + 3 >= head_len) return -1;
+        uint16_t seg_len = ((uint16_t)head[pos + 2] << 8) | head[pos + 3];
+        if (seg_len < 2 || pos + 2 + seg_len > head_len) return -1;
+
+        if (marker == 0xDB) {
+            /* DQT 段 */
+            size_t data_pos = pos + 4;
+            size_t seg_end  = pos + 2 + seg_len;
+            while (data_pos < seg_end) {
+                if (data_pos >= head_len) break;
+                uint8_t info   = head[data_pos++];
+                int precision  = (info >> 4) & 0x0F;  /* 0=8bit, 1=16bit */
+                int table_id   = info & 0x0F;
+                if (table_id >= 4 || data_pos + 64 > seg_end) break;
+
+                for (int i = 0; i < 64; i++) {
+                    if (precision == 0) {
+                        q_tables[table_id][i] = head[data_pos++];
+                    } else {
+                        if (data_pos + 1 >= seg_end) break;
+                        q_tables[table_id][i] = ((uint16_t)head[data_pos] << 8)
+                                                | head[data_pos + 1];
+                        data_pos += 2;
+                    }
+                }
+                found++;
+            }
+        }
+        pos += 2 + seg_len;
+    }
+    return found;
+}
+
+/**
+ * jpeg_get_component_quant_table - 获取指定分量的量化表
+ *
+ * 先调用 jpeg_extract_quant_tables 提取所有表,
+ * 再解析 SOF 段找到该分量的表 ID, 复制对应表到 q_table_out。
+ */
+int jpeg_get_component_quant_table(const uint8_t *head, size_t head_len,
+                                    int comp_idx, uint16_t q_table_out[64])
+{
+    if (!head || head_len < 4 || comp_idx < 0 || comp_idx > 2 || !q_table_out)
+        return -1;
+
+    /* 第1步: 提取所有量化表 */
+    uint16_t q_tables[4][64];
+    if (jpeg_extract_quant_tables(head, head_len, q_tables) <= 0)
+        return -1;
+
+    /* 第2步: 解析 SOF 段, 找到 comp_idx 对应的表 ID */
+    int table_ids[3] = {-1, -1, -1};
+    size_t pos = 2;
+    while (pos + 3 < head_len) {
+        if (head[pos] != 0xFF) { pos++; continue; }
+        uint8_t marker = head[pos + 1];
+        if (marker == 0xFF) { pos++; continue; }
+        if (marker >= 0xD0 && marker <= 0xD7) { pos += 2; continue; }
+        if (marker == 0xDA) break;
+
+        if (pos + 3 >= head_len) return -1;
+        uint16_t seg_len = ((uint16_t)head[pos + 2] << 8) | head[pos + 3];
+        if (seg_len < 2 || pos + 2 + seg_len > head_len) return -1;
+
+        if (marker == 0xC0) {
+            /* SOF 段 */
+            size_t data_pos = pos + 4;  /* 跳过 marker + length */
+            if (data_pos + 6 > pos + 2 + seg_len) return -1;
+            data_pos += 1;  /* precision */
+            data_pos += 2;  /* height */
+            data_pos += 2;  /* width */
+            int nb = head[data_pos++];  /* 分量数 */
+            if (nb < 1 || nb > 3) nb = 3;
+            for (int i = 0; i < nb && i < 3 && data_pos + 2 < pos + 2 + seg_len; i++) {
+                data_pos++;  /* component ID */
+                data_pos++;  /* sampling factors */
+                int tq = head[data_pos++];
+                table_ids[i] = tq;
+            }
+            break;
+        }
+        pos += 2 + seg_len;
+    }
+
+    int tq_id = table_ids[comp_idx];
+    if (tq_id < 0 || tq_id > 3) {
+        /* 回退: 假设 Y 用表 0, Cb/Cr 用表 1 */
+        tq_id = (comp_idx == 0) ? 0 : 1;
+    }
+    memcpy(q_table_out, q_tables[tq_id], 64 * sizeof(uint16_t));
+    return 0;
+}
+
+/**
+ * jpeg_extract_head_from_file - 从文件提取 JPEG 头部 (SOI ~ SOS)
+ */
+int jpeg_extract_head_from_file(const char *filepath,
+                                 uint8_t **head_out, size_t *head_len_out)
+{
+    if (!filepath || !head_out || !head_len_out) return -1;
+
+    FILE *fp = fopen(filepath, "rb");
+    if (!fp) return -1;
+
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsize <= 0 || fsize > 100 * 1024 * 1024) { fclose(fp); return -1; }
+
+    uint8_t *data = g_malloc((size_t)fsize);
+    if (!data) { fclose(fp); return -1; }
+
+    size_t nread = fread(data, 1, (size_t)fsize, fp);
+    fclose(fp);
+    if ((long)nread != fsize) { g_free(data); return -1; }
+
+    int ret = jpeg_extract_head(data, (size_t)fsize, head_out, head_len_out);
+    g_free(data);
+    return ret;
+}
+
+/* ============================================================
  *  JPEG 头部提取
  * ============================================================ */
 

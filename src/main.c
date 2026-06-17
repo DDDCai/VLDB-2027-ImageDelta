@@ -2,7 +2,6 @@
  * main.c - 入口
  */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "image_dedup.h"
 

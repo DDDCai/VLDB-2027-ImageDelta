@@ -16,8 +16,11 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
 {
     if (!item) return -1;
 
-    /* base 图片 (无差量): 不写输出 */
+    /* base 图片 (无差量): 不写输出文件, 但仍计入统计数据 */
     if (!item->diff.compressed || item->diff.compressed_len == 0) {
+        g_exp_stats.orig_total   += item->orig_jpg_size;
+        g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
+        g_exp_stats.base_images++;
         DPRINTF("[pipe_write] base 图片, 跳过: %s\n",
                 get_filename_from_path(item->filepath));
         return 0;
