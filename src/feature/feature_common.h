@@ -49,10 +49,16 @@ void select_features_by_linear_transform(const uint64_t *candidates,
 
 /**
  * hash_ctx_t - 滚动哈希上下文
+ *
+ * sub_sums[c][r] 存储第 c 列、第 r 物理行的子窗口像素总和 (8×8)。
+ * row_offset: 循环偏移, 逻辑行 k = sub_sums[c][(row_offset + k) & 7]。
+ * extra: ahash 存储 sub_sums 的总和, dhash/gear 保留为 0。
  */
 typedef struct {
     uint64_t hash;
     uint64_t extra;
+    uint64_t sub_sums[8][8];
+    int      row_offset;
 } hash_ctx_t;
 
 /**

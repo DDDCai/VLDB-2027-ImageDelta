@@ -35,7 +35,7 @@ void select_features_by_linear_transform(const uint64_t *candidates,
         uint64_t max_tf = affine_transform(candidates[0], k, b);
         int max_idx = 0;
         for (int i = 1; i < num_candidates; i++) {
-            if (candidates[i] == 0 || candidates[i] == UINT64_MAX)
+            if (candidates[i] == 0)
                 continue;
             uint64_t tf = affine_transform(candidates[i], k, b);
             if (tf > max_tf) {

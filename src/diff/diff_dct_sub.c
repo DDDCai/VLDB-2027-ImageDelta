@@ -5,6 +5,7 @@
  * 使 base 映射到 cur 的量化空间 (base_uni), 再计算 cur - base_uni。
  * 这样 diff 在 cur 的量化空间中, restore 只需做简单加法即可无损恢复 cur。
  */
+#include "diff_common.h"
 #include "common/image_utils.h"
 
 /**

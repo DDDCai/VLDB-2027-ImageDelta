@@ -1,11 +1,21 @@
 /**
- * feature_window.c - 统一滑动窗口哈希框架
- * 支持 PIXEL_WINDOW 和 DCT_WINDOW 方法
+ * feature_window.c - 统一滑动窗口哈希框架 (子窗口均值版本)
+ *
+ * 将 FEATURE_WIN_SIZE × FEATURE_WIN_SIZE 的窗口划分为 8×8 个子窗口,
+ * 每个子窗口大小为 SUB_WIN × SUB_WIN 像素, 取子窗口内像素和的均值
+ * 作为该子窗口的代表值, 用 8×8 个均值计算 ahash / dhash / gear 哈希。
+ *
+ * SUB_WIN = FEATURE_WIN_SIZE / 8
  */
 #include "feature_common.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define SUB_WIN  (FEATURE_WIN_SIZE / 8)
+
+_Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
 
 #define PIXEL_WINDOW_DHASH 0
 #define PIXEL_WINDOW_AHASH 1
@@ -13,30 +23,169 @@
 
 #define PIXEL_WINDOW_HASH_FUNCTION  PIXEL_WINDOW_AHASH
 
-struct {
-    char *name;
-    void (*init) (hash_ctx_t *ctx, const uint8_t *quant, int img_w, int sx, int sy, int win_w, int win_h);
-    void (*slide)(hash_ctx_t *ctx, const uint8_t *quant, int img_w, int sx, int sy, int win_w, int win_h);
-} pixel_win_hash[] = {
-    [PIXEL_WINDOW_DHASH] = {
-        .name = "dHash",
-        .init = dhash_init,
-        .slide = dhash_slide,
-    },
-    [PIXEL_WINDOW_AHASH] = {
-        .name = "aHash",
-        .init = ahash_init,
-        .slide = ahash_slide,
-    },
-    [PIXEL_WINDOW_GEAR] = {
-        .name = "Gear",
-        .init = gear_init,
-        .slide = gear_slide,
-    },
-};
+/**
+ * sub_win_sum - 计算一个子窗口的像素总和
+ */
+static inline uint64_t sub_win_sum(const uint8_t *quant, int img_w,
+                                    int sx, int sy, int c, int r)
+{
+    uint64_t sum = 0;
+    int x0 = sx + c * SUB_WIN;
+    int y0 = sy + r * SUB_WIN;
+    for (int dy = 0; dy < SUB_WIN; dy++)
+        for (int dx = 0; dx < SUB_WIN; dx++)
+            sum += quant[(y0 + dy) * img_w + (x0 + dx)];
+    return sum;
+}
+
+/**
+ * fill_sub_sums - 完整计算 8×8 个子窗口总和, 填入 ctx->sub_sums
+ */
+static void fill_sub_sums(hash_ctx_t *ctx, const uint8_t *quant,
+                           int img_w, int sx, int sy)
+{
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            ctx->sub_sums[c][r] = sub_win_sum(quant, img_w, sx, sy, c, r);
+    ctx->row_offset = 0;
+}
+
+/**
+ * sub_sum_at - 获取逻辑行 r 的子窗口总和 (循环寻址)
+ */
+static inline uint64_t sub_sum_at(const hash_ctx_t *ctx, int c, int r)
+{
+    return ctx->sub_sums[c][(ctx->row_offset + r) & 7];
+}
+
+/**
+ * slide_sub_sums - 向下滑动一个 SUB_WIN 行 (dhash/gear 用, 不累计和)
+ */
+static void slide_sub_sums(hash_ctx_t *ctx, const uint8_t *quant,
+                            int img_w, int sx, int sy)
+{
+    int phys = ctx->row_offset;
+    for (int c = 0; c < 8; c++)
+        ctx->sub_sums[c][phys] = sub_win_sum(quant, img_w, sx, sy, c, 7);
+    ctx->row_offset = (phys + 1) & 7;
+}
+
+/**
+ * slide_sub_sums_sum - 向下滑动一个 SUB_WIN 行 (ahash 用, 返回旧/新行总和)
+ */
+static void slide_sub_sums_sum(hash_ctx_t *ctx, const uint8_t *quant,
+                                int img_w, int sx, int sy,
+                                uint64_t *old_sum_out, uint64_t *new_sum_out)
+{
+    int phys = ctx->row_offset;
+    uint64_t old_sum = 0, new_sum = 0;
+    for (int c = 0; c < 8; c++) {
+        old_sum += ctx->sub_sums[c][phys];
+        ctx->sub_sums[c][phys] = sub_win_sum(quant, img_w, sx, sy, c, 7);
+        new_sum += ctx->sub_sums[c][phys];
+    }
+    ctx->row_offset = (phys + 1) & 7;
+    *old_sum_out = old_sum;
+    *new_sum_out = new_sum;
+}
 
 /* ============================================================
- *  Gear 哈希查找表
+ *  aHash
+ * ============================================================ */
+
+void ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
+                int img_w, int sx, int sy, int win_w, int win_h)
+{
+    (void)win_w; (void)win_h;
+    fill_sub_sums(ctx, quant, img_w, sx, sy);
+
+    uint64_t total = 0;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            total += sub_sum_at(ctx, c, r);
+    ctx->extra = total;
+
+    uint64_t avg = total / 64;
+    uint64_t h = 0;
+    int bit = 0;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++) {
+            if (sub_sum_at(ctx, c, r) > avg)
+                h |= (1ULL << bit);
+            bit++;
+        }
+    ctx->hash = h;
+}
+
+void ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
+                 int img_w, int sx, int sy, int win_w, int win_h)
+{
+    (void)win_w; (void)win_h;
+    uint64_t old_sum, new_sum;
+    slide_sub_sums_sum(ctx, quant, img_w, sx, sy, &old_sum, &new_sum);
+
+    uint64_t total = ctx->extra - old_sum + new_sum;
+    ctx->extra = total;
+
+    uint64_t avg = total / 64;
+    uint64_t h = 0;
+    int bit = 0;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++) {
+            if (sub_sum_at(ctx, c, r) > avg)
+                h |= (1ULL << bit);
+            bit++;
+        }
+    ctx->hash = h;
+}
+
+/* ============================================================
+ *  dHash (子窗口均值版)
+ *
+ *  每行 8 对比较, 第 7 对回绕比较 (c=7 vs c=0), 共 64 位。
+ * ============================================================ */
+
+void dhash_init(hash_ctx_t *ctx, const uint8_t *quant,
+                int img_w, int sx, int sy, int win_w, int win_h)
+{
+    (void)win_w; (void)win_h;
+    fill_sub_sums(ctx, quant, img_w, sx, sy);
+    ctx->extra = 0;
+
+    /* 行反向排列: r=0 (最老行) 放在 MSB, 配合 slide 的 hash<<8 自然丢弃 */
+    uint64_t h = 0;
+    for (int r = 0; r < 8; r++) {
+        uint64_t row = 0;
+        for (int c = 0; c < 8; c++) {
+            int nc = (c + 1) & 7;
+            if (sub_sum_at(ctx, c, r) > sub_sum_at(ctx, nc, r))
+                row |= (1ULL << c);
+        }
+        h |= (row << ((7 - r) * 8));
+    }
+    ctx->hash = h;
+}
+
+void dhash_slide(hash_ctx_t *ctx, const uint8_t *quant,
+                 int img_w, int sx, int sy, int win_w, int win_h)
+{
+    (void)win_w; (void)win_h;
+    slide_sub_sums(ctx, quant, img_w, sx, sy);
+
+    /* 仅重算新入的逻辑末行 (r=7), 旧行比特通过左移 8 位上浮并丢弃最老行 */
+    uint64_t row = 0;
+    for (int c = 0; c < 8; c++) {
+        int nc = (c + 1) & 7;
+        if (sub_sum_at(ctx, c, 7) > sub_sum_at(ctx, nc, 7))
+            row |= (1ULL << c);
+    }
+    ctx->hash = (ctx->hash << 8) | row;
+}
+
+/* ============================================================
+ *  Gear 哈希 (子窗口均值版)
+ *
+ *  每个子窗口均值量化到 uint8_t 后输入 gear 哈希。
  * ============================================================ */
 
 static const uint64_t g_gear_table[256] = {
@@ -106,134 +255,62 @@ static const uint64_t g_gear_table[256] = {
     0x02443385d4c4e195, 0x2ee724f1ad94f68e, 0x0a4491e380c5cf7b, 0xeb48a728aaf18d2e
 };
 
-/* ============================================================
- *  统一哈希函数实现
- * ============================================================ */
-
-/* ---------- dHash 滚动实现 ---------- */
-
-void dhash_init(hash_ctx_t *ctx, const uint8_t *quant,
-                int img_w, int sx, int sy, int win_w, int win_h)
+static inline uint64_t gear_slide_one(uint64_t h, uint8_t byte)
 {
-    (void)win_w; (void)win_h;
-    int step = FEATURE_WIN_SIZE / 8;
-    uint64_t h = 0;
-    for (int r = 0; r < 8; r++) {
-        int yr = sy + r * step;
-        uint64_t row_bits = 0;
-        for (int c = 0; c < 8; c++) {
-            int xc = c * step;
-            uint8_t left  = quant[yr * img_w + (sx + xc)];
-            uint8_t right = quant[yr * img_w + (sx + xc + step)];
-            if (left <= right)
-                row_bits |= (1ULL << c);
-        }
-        h |= (row_bits << (r * 8));
-    }
-    ctx->hash = h;
-    ctx->extra = 0;
-}
-
-void dhash_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                 int img_w, int sx, int sy, int win_w, int win_h)
-{
-    (void)win_w; (void)win_h;
-    int step = FEATURE_WIN_SIZE / 8;
-    uint64_t row_bits = 0;
-    int yr = sy + 7 * step;
-    for (int c = 0; c < 8; c++) {
-        int xc = c * step;
-        uint8_t left  = quant[yr * img_w + (sx + xc)];
-        uint8_t right = quant[yr * img_w + (sx + xc + step)];
-        if (left <= right)
-            row_bits |= (1ULL << c);
-    }
-    ctx->hash = (ctx->hash >> 8) | (row_bits << 56);
-}
-
-/* ---------- aHash 滚动实现 ---------- */
-
-void ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
-                int img_w, int sx, int sy, int win_w, int win_h)
-{
-    (void)win_w; (void)win_h;
-    int step = FEATURE_WIN_SIZE / 8;
-    uint64_t sum = 0;
-    for (int r = 0; r < 8; r++)
-        for (int c = 0; c < 8; c++)
-            sum += quant[(sy + r * step) * img_w + (sx + c * step)];
-
-    uint8_t avg = (uint8_t)(sum / 64);
-    uint64_t h = 0;
-    int bit_pos = 0;
-    for (int r = 0; r < 8; r++)
-        for (int c = 0; c < 8; c++) {
-            if (quant[(sy + r * step) * img_w + (sx + c * step)] >= avg)
-                h |= (1ULL << bit_pos);
-            bit_pos++;
-        }
-
-    ctx->hash = h;
-    ctx->extra = sum;
-}
-
-void ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                 int img_w, int sx, int sy, int win_w, int win_h)
-{
-    (void)win_w; (void)win_h;
-    int step = FEATURE_WIN_SIZE / 8;
-    uint64_t sum = ctx->extra;
-    int top_y = sy - step;
-    int bot_y = sy + 7 * step;
-    for (int c = 0; c < 8; c++) {
-        int xc = c * step;
-        sum -= quant[top_y * img_w + (sx + xc)];
-        sum += quant[bot_y * img_w + (sx + xc)];
-    }
-    ctx->extra = sum;
-
-    uint8_t avg = (uint8_t)(sum / 64);
-    uint64_t h = 0;
-    int bit_pos = 0;
-    for (int r = 0; r < 8; r++)
-        for (int c = 0; c < 8; c++) {
-            if (quant[(sy + r * step) * img_w + (sx + c * step)] >= avg)
-                h |= (1ULL << bit_pos);
-            bit_pos++;
-        }
-    ctx->hash = h;
-}
-
-/* ---------- Gear 哈希滚动实现 ---------- */
-
-static inline uint64_t gear_slide_one(uint64_t h, uint8_t thisByte)
-{
-    return (h << 1) + g_gear_table[thisByte];
+    return (h << 1) + g_gear_table[byte];
 }
 
 void gear_init(hash_ctx_t *ctx, const uint8_t *quant,
                int img_w, int sx, int sy, int win_w, int win_h)
 {
     (void)win_w; (void)win_h;
-    int step = FEATURE_WIN_SIZE / 8;
+    fill_sub_sums(ctx, quant, img_w, sx, sy);
+    ctx->extra = 0;
+
     uint64_t h = 0;
     for (int r = 0; r < 8; r++)
         for (int c = 0; c < 8; c++)
-            h = gear_slide_one(h, quant[(sy + r * step) * img_w + (sx + c * step)]);
+            h = gear_slide_one(h, (uint8_t)(sub_sum_at(ctx, c, r) / (SUB_WIN * SUB_WIN)));
     ctx->hash = h;
-    ctx->extra = 0;
 }
 
 void gear_slide(hash_ctx_t *ctx, const uint8_t *quant,
                 int img_w, int sx, int sy, int win_w, int win_h)
 {
     (void)win_w; (void)win_h;
-    int step = FEATURE_WIN_SIZE / 8;
-    uint64_t h = 0;
+    slide_sub_sums(ctx, quant, img_w, sx, sy);
+
+    uint64_t h = ctx->hash;
     for (int c = 0; c < 8; c++)
-        h = gear_slide_one(h, quant[(sy + 7 * step) * img_w + (sx + c * step)]);
+        h = gear_slide_one(h, (uint8_t)(sub_sum_at(ctx, c, 7) / (SUB_WIN * SUB_WIN)));
     ctx->hash = h;
 }
+
+/* ============================================================
+ *  哈希函数表
+ * ============================================================ */
+
+struct {
+    char *name;
+    void (*init) (hash_ctx_t *ctx, const uint8_t *quant, int img_w, int sx, int sy, int win_w, int win_h);
+    void (*slide)(hash_ctx_t *ctx, const uint8_t *quant, int img_w, int sx, int sy, int win_w, int win_h);
+} pixel_win_hash[] = {
+    [PIXEL_WINDOW_DHASH] = {
+        .name = "dHash",
+        .init = dhash_init,
+        .slide = dhash_slide,
+    },
+    [PIXEL_WINDOW_AHASH] = {
+        .name = "aHash",
+        .init = ahash_init,
+        .slide = ahash_slide,
+    },
+    [PIXEL_WINDOW_GEAR] = {
+        .name = "Gear",
+        .init = gear_init,
+        .slide = gear_slide,
+    },
+};
 
 /* ============================================================
  *  统一滑动窗口特征提取
@@ -266,7 +343,7 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
     uint64_t *candidates = (uint64_t *)malloc((size_t)num_candidates * sizeof(uint64_t));
     if (!candidates) return -1;
 
-    int slide_step = (FEATURE_WIN_SIZE > 8) ? (FEATURE_WIN_SIZE / 8) : 1;
+    int slide_step = SUB_WIN;  /* = FEATURE_WIN_SIZE / 8 */
 
     int idx = 0;
     hash_ctx_t *ctx_arr = (hash_ctx_t *)malloc((size_t)slide_step * sizeof(hash_ctx_t));
@@ -276,11 +353,12 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
     }
 
     for (int sx = 0; sx < scan_w; sx++) {
+        /* 初始化每列的 slide_step 个上下文 */
         for (int k = 0; k < slide_step && k < scan_h; k++) {
             init_fn(&ctx_arr[k], quant, data_w, sx, k, win_w, win_h);
             candidates[idx++] = ctx_arr[k].hash;
         }
-
+        /* 向下滚动滑动 */
         for (int sy = slide_step; sy < scan_h; sy++) {
             int k = sy % slide_step;
             slide_fn(&ctx_arr[k], quant, data_w, sx, sy, win_w, win_h);
@@ -370,16 +448,12 @@ int compute_dct_window_feature(const dct_coeff_t *dct,
 
 int feature_window_init(void)
 {
-    DPRINTF("[feature] 初始化完成 (方法: pixel_ahash, 窗口=%dx%d, QUANT_DIV=%d)\n",
-           FEATURE_WIN_SIZE, FEATURE_WIN_SIZE, QUANT_DIV);
+    DPRINTF("[feature] 初始化完成 (方法: pixel_ahash, 窗口=%dx%d, SUB_WIN=%d, QUANT_DIV=%d)\n",
+           FEATURE_WIN_SIZE, FEATURE_WIN_SIZE, SUB_WIN, QUANT_DIV);
     return 0;
 }
 void feature_window_cleanup(void) { }
 
-/**
- * feature_window_process - 像素域 aHash 窗口特征提取
- * (当前默认: 像素量化 + aHash 滑动窗口 + 线性变换)
- */
 int feature_window_process(pipe_item_t *item)
 {
     if (!item || !item->image) {
@@ -387,7 +461,7 @@ int feature_window_process(pipe_item_t *item)
         return -1;
     }
 
-    int win_w = FEATURE_WIN_SIZE;  /* aHash 需要 FEATURE_WIN_SIZE x FEATURE_WIN_SIZE */
+    int win_w = FEATURE_WIN_SIZE;
     int win_h = FEATURE_WIN_SIZE;
 
     int rc = compute_pixel_window_feature(item->image, item->features,
