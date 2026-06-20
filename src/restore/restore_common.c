@@ -622,13 +622,8 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
     jpeg_mem_dest(&ccinfo, &tmp_outbuf, &tmp_outbuf_sz);
     jpeg_copy_critical_parameters(&dcinfo, &ccinfo);
     ccinfo.progressive_mode = FALSE;
-
-    for (int i = 0; i < 4; i++) {
-        if (dcinfo.dc_huff_tbl_ptrs[i] && ccinfo.dc_huff_tbl_ptrs[i])
-            memcpy(ccinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-        if (dcinfo.ac_huff_tbl_ptrs[i] && ccinfo.ac_huff_tbl_ptrs[i])
-            memcpy(ccinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-    }
+    /* 让编码器自动生成完整 Huffman 表, 避免 Pillow 的优化表缺失符号 */
+    ccinfo.optimize_coding = TRUE;
 
     ccinfo.image_width = (JDIMENSION)cur_w;
     ccinfo.image_height = (JDIMENSION)cur_h;
@@ -694,28 +689,50 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
 
     int ret = -1;
 
-    /* 用 jpeg_head 替换编码输出的头部, 写出 JPG */
-    size_t scan_start = check_jpeg_header(tmp_outbuf, tmp_outbuf_sz, 0xDA);
-    if (scan_start == 0) {
-        fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");
-        FILE *outfp = fopen(output_path, "wb");
-        if (outfp) {
-            fwrite(tmp_outbuf, 1, tmp_outbuf_sz, outfp);
-            fclose(outfp);
-            ret = 0;
+    /* 写出 JPG: jpeg_head(去 DHT) + 编码器标准 DHT + 扫描数据(SOS起) */
+    {
+        size_t scan_start = check_jpeg_header(tmp_outbuf, tmp_outbuf_sz, 0xDA);
+        if (scan_start == 0) {
+            fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");
+            FILE *outfp = fopen(output_path, "wb");
+            if (outfp) { fwrite(tmp_outbuf, 1, tmp_outbuf_sz, outfp); fclose(outfp); ret = 0; }
         } else {
-            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
-        }
-    } else {
-        size_t scan_data_len = tmp_outbuf_sz - scan_start;
-        FILE *outfp = fopen(output_path, "wb");
-        if (outfp) {
-            fwrite(jpeg_head, 1, jpeg_head_len, outfp);
-            fwrite(tmp_outbuf + scan_start, 1, scan_data_len, outfp);
-            fclose(outfp);
-            ret = 0;
-        } else {
-            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+            FILE *outfp = fopen(output_path, "wb");
+            if (outfp) {
+                /* 1. jpeg_head, 跳过 DHT (0xC4) 和 SOS (0xDA) */
+                fwrite(jpeg_head, 1, 2, outfp);  /* SOI */
+                size_t p = 2;
+                while (p + 3 < jpeg_head_len) {
+                    if (jpeg_head[p] != 0xFF) { p++; continue; }
+                    uint8_t m = jpeg_head[p + 1];
+                    if (m == 0xFF) { p++; continue; }
+                    if (m == 0xDA) { p += 2 + (((uint16_t)jpeg_head[p+2]<<8)|jpeg_head[p+3]); break; }
+                    uint16_t sl = ((uint16_t)jpeg_head[p + 2] << 8) | jpeg_head[p + 3];
+                    if (m != 0xC4)
+                        fwrite(jpeg_head + p, 1, (size_t)(2 + sl), outfp);
+                    p += 2 + sl;
+                }
+                /* 2. 编码器输出: 从 DHT 段开始 (在 SOS 之前) 写到文件尾 */
+                /*    找到编码器输出中第一个 DHT 的位置 */
+                p = 2;
+                size_t dht_start = 0;
+                while (p + 3 < tmp_outbuf_sz) {
+                    if (tmp_outbuf[p] != 0xFF) { p++; continue; }
+                    uint8_t m = tmp_outbuf[p + 1];
+                    if (m == 0xFF) { p++; continue; }
+                    if (m == 0xDA) break;
+                    uint16_t sl = ((uint16_t)tmp_outbuf[p + 2] << 8) | tmp_outbuf[p + 3];
+                    if (m == 0xC4 && dht_start == 0) dht_start = p;
+                    p += 2 + sl;
+                }
+                if (dht_start == 0) {
+                    /* 无 DHT 段, 从 SOS 开始写 */
+                    dht_start = scan_start;
+                }
+                fwrite(tmp_outbuf + dht_start, 1, tmp_outbuf_sz - dht_start, outfp);
+                fclose(outfp);
+                ret = 0;
+            }
         }
     }
 
