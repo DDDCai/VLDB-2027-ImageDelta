@@ -7,6 +7,9 @@
 #include <jpeglib.h>
 #include "image_dedup.h"
 
+/* signed_quant / adaptive 共享: int16 差量溢出阈值 (|diff| > 127 无法存为 int8) */
+#define OVERFLOW_THRESHOLD 127
+
 #if DEBUG_DIFF_VISUALIZE
 /**
  * write_gray_jpeg - 将灰度像素数据写入 JPEG 文件

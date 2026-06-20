@@ -17,6 +17,7 @@ PROJECT_ROOT ?= $(shell pwd)
 #    6 = METHOD_DELTA_QUANT       (量化差量-熵值 + zstd)
 #    7 = METHOD_DELTA_SIGNED_QUANT(带符号有损量化差量-熵值 + zstd)
 #    8 = METHOD_DCT_SUB           (DCT域减法差量 + zstd)
+#    9 = METHOD_ADAPTIVE          (自适应: DCT对齐→DCT_SUB, 否则→SIGNED_QUANT)
 # ============================================================
 METHOD ?= 2
 
@@ -85,6 +86,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/diff/diff_signed_quant.c \
        $(SRC_DIR)/diff/diff_imdedup.c \
        $(SRC_DIR)/diff/diff_dct_sub.c \
+       $(SRC_DIR)/diff/diff_adaptive.c \
        $(SRC_DIR)/compress/compress_common.c \
        $(SRC_DIR)/compress/compress_format.c \
        $(SRC_DIR)/compress/compress_pixel_sub.c \
@@ -93,6 +95,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/compress/compress_pixel_sub_png.c \
        $(SRC_DIR)/compress/compress_imdedup.c \
        $(SRC_DIR)/compress/compress_delta_jpeg.c \
+       $(SRC_DIR)/compress/compress_adaptive.c \
        $(SRC_DIR)/restore/restore_common.c \
        $(SRC_DIR)/restore/restore_pixel.c \
        $(SRC_DIR)/restore/restore_pixel_png.c \
@@ -102,7 +105,8 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/restore/restore_delta_jpeg.c \
        $(SRC_DIR)/restore/restore_quant.c \
        $(SRC_DIR)/restore/restore_signed_quant.c \
-       $(SRC_DIR)/restore/restore_dct_sub.c
+       $(SRC_DIR)/restore/restore_dct_sub.c \
+       $(SRC_DIR)/restore/restore_adaptive.c
 
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup

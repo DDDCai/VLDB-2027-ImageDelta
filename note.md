@@ -44,10 +44,18 @@
 
 dct系数差值也要根据subblock的熵值决定是否保留原压缩
 如果dct的采样率不同，则色度无法处理、直接跳过？
-问题：针对不同质量的图片，检测变弱了
+问题：针对不同质量的图片，检测变弱了：还是应该算均值？只不过每次重算，不用子块均值算总均值；或者同时保存均值和总和，避免重算均值，用总和重算整体均值
 优化：游程编码？
 dct差量：高质量图以低质量图为base的时候出现反压缩。改为：以高质量为base，同时从特征表里和缓存里踢掉低质量图，保留高质量图（或者退化成像素差量更合理？也不完全好。还是引入引用链条，当链条超了再这么干）
 差值大于一字节的直接保存源数据
+
+<!-- OVERFLOW_THRESHOLD多处定义 -->
+<!-- 色度分量怎么处理？ -->
+<!-- 新增的函数diff_adaptive_signed_quant、scan_subgrid_overflow、convert_non_kept_to_uint8跟之前的有区别吗？为什么不直接复用之前的？
+compress_adaptive_signed_quant的逻辑与compress_pixel_entropy相同，为什么不直接复用？ -->
+用原JPEG head压缩DCT差量是否好？
+32这张图1匹配且有偏移0，-2
+无法使用JPEG压缩DCT差量
 
 recompress要不改成用原head压缩吧
 

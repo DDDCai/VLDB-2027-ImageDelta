@@ -42,6 +42,7 @@ typedef enum {
 
 /* cmp flags 位掩码 */
 #define CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED  0x0001
+#define CMP_FLAG_ADAPTIVE_DCT_SUB        0x0002  /* 自适应方法使用了 DCT_SUB 路径 */
 
 /* ============================================================
  *  总方法开关 (替代原来的 FEATURE_METHOD / DIFF_METHOD / COMPRESS_METHOD)
@@ -60,6 +61,7 @@ typedef enum {
 #define METHOD_DELTA_QUANT       6   /* 选择性像素(量化差量+熵值判定) + zstd */
 #define METHOD_DELTA_SIGNED_QUANT 7  /* 带符号的有损量化差量(熵值判定) + zstd */
 #define METHOD_DCT_SUB           8   /* DCT域减法差量 + zstd */
+#define METHOD_ADAPTIVE          9   /* 自适应: DCT对齐→DCT_SUB(无损), 否则→SIGNED_QUANT */
 
 #ifndef METHOD
 #define METHOD  METHOD_PIXEL_ENTROPY

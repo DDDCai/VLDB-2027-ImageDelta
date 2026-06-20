@@ -1,0 +1,268 @@
+/**
+ * restore_adaptive.c - METHOD_ADAPTIVE 恢复
+ *
+ * 根据 cmp->flags 的 CMP_FLAG_ADAPTIVE_DCT_SUB 位选择恢复路径:
+ *
+ *   DCT_SUB 路径:
+ *     1. zstd 解压 y_comp/cb_comp/cr_comp → DCT 差量 (int16_t 数组)
+ *     2. 计算 base_uni (在 cur 量化空间, feature 坐标对齐)
+ *     3. cur = diff + base_uni (重叠区域), cur = diff (非重叠区域)
+ *     4. 编码 cur DCT 为 JPEG 输出
+ *
+ *   SIGNED_QUANT 路径:
+ *     标准 signed_quant 恢复 (zstd+RLE → 反量化 → base+diff → fill kept → JPEG)
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <jpeglib.h>
+#include "image_dedup.h"
+#include "common/image_utils.h"
+#include "common/selective_common.h"
+#include "restore_common.h"
+#include "restore_methods.h"
+
+extern uint8_t *cmp_decompress_plane(const uint8_t *src, size_t src_len,
+                                      size_t expected_len, int method,
+                                      size_t *dest_len);
+
+/* ============================================================
+ *  DCT_SUB 路径恢复
+ * ============================================================ */
+
+/**
+ * compute_base_uni_plane_aligned - 按 feature 坐标对齐计算 base_uni
+ *
+ * 与 diff 阶段的 requant_aligned_plane 对应, 输出 base_uni 而非 diff。
+ * 非重叠区域填 0。
+ */
+static void compute_base_uni_plane_aligned(const int16_t *base_coeffs,
+                                            const uint16_t *base_Q,
+                                            const uint16_t *cur_Q,
+                                            int cur_bw, int cur_bh,
+                                            int base_bw, int base_bh,
+                                            int offset_bx, int offset_by,
+                                            int16_t *out)
+{
+    size_t total_cur = (size_t)cur_bh * cur_bw * 64;
+
+    /* 非重叠区域填 0 (diff 阶段: diff = cur, 恢复: cur = diff + 0) */
+    memset(out, 0, total_cur * sizeof(int16_t));
+
+    /* 重叠区域: base → base_uni */
+    for (int cy = 0; cy < cur_bh; cy++) {
+        int by = cy + offset_by;
+        if (by < 0 || by >= base_bh) continue;
+
+        for (int cx = 0; cx < cur_bw; cx++) {
+            int bx = cx + offset_bx;
+            if (bx < 0 || bx >= base_bw) continue;
+
+            const int16_t *base_block = base_coeffs + ((size_t)by * base_bw + bx) * 64;
+            int16_t *out_block = out + ((size_t)cy * cur_bw + cx) * 64;
+
+            for (int i = 0; i < 64; i++) {
+                int32_t raw = (int32_t)base_block[i] * base_Q[i];
+                if (raw >= 0)
+                    out_block[i] = (int16_t)((raw + (int32_t)cur_Q[i] / 2) / cur_Q[i]);
+                else
+                    out_block[i] = (int16_t)((raw - (int32_t)cur_Q[i] / 2) / cur_Q[i]);
+            }
+        }
+    }
+}
+
+/**
+ * restore_adaptive_dct_sub - DCT_SUB 路径恢复 (zstd 解压 + base_uni 加法)
+ *
+ * 与 restore_by_dct_sub 同结构, 但使用 feature 坐标对齐的 base_uni 计算。
+ */
+static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *cmp,
+                                     const dct_coeff_t *base_dct,
+                                     const int cur_bw[3], const int cur_bh[3])
+{
+    int ret = -1;
+
+    /* 1. 解压 DCT 差量 (zstd) */
+    size_t y_decomp_len = 0, cb_decomp_len = 0, cr_decomp_len = 0;
+    size_t max_decomp = (size_t)cur_bw[0] * cur_bh[0] * 64 * sizeof(int16_t) * 4;
+
+    uint8_t *y_decomp = cmp_decompress_plane(cmp->y_comp, cmp->y_comp_len,
+                                              max_decomp, cmp->compress_method, &y_decomp_len);
+    max_decomp = (size_t)cur_bw[1] * cur_bh[1] * 64 * sizeof(int16_t) * 4;
+    uint8_t *cb_decomp = cmp_decompress_plane(cmp->cb_comp, cmp->cb_comp_len,
+                                               max_decomp, cmp->compress_method, &cb_decomp_len);
+    uint8_t *cr_decomp = cmp_decompress_plane(cmp->cr_comp, cmp->cr_comp_len,
+                                               max_decomp, cmp->compress_method, &cr_decomp_len);
+
+    if (!y_decomp || !cb_decomp || !cr_decomp) {
+        fprintf(stderr, "[restore:adaptive] 差量解压失败\n");
+        g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+        return -1;
+    }
+
+    /* 2. 提取 cur 量化表 */
+    uint16_t cur_Q[3][64];
+    for (int c = 0; c < 3; c++) {
+        if (jpeg_get_component_quant_table(cmp->jpeg_head, cmp->jpeg_head_len,
+                                            c, cur_Q[c]) != 0) {
+            fprintf(stderr, "[restore:adaptive] 提取 cur 量化表失败 (comp=%d)\n", c);
+            g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+            return -1;
+        }
+    }
+
+    /* 3. 提取 base 量化表 */
+    uint16_t base_Q[3][64];
+    {
+        uint8_t *base_head = NULL;
+        size_t  base_head_len = 0;
+        if (jpeg_extract_head_from_file(cmp->base_path, &base_head, &base_head_len) != 0) {
+            fprintf(stderr, "[restore:adaptive] 提取 base JPEG 头部失败: %s\n", cmp->base_path);
+            g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+            return -1;
+        }
+        for (int c = 0; c < 3; c++) {
+            if (jpeg_get_component_quant_table(base_head, base_head_len,
+                                                c, base_Q[c]) != 0) {
+                fprintf(stderr, "[restore:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
+                g_free(base_head);
+                g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+                return -1;
+            }
+        }
+        g_free(base_head);
+    }
+
+    /* 4. 计算块级偏移 */
+    int offset_bx = cmp->offset_x / 8;
+    int offset_by = cmp->offset_y / 8;
+
+    /* 5. 创建 restored DCT */
+    dct_coeff_t *restored_dct = dct_coeff_create(cur_bw, cur_bh);
+    if (!restored_dct) {
+        g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+        return -1;
+    }
+
+    const int16_t *diffs[3] = {
+        (const int16_t *)y_decomp,
+        (const int16_t *)cb_decomp,
+        (const int16_t *)cr_decomp
+    };
+
+    /* 6. 对每个分量: base_uni + diff → cur */
+    for (int c = 0; c < 3; c++) {
+        if (c >= 1) {
+            int chroma_same_size = (cur_bw[c] == base_dct->blocks_w[c] &&
+                                    cur_bh[c] == base_dct->blocks_h[c]);
+            int chroma_no_offset = (offset_bx == 0 && offset_by == 0);
+            if (!chroma_same_size || !chroma_no_offset) {
+                size_t total = (size_t)cur_bw[c] * cur_bh[c] * 64;
+                memcpy(restored_dct->coeffs[c], diffs[c], total * sizeof(int16_t));
+                continue;
+            }
+        }
+
+        compute_base_uni_plane_aligned(base_dct->coeffs[c],
+                                        base_Q[c], cur_Q[c],
+                                        cur_bw[c], cur_bh[c],
+                                        base_dct->blocks_w[c], base_dct->blocks_h[c],
+                                        offset_bx, offset_by,
+                                        restored_dct->coeffs[c]);
+
+        size_t total = (size_t)cur_bw[c] * cur_bh[c] * 64;
+        for (size_t i = 0; i < total; i++)
+            restored_dct->coeffs[c][i] += diffs[c][i];
+    }
+
+    g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+
+    /* 7. 编码为 JPG */
+    ret = encode_jpeg_from_dct(output_path, restored_dct,
+                                cmp->jpeg_head, cmp->jpeg_head_len,
+                                cmp->base_path);
+
+    dct_coeff_destroy(restored_dct);
+    return ret;
+}
+
+/* ============================================================
+ *  SIGNED_QUANT 路径恢复 (与 restore_by_signed_quant 相同)
+ * ============================================================ */
+
+static void dequantize_diff_signed(uint8_t *diff, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        diff[i] = (uint8_t)((int8_t)diff[i] * DELTA_QUANT_DIV);
+}
+
+static int restore_adaptive_signed_quant(const char *output_path, const cmp_data_t *cmp,
+                                          const dct_coeff_t *base_dct,
+                                          const int cur_bw[3], const int cur_bh[3])
+{
+    (void)base_dct;
+
+    pixel_diff_t diff = {NULL, NULL, NULL, 0, 0, 0};
+    cur_pixel_buf_t cur_buf = {NULL, NULL, NULL, 0, 0, 0, 0};
+    kept_data_t kept = {NULL, NULL, NULL, NULL, 0, 0, 0, 0};
+    image_t *base_img = NULL;
+    int ret = -1;
+
+    /* 1. 解压像素域差量 (zstd+RLE) */
+    if (decompress_pixel_diff(cmp, cur_bw, cur_bh, &diff) != 0) {
+        goto cleanup;
+    }
+
+    /* 2. signed 反量化 */
+    dequantize_diff_signed(diff.y, diff.y_len);
+    dequantize_diff_signed(diff.cb, diff.cb_len);
+    dequantize_diff_signed(diff.cr, diff.cr_len);
+    DPRINTF("[restore:adaptive/sq] signed反量化完成 (Q=%d)\n", DELTA_QUANT_DIV);
+
+    /* 3. base+diff 恢复像素 + fill kept 像素 */
+    if (jpeg_decode_file_to_pixels(cmp->base_path, &base_img) != 0) goto cleanup;
+    if (init_cur_pixel_buf(cmp, cur_bw, cur_bh, &cur_buf) != 0) goto cleanup;
+
+    if (cmp->flags & CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED) {
+        if (apply_pixel_layout_optimized_signed(cmp, base_img, &diff, &cur_buf) != 0) goto cleanup;
+    } else {
+        if (apply_base_plus_diff_signed(cmp, base_img, &diff, &cur_buf) != 0) goto cleanup;
+    }
+
+    if (decode_kept_jpeg(cmp, &kept) != 0) goto cleanup;
+    fill_kept_pixels(cmp, &kept, &cur_buf);
+
+    /* 4. 用像素编码为 JPEG */
+    ret = encode_jpeg_pixels_with_head_replace(output_path,
+                                                cur_buf.y, cur_buf.cb, cur_buf.cr,
+                                                cur_buf.w, cur_buf.h, cur_buf.cw, cur_buf.ch,
+                                                cmp->jpeg_head, cmp->jpeg_head_len);
+
+cleanup:
+    if (kept.dct) dct_coeff_destroy(kept.dct);
+    if (base_img) image_destroy(base_img);
+    g_free(cur_buf.y); g_free(cur_buf.cb); g_free(cur_buf.cr);
+    g_free(diff.y); g_free(diff.cb); g_free(diff.cr);
+    g_free(kept.y); g_free(kept.cb); g_free(kept.cr);
+
+    return ret;
+}
+
+/* ============================================================
+ *  restore_by_adaptive - 主入口
+ * ============================================================ */
+
+int restore_by_adaptive(const char *output_path, const cmp_data_t *cmp,
+                        const dct_coeff_t *base_dct,
+                        const int cur_bw[3], const int cur_bh[3])
+{
+    /* 根据 flags 判断使用哪个恢复路径 */
+    if (cmp->flags & CMP_FLAG_ADAPTIVE_DCT_SUB) {
+        DPRINTF("[restore:adaptive] DCT_SUB恢复路径\n");
+        return restore_adaptive_dct_sub(output_path, cmp, base_dct, cur_bw, cur_bh);
+    } else {
+        DPRINTF("[restore:adaptive] SIGNED_QUANT恢复路径\n");
+        return restore_adaptive_signed_quant(output_path, cmp, base_dct, cur_bw, cur_bh);
+    }
+}

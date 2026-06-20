@@ -28,6 +28,7 @@ BIN="./bin/image_dedup"
 #   2 = METHOD_PIXEL_ENTROPY     (选择性像素-熵值 + zstd)
 #   3 = METHOD_IMDEDUP           (DCT块去重 + zstd)
 #   4 = METHOD_PIXEL_SUB_PNG     (像素减法 + PNG_pred+zstd)
+#   9 = METHOD_ADAPTIVE          (自适应 DCT_SUB / SIGNED_QUANT)
 EXPERIMENTS=(
     "0|PixelSub_zstd|0|像素减法 + zstd压缩"
     "1|DCTXOR_zstd|0|DCT域XOR + zstd压缩"
@@ -38,6 +39,7 @@ EXPERIMENTS=(
     "6|PixelEntropy_QUANT|0|选择性像素(熵值判定) + QUANT差量"
     "7|PixelEntropy_SIGNED_QUANT|0|选择性像素(熵值判定) + SIGNED_QUANT差量"
     "8|DCTSub_zstd|0|DCT域减法差量 + zstd压缩"
+    "9|Adaptive|0|自适应 DCT_SUB(无损) / SIGNED_QUANT"
 )
 
 # ==================== 函数定义 ====================
@@ -63,6 +65,7 @@ method_name() {
         6) echo "DeltaQuant+zstd" ;;
         7) echo "SignedQuant+zstd" ;;
         8) echo "DCTSub+zstd" ;;
+        9) echo "Adaptive" ;;
         *) echo "Unknown" ;;
     esac
 }

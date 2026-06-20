@@ -21,8 +21,6 @@
 #include "diff_common.h"
 #include <stdint.h>
 
-#define OVERFLOW_THRESHOLD 127
-
 extern int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
 extern void selective_zero_kept_regions(uint8_t *diff, int plane_w, int plane_h,
                                          int grid_size,
