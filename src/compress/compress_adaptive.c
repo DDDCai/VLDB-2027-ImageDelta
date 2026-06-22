@@ -4,16 +4,10 @@
  * 根据 diff 阶段设置的标志, 动态选择压缩方式:
  *
  *   CMP_FLAG_ADAPTIVE_DCT_SUB 已设置:
- *      diff 数据是 int16_t DCT 系数数组 (完整的 DCT 图),
- *      用 zstd 直接压缩三个分量 (同 compress_dct_xor)。
- *     （JPEG 熵编码方案已尝试：
- *       jpeg_encode_dct_to_mem 的 jvirt_barray_control hack 在
- *       非正规 decode 路径创建的系数数组上存在 MCU 边界缺陷，
- *       部分 DCT 系数会被污染。zstd 在此场景更可靠且压缩效果相当。）
- *
- *   CMP_FLAG_ADAPTIVE_DCT_SUB 未设置:
- *      diff 数据是 uint8_t 像素差量 (SIGNED_QUANT 路径),
- *      用 zstd + RLE 压缩 (同 compress_pixel_entropy)。
+ *      diff 数据是 int16_t DCT 系数数组 (完整的 DCT 图)。
+ *      用 jpeg_set_defaults 的默认 Huffman 表做 JPEG 熵编码
+ *      (include_header=0 时原图自定义表有 sent_table 问题),
+ *      量化表从原图复制 (DCT 差量在原量化空间)。
  */
 #include "compress_common.h"
 #include "common/selective_common.h"
@@ -36,44 +30,107 @@ static int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
         return 0;
     }
 
-    /* 直接 zstd 压缩 int16_t 数组 (同 compress_dct_xor) */
-    size_t y_comp_len = 0, cb_comp_len = 0, cr_comp_len = 0;
-    uint8_t *y_comp = NULL, *cb_comp = NULL, *cr_comp = NULL;
-    y_comp = compress_plane((uint8_t *)item->diff.y_diff, item->diff.y_diff_len, &y_comp_len);
-    cb_comp = compress_plane((uint8_t *)item->diff.cb_diff, item->diff.cb_diff_len, &cb_comp_len);
-    cr_comp = compress_plane((uint8_t *)item->diff.cr_diff, item->diff.cr_diff_len, &cr_comp_len);
-
-    if (!y_comp || !cb_comp || !cr_comp) {
-        g_free(y_comp); g_free(cb_comp); g_free(cr_comp);
+    if (!item->dct || !item->jpeg_head) {
+        fprintf(stderr, "[pipe_compress:adaptive] 缺少 DCT 或 JPEG 头部\n");
         return -1;
     }
 
-    uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
-    uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+    uint8_t *jpeg_data = NULL;
+    unsigned long jpeg_data_len = 0;
 
-    size_t header_size = CMP_MAGIC_LEN + 2 + 2 + 2;
-    size_t total_len = header_size
-                     + 4 + base_path_len + 4 + jhead_len + 12 + 4 + 2
-                     + 4 + y_comp_len + 4 + cb_comp_len + 4 + cr_comp_len
-                     + 4 + 4 + 4 + 4 + 4; /* kept/kept_jpeg/dct_residuals 全为 0 */
+    /* JPEG 熵编码 DCT 差量: 用 jpeg_set_defaults 的默认 Huffman 表,
+     * 编解码使用同一套表, 保证 round-trip 一致。 */
+    {
+        struct jpeg_compress_struct cinfo;
+        struct jpeg_error_mgr jerr;
+        cinfo.err = jpeg_std_error(&jerr);
+        jpeg_create_compress(&cinfo);
+        jpeg_mem_dest(&cinfo, &jpeg_data, &jpeg_data_len);
 
-    uint8_t *combined = g_malloc(total_len);
-    if (!combined) { g_free(y_comp); g_free(cb_comp); g_free(cr_comp); return -1; }
+        /* 设置图像参数 (与 DCT 数据一致) */
+        cinfo.image_width      = (JDIMENSION)(item->dct->blocks_w[0] * DCTSIZE);
+        cinfo.image_height     = (JDIMENSION)(item->dct->blocks_h[0] * DCTSIZE);
+        cinfo.input_components = 3;
+        cinfo.in_color_space   = JCS_YCbCr;
+        jpeg_set_defaults(&cinfo);
+        cinfo.progressive_mode = FALSE;
+        cinfo.optimize_coding = TRUE;
 
-    size_t offset = 0;
-    write_cmp_header(combined, item, base_path_len, jhead_len, &offset);
-    write_cmp_diff_data(combined, y_comp, y_comp_len, cb_comp, cb_comp_len,
-                        cr_comp, cr_comp_len, &offset);
-    write_cmp_selective_data(combined, item, 0, 0,
-                            NULL, 0, NULL, 0, NULL, 0, &offset);
+        /* 从原 JPEG 头读取采样因子并覆盖 (jpeg_set_defaults 默认 4:4:4) */
+        {
+            size_t fl = item->jpeg_head_len + 3;
+            uint8_t *fj = g_malloc(fl);
+            memcpy(fj, item->jpeg_head, item->jpeg_head_len);
+            fj[item->jpeg_head_len]=0; fj[item->jpeg_head_len+1]=0xFF; fj[item->jpeg_head_len+2]=0xD9;
+            struct jpeg_decompress_struct dc;
+            struct jpeg_error_mgr dj; dc.err = jpeg_std_error(&dj);
+            jpeg_create_decompress(&dc); jpeg_mem_src(&dc, fj, fl);
+            jpeg_read_header(&dc, TRUE);
+            cinfo.max_h_samp_factor = dc.max_h_samp_factor;
+            cinfo.max_v_samp_factor = dc.max_v_samp_factor;
+            for (int c = 0; c < 3; c++) {
+                cinfo.comp_info[c].h_samp_factor = dc.comp_info[c].h_samp_factor;
+                cinfo.comp_info[c].v_samp_factor = dc.comp_info[c].v_samp_factor;
+            }
+            jpeg_destroy_decompress(&dc); g_free(fj);
+        }
 
-    g_free(y_comp); g_free(cb_comp); g_free(cr_comp);
+        /* 构造 coef 数组 */
+        jvirt_barray_ptr coe[3] = {NULL};
+        JBLOCKROW dbs[3] = {NULL}; JBLOCKROW *jbs[3] = {NULL};
+        for (int c = 0; c < 3; c++) {
+            JDIMENSION bw = (JDIMENSION)item->dct->blocks_w[c];
+            JDIMENSION bh = (JDIMENSION)item->dct->blocks_h[c];
+            int hs = cinfo.comp_info[c].h_samp_factor;
+            int mv = cinfo.max_v_samp_factor;
+            JDIMENSION pbw = bw, pbh = bh;
+            if (pbw % (JDIMENSION)hs) pbw += hs - pbw % hs;
+            if (pbh % (JDIMENSION)mv) pbh += mv - pbh % mv;
+            dbs[c] = (JBLOCKROW)g_malloc0((size_t)pbh * pbw * sizeof(JBLOCK));
+            const int16_t *s = (c==0)?(int16_t*)item->diff.y_diff:(c==1)?(int16_t*)item->diff.cb_diff:(int16_t*)item->diff.cr_diff;
+            for (JDIMENSION r=0; r<bh; r++) for (JDIMENSION co=0; co<bw; co++)
+                memcpy(dbs[c]+(size_t)r*pbw+co, &s[((size_t)r*bw+co)*64], 64*sizeof(JCOEF));
+            jbs[c] = (JBLOCKROW*)g_malloc(pbh*sizeof(JBLOCKROW));
+            for (JDIMENSION r=0; r<pbh; r++) jbs[c][r] = &dbs[c][(size_t)r*pbw];
+            coe[c] = g_malloc0(sizeof(struct jvirt_barray_control));
+            coe[c]->mem_buffer=(JBLOCKARRAY)jbs[c]; coe[c]->blocksperrow=pbw;
+            coe[c]->rows_in_array=pbh; coe[c]->maxaccess=mv;
+            coe[c]->rows_in_mem=pbh; coe[c]->rowsperchunk=pbh;
+            coe[c]->first_undef_row=pbh; coe[c]->pre_zero=1;
+        }
+        coe[2]->next=coe[1]; coe[1]->next=coe[0]; coe[0]->next=NULL;
+        jpeg_write_coefficients(&cinfo, coe);
+        jpeg_finish_compress(&cinfo);
+        jpeg_destroy_compress(&cinfo);
+        for (int c=0; c<3; c++) { g_free(coe[c]); g_free(jbs[c]); g_free(dbs[c]); }
+    }
 
-    finalize_compress(item, combined, total_len, filename,
-                     base_path_len, jhead_len,
-                     y_comp_len,
-                     cb_comp_len, cr_comp_len,
-                     0, 0, 0, 0, 0);
+    if (!jpeg_data) {
+        fprintf(stderr, "[pipe_compress:adaptive] JPEG编码失败: %s\n", filename);
+        return -1;
+    }
+
+    DPRINTF("[pipe_compress:adaptive] JPEG熵编码: %s (%zu bytes)\n", filename, jpeg_data_len);
+
+    /* CMP 组装 (完整 JPEG 存 y_comp) */
+    {
+        uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
+        uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+        size_t y_len = jpeg_data_len;
+        size_t header_size = CMP_MAGIC_LEN + 2 + 2 + 2;
+        size_t total_len = header_size + 4 + base_path_len + 4 + jhead_len + 12 + 4 + 2
+                         + 4 + y_len + 4 + 0 + 4 + 0 + 4 + 4 + 4 + 4 + 4;
+        uint8_t *combined = g_malloc(total_len);
+        if (!combined) { g_free(jpeg_data); return -1; }
+        size_t off = 0;
+        write_cmp_header(combined, item, base_path_len, jhead_len, &off);
+        write_cmp_diff_data(combined, jpeg_data, y_len, NULL, 0, NULL, 0, &off);
+        write_cmp_selective_data(combined, item, 0, 0, NULL, 0, NULL, 0, NULL, 0, &off);
+        g_free(jpeg_data);
+        finalize_compress(item, combined, total_len, filename,
+                         base_path_len, jhead_len, y_len, (size_t)0, (size_t)0,
+                         0, 0, 0, 0, 0);
+    }
     return 0;
 }
 

@@ -73,31 +73,25 @@ static void compute_base_uni_plane_aligned(const int16_t *base_coeffs,
 }
 
 /**
- * restore_adaptive_dct_sub - DCT_SUB 路径恢复 (zstd 解压 + base_uni 加法)
+ * restore_adaptive_dct_sub - DCT_SUB 路径恢复 (JPEG 解码 + base_uni 加法)
  *
- * 与 restore_by_dct_sub 同结构, 但使用 feature 坐标对齐的 base_uni 计算。
+ * y_comp 是完整 JPEG, 直接解码得到 DCT 差量。
  */
 static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *cmp,
                                      const dct_coeff_t *base_dct,
                                      const int cur_bw[3], const int cur_bh[3])
 {
     int ret = -1;
+    dct_coeff_t *delta_dct = NULL;
+    dct_coeff_t *restored_dct = NULL;
 
-    /* 1. 解压 DCT 差量 (zstd) */
-    size_t y_decomp_len = 0, cb_decomp_len = 0, cr_decomp_len = 0;
-    size_t max_decomp = (size_t)cur_bw[0] * cur_bh[0] * 64 * sizeof(int16_t) * 4;
-
-    uint8_t *y_decomp = cmp_decompress_plane(cmp->y_comp, cmp->y_comp_len,
-                                              max_decomp, cmp->compress_method, &y_decomp_len);
-    max_decomp = (size_t)cur_bw[1] * cur_bh[1] * 64 * sizeof(int16_t) * 4;
-    uint8_t *cb_decomp = cmp_decompress_plane(cmp->cb_comp, cmp->cb_comp_len,
-                                               max_decomp, cmp->compress_method, &cb_decomp_len);
-    uint8_t *cr_decomp = cmp_decompress_plane(cmp->cr_comp, cmp->cr_comp_len,
-                                               max_decomp, cmp->compress_method, &cr_decomp_len);
-
-    if (!y_decomp || !cb_decomp || !cr_decomp) {
-        fprintf(stderr, "[restore:adaptive] 差量解压失败\n");
-        g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+    /* 1. JPEG 解码 DCT 差量 (y_comp 是完整 JPEG) */
+    if (!cmp->y_comp || cmp->y_comp_len == 0) {
+        fprintf(stderr, "[restore:adaptive] 无 DCT 差量 JPEG 数据\n");
+        return -1;
+    }
+    if (jpeg_decode_dct_from_mem(cmp->y_comp, cmp->y_comp_len, &delta_dct) != 0) {
+        fprintf(stderr, "[restore:adaptive] JPEG解码DCT差量失败\n");
         return -1;
     }
 
@@ -107,7 +101,7 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
         if (jpeg_get_component_quant_table(cmp->jpeg_head, cmp->jpeg_head_len,
                                             c, cur_Q[c]) != 0) {
             fprintf(stderr, "[restore:adaptive] 提取 cur 量化表失败 (comp=%d)\n", c);
-            g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+            dct_coeff_destroy(delta_dct);
             return -1;
         }
     }
@@ -119,7 +113,7 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
         size_t  base_head_len = 0;
         if (jpeg_extract_head_from_file(cmp->base_path, &base_head, &base_head_len) != 0) {
             fprintf(stderr, "[restore:adaptive] 提取 base JPEG 头部失败: %s\n", cmp->base_path);
-            g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+            dct_coeff_destroy(delta_dct);
             return -1;
         }
         for (int c = 0; c < 3; c++) {
@@ -127,7 +121,7 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
                                                 c, base_Q[c]) != 0) {
                 fprintf(stderr, "[restore:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
                 g_free(base_head);
-                g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+                dct_coeff_destroy(delta_dct);
                 return -1;
             }
         }
@@ -139,19 +133,13 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
     int offset_by = cmp->offset_y / 8;
 
     /* 5. 创建 restored DCT */
-    dct_coeff_t *restored_dct = dct_coeff_create(cur_bw, cur_bh);
+    restored_dct = dct_coeff_create(cur_bw, cur_bh);
     if (!restored_dct) {
-        g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+        dct_coeff_destroy(delta_dct);
         return -1;
     }
 
-    const int16_t *diffs[3] = {
-        (const int16_t *)y_decomp,
-        (const int16_t *)cb_decomp,
-        (const int16_t *)cr_decomp
-    };
-
-    /* 6. 对每个分量: base_uni + diff → cur */
+    /* 6. 对每个分量: cur = delta_dct + base_uni */
     for (int c = 0; c < 3; c++) {
         if (c >= 1) {
             int chroma_same_size = (cur_bw[c] == base_dct->blocks_w[c] &&
@@ -159,7 +147,7 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
             int chroma_no_offset = (offset_bx == 0 && offset_by == 0);
             if (!chroma_same_size || !chroma_no_offset) {
                 size_t total = (size_t)cur_bw[c] * cur_bh[c] * 64;
-                memcpy(restored_dct->coeffs[c], diffs[c], total * sizeof(int16_t));
+                memcpy(restored_dct->coeffs[c], delta_dct->coeffs[c], total * sizeof(int16_t));
                 continue;
             }
         }
@@ -173,10 +161,10 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
 
         size_t total = (size_t)cur_bw[c] * cur_bh[c] * 64;
         for (size_t i = 0; i < total; i++)
-            restored_dct->coeffs[c][i] += diffs[c][i];
+            restored_dct->coeffs[c][i] += delta_dct->coeffs[c][i];
     }
 
-    g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
+    dct_coeff_destroy(delta_dct);
 
     /* 7. 编码为 JPG */
     ret = encode_jpeg_from_dct(output_path, restored_dct,

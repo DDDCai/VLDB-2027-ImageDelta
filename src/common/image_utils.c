@@ -709,10 +709,14 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
     cinfo.progressive_mode = FALSE;
 
     for (int i = 0; i < 4; i++) {
-        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i])
+        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
             memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i])
+            cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+        }
+        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
             memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+            cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+        }
     }
     cinfo.restart_interval = dcinfo.restart_interval;
 
@@ -884,14 +888,9 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
         return -1;
     }
 
-    jvirt_barray_ptr *src_coef = jpeg_read_coefficients(&dcinfo);
-    if (!src_coef) {
-        fprintf(stderr, "[image_utils] 读取假JPEG系数引用失败\n");
-        jpeg_destroy_decompress(&dcinfo);
-        g_free(fake_jpeg);
-        return -1;
-    }
-
+    /* 注意: 不调用 jpeg_read_coefficients。假 JPEG 的 scan 数据只有 0x00,
+     * jpeg_read_coefficients 会消费它并污染 dcinfo 的 Huffman 解码状态,
+     * 导致 jpeg_copy_critical_parameters 传给编码器被污染的参数。 */
     /* ---- 第2步: 解析采样因子 ---- */
     int max_h = dcinfo.max_h_samp_factor;
     int max_v = dcinfo.max_v_samp_factor;
@@ -917,11 +916,16 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
      * 导致 jpeg_finish_compress 死循环, 必须禁用 */
     cinfo.progressive_mode = FALSE;
 
+    /* copy_critical_parameters 共享了表指针, sent_table 需重置 */
     for (int i = 0; i < 4; i++) {
-        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i])
+        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
             memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i])
+            cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+        }
+        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
             memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+            cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+        }
     }
     cinfo.restart_interval = dcinfo.restart_interval;
 
@@ -929,8 +933,8 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
     cinfo.num_components = 3;
     cinfo.max_h_samp_factor = max_h;
     cinfo.max_v_samp_factor = max_v;
-    cinfo.image_width = (JDIMENSION)(dct->blocks_w[0] * DCTSIZE);
-    cinfo.image_height = (JDIMENSION)(dct->blocks_h[0] * DCTSIZE);
+    cinfo.image_width = dcinfo.image_width;
+    cinfo.image_height = dcinfo.image_height;
 
     for (int c = 0; c < 3; c++) {
         cinfo.comp_info[c].h_samp_factor = h_samp[c];
