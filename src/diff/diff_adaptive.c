@@ -327,7 +327,7 @@ static int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
                           c_off_x, c_off_y, c_base_w, c_base_h,
                           bmp_cr, sg_cr_cols, sg_cr_rows);
 
-    /* 5. 分配 uint8 差量缓冲区 + 转换非 overflow 子图 */
+    /* 5. 分配 uint8 差量缓冲区 + 转换非 overflow 子图 （在此量化） */
     item->diff.y_diff  = g_malloc0(y_size);
     item->diff.cb_diff = g_malloc0(cb_size);
     item->diff.cr_diff = g_malloc0(cb_size);
