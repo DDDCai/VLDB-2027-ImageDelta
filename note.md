@@ -54,7 +54,8 @@ dct差量：高质量图以低质量图为base的时候出现反压缩。改为�
 <!-- 新增的函数diff_adaptive_signed_quant、scan_subgrid_overflow、convert_non_kept_to_uint8跟之前的有区别吗？为什么不直接复用之前的？
 compress_adaptive_signed_quant的逻辑与compress_pixel_entropy相同，为什么不直接复用？ -->
 <!-- 用原JPEG head压缩DCT差量是否好？ -->
-32这张图1匹配且有偏移0，-2；并且input-3这个文件夹里（-20质量）的图8特征匹配都不超过3个
+<!-- 32这张图1匹配且有偏移0，-2；并且input-3这个文件夹里（-20质量）的图8特征匹配都不超过3个（已经通过降低QUANT_DIV到2得到缓解） -->
+只有一票(>=2)的应该不考虑（过滤掉特征匹配数低的）
 <!-- 无法使用JPEG压缩DCT差量 -->
 还没验证过带偏移的DCT_SUB
 
@@ -71,3 +72,5 @@ BD-Rate是什么
 要分开统计压缩率：非base压缩率；base压缩率；总压缩率。
 
 数据集：DCT块位置相同且内容也相同（tb）；DCT块位置相同但内容不同（加水印时质量改变）；DCT块位置不同（平移、旋转、翻转）；三者混合总测试。
+
+limitation：滤镜；旋转非90度倍数

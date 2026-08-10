@@ -22,7 +22,7 @@ PROJECT_ROOT ?= $(shell pwd)
 METHOD ?= 2
 
 # 特征提取参数
-QUANT_DIV ?= 16
+QUANT_DIV ?= 2
 FEATURE_WIN_SIZE ?= 64
 
 # 选择性差量参数

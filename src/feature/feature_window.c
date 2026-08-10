@@ -20,8 +20,9 @@ _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍�
 #define PIXEL_WINDOW_DHASH 0
 #define PIXEL_WINDOW_AHASH 1
 #define PIXEL_WINDOW_GEAR  2
+#define PIXEL_WINDOW_COMPASS 3   /* 罗盘 aHash: 旋转/翻转自适应的组合顺序 */
 
-#define PIXEL_WINDOW_HASH_FUNCTION  PIXEL_WINDOW_AHASH
+#define PIXEL_WINDOW_HASH_FUNCTION  PIXEL_WINDOW_COMPASS
 
 /**
  * sub_win_sum - 计算一个子窗口的像素总和
@@ -137,6 +138,180 @@ void ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
             bit++;
         }
     ctx->hash = h;
+}
+
+/* ============================================================
+ *  Compass aHash (罗盘哈希): 旋转/翻转自适应的 aHash 变体
+ *
+ *  与 ahash 相同: 8×8 子窗口和 + 与全局均值 avg 比较得到 64 个比特。
+ *  区别在于这些比特的组合顺序:
+ *
+ *    1. 起点: 从 4 个角落(左上/右上/左下/右下)中选"比特 1 数量最少"
+ *       的角 (即最暗的角)。比特 1 由子窗口和 > avg 得到, 与比特生成
+ *       共用同一个鲁棒阈值比较——避免直接比较子窗口和带来的
+ *       微小数值差导致选择翻转的问题。
+ *       从 k=4 (4×4 区域, 16 比特) 开始比较, 并列则扩大到 k=5..7;
+ *       若直到 k=7 仍无法选出唯一最小, 回退到默认顺序 (见下)。
+ *
+ *    2. 方向: 起点确定后, 比较起点沿水平/垂直两个内侧方向的
+ *       比特 1 数量, 取更少者作为第一行走向 (与起点同理, 基于
+ *       鲁棒的比特而非原始和)。从 k=4 起步, 并列扩大到 k=7,
+ *       仍无法分出大小则回退到默认方向。
+ *
+ *    3. 组合: 从起点出发沿方向走满第一行, 再垂直向窗口内侧逐行
+ *       推进(光栅), 按扫描顺序拼出 64-bit hash。
+ *
+ *  回退策略 (方案二): 起点/方向无法确定时不再置 0, 而是回退到
+ *  标准 aHash 顺序 (左上角起点、水平向右扫描)。这样匹配能力最差
+ *  也等价于原 aHash, 不会因并列而丢失候选窗口。
+ *
+ *  旋转/翻转不变性: 图像旋转 90°/180°/270° 或水平/垂直翻转后,
+ *  比特矩阵、角落区域与方向延伸区域的比特 1 计数在变换下同步
+ *  变化且逐位同构, 因此相同内容的窗口会得到完全相同的 hash。
+ * ============================================================ */
+
+/**
+ * compass_pick_start - 选起点: 4 个角落 k×k 区域比特 1 最少者
+ *
+ * 比特 = 子窗口和 > avg (与 aHash 相同的鲁棒阈值比较)。
+ * 从 k=4 (4×4 区域, 16 比特) 起步, 并列时扩大到 k=5..7。
+ * 返回 1 并输出起点 (out_r, out_c); k=7 仍并列返回 0 (调用方回退)。
+ */
+static int compass_pick_start(const hash_ctx_t *ctx, int *out_r, int *out_c)
+{
+    uint64_t avg = ctx->extra / 64;
+
+    for (int k = 4; k <= 7; k++) {
+        int o_tl = 0, o_tr = 0, o_bl = 0, o_br = 0;
+        for (int r = 0; r < k; r++) {
+            for (int c = 0; c < k; c++) {
+                o_tl += sub_sum_at(ctx, c,     r)     > avg;  /* 左上 */
+                o_tr += sub_sum_at(ctx, 7 - c, r)     > avg;  /* 右上 */
+                o_bl += sub_sum_at(ctx, c,     7 - r) > avg;  /* 左下 */
+                o_br += sub_sum_at(ctx, 7 - c, 7 - r) > avg;  /* 右下 */
+            }
+        }
+
+        int ones[4] = { o_tl, o_tr, o_bl, o_br };
+        int min = o_tl;
+        if (o_tr < min) min = o_tr;
+        if (o_bl < min) min = o_bl;
+        if (o_br < min) min = o_br;
+
+        int count = 0, best = -1;
+        for (int i = 0; i < 4; i++) {
+            if (ones[i] == min) { count++; best = i; }
+        }
+        if (count == 1) {
+            switch (best) {
+                case 0: *out_r = 0; *out_c = 0; break;  /* TL */
+                case 1: *out_r = 0; *out_c = 7; break;  /* TR */
+                case 2: *out_r = 7; *out_c = 0; break;  /* BL */
+                default:*out_r = 7; *out_c = 7; break;  /* BR */
+            }
+            return 1;
+        }
+        /* 仍有并列: 扩大比较范围 */
+    }
+    return 0;  /* k=7 仍无法选出唯一最小 */
+}
+
+/**
+ * compass_pick_direction - 选第一行方向: 起点两内侧方向上比特 1 更少者
+ *
+ * 水平方向 (dh_r, dh_c) 沿行向内, 垂直方向 (dv_r, dv_c) 沿列向内。
+ * 从 k=4 起步, 沿方向延伸 k 个子窗口统计比特 1 数量, 并列扩大到 k=7。
+ * 返回 1 并输出方向向量 (out_dr, out_dc); 无法分出大小返回 0 (调用方回退)。
+ */
+static int compass_pick_direction(const hash_ctx_t *ctx, int sr, int sc,
+                                  int *out_dr, int *out_dc)
+{
+    uint64_t avg = ctx->extra / 64;
+
+    /* 水平: 列向内; 垂直: 行向内 (起点必在角落, sr/sc ∈ {0,7}) */
+    int dh_r = 0,     dh_c = (sc < 4) ? +1 : -1;
+    int dv_r = (sr < 4) ? +1 : -1, dv_c = 0;
+
+    for (int k = 4; k <= 7; k++) {
+        int ones_h = 0, ones_v = 0;
+        for (int i = 0; i < k; i++) {
+            ones_h += sub_sum_at(ctx, sc + i * dh_c, sr + i * dh_r) > avg;
+            ones_v += sub_sum_at(ctx, sc + i * dv_c, sr + i * dv_r) > avg;
+        }
+        if (ones_h < ones_v) { *out_dr = dh_r; *out_dc = dh_c; return 1; }
+        if (ones_v < ones_h) { *out_dr = dv_r; *out_dc = dv_c; return 1; }
+    }
+    return 0;  /* k=7 仍无法分出大小 */
+}
+
+/**
+ * compass_compute_hash - 从 sub_sums/extra 组合 hash (init 与 slide 共用)
+ *
+ * 光栅扫描: 每行沿方向 (dr,dc) 走 8 个子窗口, 行间沿 (er,ec) 向
+ * 窗口内侧推进。按扫描顺序比较 avg 逐比特生成 64-bit hash。
+ * 起点/方向无法确定时回退默认顺序 (左上角 + 水平内向), 保证
+ * 匹配能力最差等于原 aHash, 而不是置 0 丢失候选。
+ */
+static void compass_compute_hash(hash_ctx_t *ctx)
+{
+    uint64_t avg = ctx->extra / 64;
+
+    int sr, sc;
+    if (!compass_pick_start(ctx, &sr, &sc)) {
+        /* 回退: 标准 aHash 起点 (左上角) */
+        sr = 0; sc = 0;
+    }
+
+    int dr, dc;
+    if (!compass_pick_direction(ctx, sr, sc, &dr, &dc)) {
+        /* 回退: 水平内向方向 (起点在左列向右, 右列向左, 永不越界) */
+        dr = 0; dc = (sc < 4) ? +1 : -1;
+    }
+
+    /* 行推进方向 (er,ec): 垂直于第一行方向, 指向窗口内部 */
+    int er = (dc != 0) ? ((sr < 4) ? +1 : -1) : 0;
+    int ec = (dr != 0) ? ((sc < 4) ? +1 : -1) : 0;
+
+    uint64_t h = 0;
+    int bit = 0;
+    for (int row = 0; row < 8; row++) {
+        int rr = sr + row * er;
+        int cc = sc + row * ec;
+        for (int col = 0; col < 8; col++) {
+            if (sub_sum_at(ctx, cc, rr) > avg)
+                h |= (1ULL << bit);
+            bit++;
+            rr += dr;
+            cc += dc;
+        }
+    }
+    ctx->hash = h;
+}
+
+void compass_ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
+                        int img_w, int sx, int sy, int win_w, int win_h)
+{
+    (void)win_w; (void)win_h;
+    fill_sub_sums(ctx, quant, img_w, sx, sy);
+
+    uint64_t total = 0;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            total += sub_sum_at(ctx, c, r);
+    ctx->extra = total;
+
+    compass_compute_hash(ctx);
+}
+
+void compass_ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
+                         int img_w, int sx, int sy, int win_w, int win_h)
+{
+    (void)win_w; (void)win_h;
+    uint64_t old_sum, new_sum;
+    slide_sub_sums_sum(ctx, quant, img_w, sx, sy, &old_sum, &new_sum);
+    ctx->extra = ctx->extra - old_sum + new_sum;
+
+    compass_compute_hash(ctx);
 }
 
 /* ============================================================
@@ -309,6 +484,11 @@ struct {
         .name = "Gear",
         .init = gear_init,
         .slide = gear_slide,
+    },
+    [PIXEL_WINDOW_COMPASS] = {
+        .name = "Compass-aHash",
+        .init = compass_ahash_init,
+        .slide = compass_ahash_slide,
     },
 };
 

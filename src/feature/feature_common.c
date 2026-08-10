@@ -2,9 +2,6 @@
  * feature_common.c - 特征提取模块公共实现
  */
 #include "feature_common.h"
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 /* 线性变换参数: y = k * x + b (mod 2^64) */
 const uint64_t g_lin_k[] = {
@@ -32,25 +29,25 @@ void select_features_by_linear_transform(const uint64_t *candidates,
     for (int f = 0; f < NUM_FEATURES; f++) {
         uint64_t k = g_lin_k[f];
         uint64_t b = g_lin_b[f];
-        uint64_t max_tf = affine_transform(candidates[0], k, b);
-        int max_idx = 0;
+        uint64_t min_tf = affine_transform(candidates[0], k, b);
+        int min_idx = 0;
         for (int i = 1; i < num_candidates; i++) {
             if (candidates[i] == 0)
                 continue;
             uint64_t tf = affine_transform(candidates[i], k, b);
-            if (tf > max_tf) {
-                max_tf = tf;
-                max_idx = i;
+            if (tf < min_tf) {
+                min_tf = tf;
+                min_idx = i;
             }
         }
-        uint64_to_feature(max_tf, &features[f]);
+        uint64_to_feature(min_tf, &features[f]);
         if (feat_x && feat_y) {
             if (col_major) {
-                feat_x[f] = (int16_t)(max_idx / scan_h);
-                feat_y[f] = (int16_t)(max_idx % scan_h);
+                feat_x[f] = (int16_t)(min_idx / scan_h);
+                feat_y[f] = (int16_t)(min_idx % scan_h);
             } else {
-                feat_x[f] = (int16_t)(max_idx % scan_w);
-                feat_y[f] = (int16_t)(max_idx / scan_w);
+                feat_x[f] = (int16_t)(min_idx % scan_w);
+                feat_y[f] = (int16_t)(min_idx / scan_w);
             }
         }
     }

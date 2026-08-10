@@ -86,6 +86,11 @@ extern void gear_init(hash_ctx_t *ctx, const uint8_t *quant,
 extern void gear_slide(hash_ctx_t *ctx, const uint8_t *quant,
                        int data_w, int sx, int sy, int win_w, int win_h);
 
+extern void compass_ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
+                               int data_w, int sx, int sy, int win_w, int win_h);
+extern void compass_ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
+                                int data_w, int sx, int sy, int win_w, int win_h);
+
 /**
  * compute_pixel_window_feature - 像素量化 + 滑动窗口哈希 + 线性变换
  */
