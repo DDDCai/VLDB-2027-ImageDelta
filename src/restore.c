@@ -46,7 +46,8 @@ static int restore_single(const char *cmp_path, const char *output_dir)
         cmp.diff_method != METHOD_DELTA_QUANT &&
         cmp.diff_method != METHOD_DELTA_SIGNED_QUANT &&
         cmp.diff_method != METHOD_DCT_SUB &&
-        cmp.diff_method != METHOD_ADAPTIVE) {
+        cmp.diff_method != METHOD_ADAPTIVE &&
+        cmp.diff_method != METHOD_COMPASS) {
         fprintf(stderr, "[restore] 不支持的差量方法 (diff_method=%u)\n", cmp.diff_method);
         cmp_data_free(&cmp);
         return -1;
@@ -105,6 +106,8 @@ static int restore_single(const char *cmp_path, const char *output_dir)
         ret = restore_by_dct_sub(output_path, &cmp, base_dct, cur_bw, cur_bh);
     } else if (cmp.diff_method == METHOD_ADAPTIVE) {
         ret = restore_by_adaptive(output_path, &cmp, base_dct, cur_bw, cur_bh);
+    } else if (cmp.diff_method == METHOD_COMPASS) {
+        ret = restore_by_compass(output_path, &cmp, base_dct, cur_bw, cur_bh);
     }
 
     /* 清理公共资源 */

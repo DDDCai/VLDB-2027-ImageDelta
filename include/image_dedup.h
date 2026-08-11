@@ -24,6 +24,13 @@
 #define NUM_FEATURES      8       /* 每张图提取的特征个数 */
 #define PIPE_QUEUE_LIMIT  16      /* 管道间队列最大深度 */
 
+/* 相似图匹配阈值: 与最相似 base 匹配的特征数达到该值才认为相似。
+ * 低于阈值的 cur 不被差量压缩, 作为 base 原样保留。
+ * 可取 1..NUM_FEATURES (默认 1 = 保持原行为)。 */
+#ifndef SEARCH_MATCH_THRESHOLD
+#define SEARCH_MATCH_THRESHOLD  2
+#endif
+
 /* g_item_table 内存上限 */
 #ifndef ITEM_TABLE_MAX_MEMORY
 #define ITEM_TABLE_MAX_MEMORY  (32ULL * 1024 * 1024 * 1024)
@@ -44,6 +51,12 @@ typedef enum {
 #define CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED  0x0001
 #define CMP_FLAG_ADAPTIVE_DCT_SUB        0x0002  /* 自适应方法使用了 DCT_SUB 路径 */
 
+/* Compass 方法: 旋转/翻转编码 (bits 2-3: 旋转, bits 4-5: 翻转) */
+#define CMP_FLAG_COMPASS_ROT_MASK   0x000C  /* 0/1/2/3 = 顺时针 0°/90°/180°/270° */
+#define CMP_FLAG_COMPASS_ROT_SHIFT  2
+#define CMP_FLAG_COMPASS_FLIP_MASK  0x0030  /* 0/1/2 = 无/水平/垂直翻转 */
+#define CMP_FLAG_COMPASS_FLIP_SHIFT 4
+
 /* ============================================================
  *  总方法开关 (替代原来的 FEATURE_METHOD / DIFF_METHOD / COMPRESS_METHOD)
  *
@@ -62,6 +75,7 @@ typedef enum {
 #define METHOD_DELTA_SIGNED_QUANT 7  /* 带符号的有损量化差量(熵值判定) + zstd */
 #define METHOD_DCT_SUB           8   /* DCT域减法差量 + zstd */
 #define METHOD_ADAPTIVE          9   /* 自适应: DCT对齐→DCT_SUB(无损), 否则→SIGNED_QUANT */
+#define METHOD_COMPASS          10   /* 旋转/翻转自适应: 特征投票检测变换, 再走 adaptive 双路径 */
 
 #ifndef METHOD
 #define METHOD  METHOD_PIXEL_ENTROPY

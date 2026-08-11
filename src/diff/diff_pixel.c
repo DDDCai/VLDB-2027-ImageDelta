@@ -77,7 +77,15 @@ int diff_pixel_process(pipe_item_t *item)
 
     /* ---- 裁剪偏移检测 ---- */
     int16_t offset_x_px = 0, offset_y_px = 0;
-    detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
+    int offset_votes = detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
+    if (offset_votes < 2) {
+        /* 偏移检测不可靠 (无匹配或仅 1 票), 不做差量压缩, 按 base 保留 */
+        g_free(item->diff.y_diff); g_free(item->diff.cb_diff); g_free(item->diff.cr_diff);
+        item->diff.y_diff = item->diff.cb_diff = item->diff.cr_diff = NULL;
+        diff_skip_as_base(item);
+        pipe_search_put_item(base_item);
+        return 0;
+    }
     item->diff.offset_x = offset_x_px;
     item->diff.offset_y = offset_y_px;
     item->diff.flags = 0;

@@ -119,7 +119,7 @@ static void requant_aligned_plane(const int16_t *cur_coeffs,
  * 输出: item->diff.y_diff/cb_diff/cr_diff 为 int16_t 数组 (DCT 系数),
  *       按 cur 的块结构组织。重叠区域: cur - base_uni; 非重叠区域: cur。
  */
-static int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
+int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
                                   int16_t offset_x_px, int16_t offset_y_px)
 {
     if (!item->dct || !base_item->dct || !item->jpeg_head || !base_item->jpeg_head) {
@@ -240,8 +240,8 @@ static void convert_non_kept_to_uint8(const int16_t *diff_s16,
                                        const uint8_t *kept_bmp,
                                        int sg_cols, int sg_rows);
 
-static int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
-                                       int16_t offset_x_px, int16_t offset_y_px)
+int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
+                               int16_t offset_x_px, int16_t offset_y_px)
 {
     int w     = item->image->width;
     int h     = item->image->height;
@@ -500,7 +500,13 @@ int diff_adaptive_process(pipe_item_t *item)
 
     /* 检测裁剪偏移 (使用 feature 坐标) */
     int16_t offset_x_px = 0, offset_y_px = 0;
-    detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
+    int offset_votes = detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
+    if (offset_votes < 2) {
+        /* 偏移检测不可靠 (无匹配或仅 1 票), 不做差量压缩, 按 base 保留 */
+        diff_skip_as_base(item);
+        pipe_search_put_item(base_item);
+        return 0;
+    }
 
     /* 判断 DCT 块是否对齐 */
     int dct_aligned = (offset_x_px % 8 == 0) && (offset_y_px % 8 == 0);

@@ -1,0 +1,188 @@
+/**
+ * restore_compass.c - METHOD_COMPASS 恢复
+ *
+ * 按 cmp->flags 的 CMP_FLAG_COMPASS_* 位判断变换:
+ *
+ *   恒等 (rot=0, flip=0):
+ *     复用 restore_by_adaptive (按 ADAPTIVE_DCT_SUB flag 自动分派
+ *     DCT_SUB 或 SIGNED_QUANT 恢复)。
+ *
+ *   旋转/翻转场景:
+ *     1. 解码 base 像素, 按 (rot, flip) 变换为 base_t。
+ *     2. 按 cur 尺寸解压像素差量 (zstd+RLE), signed 反量化。
+ *     3. base_t + diff 恢复 cur 像素 (cur 保持原方向)。
+ *     4. kept 像素解码 (cur 原生 DCT 编码的 kept_jpeg) 并填充。
+ *     5. 用 cur 的 jpeg_head 编码为 JPEG。
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <jpeglib.h>
+#include "image_dedup.h"
+#include "common/image_utils.h"
+#include "common/selective_common.h"
+#include "restore_common.h"
+#include "restore_methods.h"
+
+extern int restore_by_adaptive(const char *output_path, const cmp_data_t *cmp,
+                               const dct_coeff_t *base_dct,
+                               const int cur_bw[3], const int cur_bh[3]);
+
+/* ============================================================
+ *  base 像素变换 (与 diff 阶段 compass_transform_point 一致)
+ * ============================================================ */
+
+static void compass_forward_point(int x, int y, int w, int h,
+                                  int rot, int flip,
+                                  int *nx, int *ny, int *nw, int *nh)
+{
+    int tx = x, ty = y, tw = w, th = h;
+    switch (rot) {
+        case 1: /* 顺时针90° */
+            tx = h - 1 - y; ty = x; tw = h; th = w;
+            break;
+        case 2: /* 180° */
+            tx = w - 1 - x; ty = h - 1 - y;
+            break;
+        case 3: /* 270° */
+            tx = y; ty = w - 1 - x; tw = h; th = w;
+            break;
+        default:
+            break;
+    }
+    switch (flip) {
+        case 1: tx = tw - 1 - tx; break;
+        case 2: ty = th - 1 - ty; break;
+        default: break;
+    }
+    *nx = tx; *ny = ty; *nw = tw; *nh = th;
+}
+
+static image_t *compass_transform_base(const image_t *src, int rot, int flip)
+{
+    if (!src) return NULL;
+
+    int w = src->width, h = src->height;
+    int cw = src->chroma_width, ch = src->chroma_height;
+    int nw, nh, ncw, nch, tmp;
+
+    compass_forward_point(0, 0, w, h, rot, flip, &tmp, &tmp, &nw, &nh);
+    compass_forward_point(0, 0, cw, ch, rot, flip, &tmp, &tmp, &ncw, &nch);
+
+    image_t *dst = image_create(nw, nh, ncw, nch);
+    if (!dst) return NULL;
+
+    size_t y_sz = (size_t)w * h;
+    size_t cb_sz = (size_t)cw * ch;
+    const uint8_t *sy = src->data;
+    const uint8_t *scb = src->data + y_sz;
+    const uint8_t *scr = src->data + y_sz + cb_sz;
+
+    uint8_t *dy = dst->data;
+    uint8_t *dcb = dst->data + (size_t)nw * nh;
+    uint8_t *dcr = dst->data + (size_t)nw * nh + (size_t)ncw * nch;
+
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int nx, ny, nw2, nh2;
+            compass_forward_point(x, y, w, h, rot, flip, &nx, &ny, &nw2, &nh2);
+            dy[ny * nw + nx] = sy[y * w + x];
+        }
+    }
+    for (int y = 0; y < ch; y++) {
+        for (int x = 0; x < cw; x++) {
+            int nx, ny, nw2, nh2;
+            compass_forward_point(x, y, cw, ch, rot, flip, &nx, &ny, &nw2, &nh2);
+            dcb[ny * ncw + nx] = scb[y * cw + x];
+            dcr[ny * ncw + nx] = scr[y * cw + x];
+        }
+    }
+    return dst;
+}
+
+/* ============================================================
+ *  旋转/翻转场景恢复
+ * ============================================================ */
+
+static int restore_compass_rotated(const char *output_path, const cmp_data_t *cmp,
+                                   int rot, int flip)
+{
+    int ret = -1;
+    image_t *base_img = NULL;
+    image_t *base_t = NULL;
+    pixel_diff_t diff = {NULL, NULL, NULL, 0, 0, 0};
+    cur_pixel_buf_t cur_buf = {NULL, NULL, NULL, 0, 0, 0, 0};
+    kept_data_t kept = {NULL, NULL, NULL, NULL, 0, 0, 0, 0};
+
+    /* 1. 解码 base 像素并变换为 base_t */
+    if (jpeg_decode_file_to_pixels(cmp->base_path, &base_img) != 0) {
+        fprintf(stderr, "[restore:compass] base 解码失败: %s\n", cmp->base_path);
+        goto cleanup;
+    }
+    base_t = compass_transform_base(base_img, rot, flip);
+    if (!base_t) {
+        fprintf(stderr, "[restore:compass] base 变换失败\n");
+        goto cleanup;
+    }
+
+    /* 2. 解压像素差量 (cur 尺寸) */
+    if (decompress_pixel_diff(cmp, (int[3]){0}, (int[3]){0}, &diff) != 0) {
+        fprintf(stderr, "[restore:compass] 差量解压失败\n");
+        goto cleanup;
+    }
+
+    /* 3. signed 反量化 */
+    for (size_t i = 0; i < diff.y_len; i++)
+        diff.y[i] = (uint8_t)((int8_t)diff.y[i] * DELTA_QUANT_DIV);
+    for (size_t i = 0; i < diff.cb_len; i++)
+        diff.cb[i] = (uint8_t)((int8_t)diff.cb[i] * DELTA_QUANT_DIV);
+    for (size_t i = 0; i < diff.cr_len; i++)
+        diff.cr[i] = (uint8_t)((int8_t)diff.cr[i] * DELTA_QUANT_DIV);
+
+    /* 4. cur 像素缓冲 + base_t + diff 恢复 */
+    if (init_cur_pixel_buf(cmp, (int[3]){0}, (int[3]){0}, &cur_buf) != 0) goto cleanup;
+
+    if (cmp->flags & CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED) {
+        if (apply_pixel_layout_optimized_signed(cmp, base_t, &diff, &cur_buf) != 0) goto cleanup;
+    } else {
+        if (apply_base_plus_diff_signed(cmp, base_t, &diff, &cur_buf) != 0) goto cleanup;
+    }
+
+    /* 5. kept 像素填充 (cur 原生 DCT 编码) */
+    if (decode_kept_jpeg(cmp, &kept) != 0) goto cleanup;
+    fill_kept_pixels(cmp, &kept, &cur_buf);
+
+    /* 6. 用 cur jpeg_head 编码 */
+    ret = encode_jpeg_pixels_with_head_replace(output_path,
+                                               cur_buf.y, cur_buf.cb, cur_buf.cr,
+                                               cur_buf.w, cur_buf.h, cur_buf.cw, cur_buf.ch,
+                                               cmp->jpeg_head, cmp->jpeg_head_len);
+
+cleanup:
+    if (kept.dct) dct_coeff_destroy(kept.dct);
+    if (base_img) image_destroy(base_img);
+    if (base_t) image_destroy(base_t);
+    g_free(cur_buf.y); g_free(cur_buf.cb); g_free(cur_buf.cr);
+    g_free(diff.y); g_free(diff.cb); g_free(diff.cr);
+    g_free(kept.y); g_free(kept.cb); g_free(kept.cr);
+    return ret;
+}
+
+/* ============================================================
+ *  restore_by_compass - 主入口
+ * ============================================================ */
+
+int restore_by_compass(const char *output_path, const cmp_data_t *cmp,
+                       const dct_coeff_t *base_dct,
+                       const int cur_bw[3], const int cur_bh[3])
+{
+    int rot = (cmp->flags & CMP_FLAG_COMPASS_ROT_MASK) >> CMP_FLAG_COMPASS_ROT_SHIFT;
+    int flip = (cmp->flags & CMP_FLAG_COMPASS_FLIP_MASK) >> CMP_FLAG_COMPASS_FLIP_SHIFT;
+
+    DPRINTF("[restore:compass] rot=%d flip=%d\n", rot, flip);
+
+    if (rot == 0 && flip == 0) {
+        return restore_by_adaptive(output_path, cmp, base_dct, cur_bw, cur_bh);
+    }
+    return restore_compass_rotated(output_path, cmp, rot, flip);
+}

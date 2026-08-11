@@ -54,6 +54,10 @@ extern int  diff_adaptive_init(void);
 extern void diff_adaptive_cleanup(void);
 extern int  diff_adaptive_process(pipe_item_t *item);
 
+extern int  diff_compass_init(void);
+extern void diff_compass_cleanup(void);
+extern int  diff_compass_process(pipe_item_t *item);
+
 /* ---- Compress 方法 ---- */
 
 /* 独立压缩方法的 init/cleanup/process 函数 */
@@ -119,6 +123,9 @@ extern int  restore_by_dct_sub(const char *output_path, const void *cmp_data,
 extern int  restore_by_adaptive(const char *output_path, const void *cmp_data,
                                 const dct_coeff_t *base_dct,
                                 const int cur_bw[3], const int cur_bh[3]);
+extern int  restore_by_compass(const char *output_path, const void *cmp_data,
+                               const dct_coeff_t *base_dct,
+                               const int cur_bw[3], const int cur_bh[3]);
 
 /* ============================================================
  *  方法注册表
@@ -323,6 +330,26 @@ static const method_desc_t method_table[] = {
         .comp_cleanup       = compress_adaptive_cleanup,
         .comp_process       = compress_adaptive_process,
         .restore            = restore_by_adaptive,
+        .compress_method_id = 1,
+    },
+    /* METHOD_COMPASS: 旋转/翻转自适应 */
+    {
+        .method_id          = METHOD_COMPASS,
+        .name               = "compass",
+        .description        = "Adaptive with rotation/flip detection",
+        .feat_init          = feature_window_init,
+        .feat_cleanup       = feature_window_cleanup,
+        .feat_process       = feature_window_process,
+        .need_pixel_decode  = 1,
+        .diff_init          = diff_compass_init,
+        .diff_cleanup       = diff_compass_cleanup,
+        .diff_process       = diff_compass_process,
+        .diff_need_pixel    = 1,
+        .diff_need_dct      = 1,
+        .comp_init          = compress_adaptive_init,
+        .comp_cleanup       = compress_adaptive_cleanup,
+        .comp_process       = compress_adaptive_process,
+        .restore            = restore_by_compass,
         .compress_method_id = 1,
     },
 };

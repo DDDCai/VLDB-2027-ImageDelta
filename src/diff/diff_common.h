@@ -65,9 +65,20 @@ static inline int write_gray_jpeg(const char *path, const uint8_t *pixels,
  * 转换为 8 像素块单位, 投票取众数。
  * 若投票分散 (无一致偏移), 使用第一个匹配产生的偏移。
  * 若无匹配, 偏移为 (0,0) 即左上角对齐 (当前行为)。
+ *
+ * 返回: 最佳偏移的得票数 (0 = 无任何特征匹配, 1 = 仅一个特征匹配,
+ *       可能不可靠)。调用方可据此决定是否值得做差量压缩。
  */
-void detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
+int detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
                        int16_t *offset_x, int16_t *offset_y);
+
+/**
+ * diff_skip_as_base - 清理 diff 字段, 将当前图片按 base 保留
+ * (不做差量压缩)。与 selective_init_check 的"无相似图片"分支一致:
+ * compress 阶段因 y_diff 为空而跳过, write 阶段按 base 处理。
+ * 调用方需自行释放 base_item 引用。
+ */
+void diff_skip_as_base(pipe_item_t *item);
 
 /**
  * compute_plane_sub_offset - 计算差量, base 平面按裁剪偏移对齐

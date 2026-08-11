@@ -24,6 +24,7 @@ METHOD ?= 2
 # 特征提取参数
 QUANT_DIV ?= 2
 FEATURE_WIN_SIZE ?= 64
+SEARCH_MATCH_THRESHOLD ?= 2
 
 # 选择性差量参数
 SELECTIVE_THRESHOLD_FACTOR ?= 1
@@ -52,6 +53,7 @@ CFLAGS += -DMETHOD=$(METHOD) \
             -DOPTIMIZE_PIXEL_LAYOUT=$(OPTIMIZE_PIXEL_LAYOUT) \
             -DQUANT_DIV=$(QUANT_DIV) \
             -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE) \
+            -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
 
 SRC_DIR = src
@@ -87,6 +89,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/diff/diff_imdedup.c \
        $(SRC_DIR)/diff/diff_dct_sub.c \
        $(SRC_DIR)/diff/diff_adaptive.c \
+       $(SRC_DIR)/diff/diff_compass.c \
        $(SRC_DIR)/compress/compress_common.c \
        $(SRC_DIR)/compress/compress_format.c \
        $(SRC_DIR)/compress/compress_pixel_sub.c \
@@ -106,7 +109,8 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/restore/restore_quant.c \
        $(SRC_DIR)/restore/restore_signed_quant.c \
        $(SRC_DIR)/restore/restore_dct_sub.c \
-       $(SRC_DIR)/restore/restore_adaptive.c
+       $(SRC_DIR)/restore/restore_adaptive.c \
+       $(SRC_DIR)/restore/restore_compass.c
 
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup
@@ -172,6 +176,7 @@ clangd:
 	  echo "    - -DOPTIMIZE_PIXEL_LAYOUT=$(OPTIMIZE_PIXEL_LAYOUT)"; \
 	  echo "    - -DQUANT_DIV=$(QUANT_DIV)"; \
 	  echo "    - -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE)"; \
+	  echo "    - -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD)"; \
 	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \
 	} > .clangd
 

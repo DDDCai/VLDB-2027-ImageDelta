@@ -1,11 +1,12 @@
 #include "diff_common.h"
+#include "common/image_utils.h"
 
 /* ============================================================
  *  裁剪偏移检测 (用于所有 DIFF_METHOD)
  * ============================================================ */
 
-void detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
-                         int16_t *offset_x, int16_t *offset_y)
+int detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
+                       int16_t *offset_x, int16_t *offset_y)
 {
     /* 每个 feature index 对应特定的线性变换, cur[i] 只与 base[i] 匹配 */
     int16_t votes_x[NUM_FEATURES];
@@ -30,7 +31,7 @@ void detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
         *offset_x = 0;
         *offset_y = 0;
         DPRINTF("[pipe_diff] 裁剪偏移检测: 无特征匹配, offset=(0, 0)\n");
-        return;
+        return 0;
     }
 
     /* 投票: 找出现次数最多的 (offset_x, offset_y) 对 */
@@ -52,6 +53,26 @@ void detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
     *offset_y = votes_y[best_idx];
     DPRINTF("[pipe_diff] 裁剪偏移检测: %d/%d 票, offset=(%d, %d) px\n",
            best_count, num_votes, *offset_x, *offset_y);
+    return best_count;
+}
+
+void diff_skip_as_base(pipe_item_t *item)
+{
+    if (!item) return;
+    item->diff.y_diff      = NULL;  item->diff.y_diff_len    = 0;
+    item->diff.cb_diff     = NULL;  item->diff.cb_diff_len   = 0;
+    item->diff.cr_diff     = NULL;  item->diff.cr_diff_len   = 0;
+    item->diff.kept_bitmap = NULL;  item->diff.kept_bitmap_len = 0;
+    item->diff.kept_jpeg   = NULL;  item->diff.kept_jpeg_len = 0;
+    item->diff.y_dct_res   = NULL;  item->diff.y_dct_res_len = 0;
+    item->diff.cb_dct_res  = NULL;  item->diff.cb_dct_res_len = 0;
+    item->diff.cr_dct_res  = NULL;  item->diff.cr_dct_res_len = 0;
+    item->diff.offset_x    = 0;
+    item->diff.offset_y    = 0;
+    item->diff.flags       = 0;
+    item->diff.compressed  = NULL;  item->diff.compressed_len = 0;
+    DPRINTF("[pipe_diff] 偏移检测不可靠, 不做差量压缩, 按 base 保留: %s\n",
+           item->filepath);
 }
 
 /* ============================================================

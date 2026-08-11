@@ -20,7 +20,7 @@ int compress_adaptive_init(void)
 
 void compress_adaptive_cleanup(void) { }
 
-static int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
+int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
 {
     if (!item->diff.y_diff || item->diff.y_diff_len == 0) {
         item->diff.compressed = NULL;
@@ -134,7 +134,7 @@ static int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
     return 0;
 }
 
-static int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
+int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
 {
     if (!item->diff.y_diff || item->diff.y_diff_len == 0) {
         item->diff.compressed = NULL;

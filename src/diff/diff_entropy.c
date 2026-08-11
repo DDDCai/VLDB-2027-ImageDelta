@@ -299,7 +299,12 @@ int diff_entropy_process(pipe_item_t *item)
     size_t cb_size = (size_t)chr_w * chr_h;
 
     int16_t offset_x_px = 0, offset_y_px = 0;
-    detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
+    int offset_votes = detect_crop_offset(item, base_item, &offset_x_px, &offset_y_px);
+    if (offset_votes < 2) {
+        diff_skip_as_base(item);
+        pipe_search_put_item(base_item);
+        return 0;
+    }
     item->diff.offset_x = offset_x_px;
     item->diff.offset_y = offset_y_px;
     item->diff.flags = 0;

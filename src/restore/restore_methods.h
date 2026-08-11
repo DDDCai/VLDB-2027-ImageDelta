@@ -64,4 +64,10 @@ int restore_by_dct_sub(const char *output_path, const cmp_data_t *cmp,
 int restore_by_adaptive(const char *output_path, const cmp_data_t *cmp,
                         const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3]);
 
+/**
+ * restore_by_compass - METHOD_COMPASS 恢复 (旋转/翻转自适应)
+ */
+int restore_by_compass(const char *output_path, const cmp_data_t *cmp,
+                       const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3]);
+
 #endif /* RESTORE_METHODS_H */

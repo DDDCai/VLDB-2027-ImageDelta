@@ -412,11 +412,11 @@ int pipe_search_process(pipe_item_t *item)
 
     g_hash_table_destroy(match_counter);
 
-    if (best_count > 0) {
+    if (best_count >= SEARCH_MATCH_THRESHOLD) {
         strncpy(item->match_filepath, best_filepath, MAX_PATH_LEN - 1);
         item->match_filepath[MAX_PATH_LEN - 1] = '\0';
-        DPRINTF("[pipe_search] 找到最相似图片 (匹配特征数=%d/%d): %s\n",
-               best_count, NUM_FEATURES, best_filepath);
+        DPRINTF("[pipe_search] 当前图: %s → 找到最相似图片 (匹配特征数=%d/%d, 阈值=%d): %s\n",
+               item->filepath, best_count, NUM_FEATURES, SEARCH_MATCH_THRESHOLD, best_filepath);
 
 #if DEBUG_PRINTF
         /* 检查哪些特征匹配上了 */
@@ -453,7 +453,8 @@ int pipe_search_process(pipe_item_t *item)
 #endif  /* DEBUG_PRINTF */
     } else {
         item->match_filepath[0] = '\0';
-        DPRINTF("[pipe_search] 未找到相似图片, 作为新图片入库\n");
+        DPRINTF("[pipe_search] 当前图: %s → 未找到可靠相似图片 (匹配特征数=%d, 阈值=%d), 作为 base 入库\n",
+               item->filepath, best_count, SEARCH_MATCH_THRESHOLD);
     }
 
     /* 将当前图片的特征分别加入对应的哈希表 */
