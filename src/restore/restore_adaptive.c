@@ -139,13 +139,14 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
         return -1;
     }
 
-    /* 6. 对每个分量: cur = delta_dct + base_uni */
+    /* 6. 对每个分量: cur = delta_dct + base_uni (kept 块直接用 delta_dct) */
     for (int c = 0; c < 3; c++) {
         if (c >= 1) {
             int chroma_same_size = (cur_bw[c] == base_dct->blocks_w[c] &&
                                     cur_bh[c] == base_dct->blocks_h[c]);
             int chroma_no_offset = (offset_bx == 0 && offset_by == 0);
             if (!chroma_same_size || !chroma_no_offset) {
+                /* 色度保留原始值: 全部块直接用 delta_dct (含原始 cur 系数) */
                 size_t total = (size_t)cur_bw[c] * cur_bh[c] * 64;
                 memcpy(restored_dct->coeffs[c], delta_dct->coeffs[c], total * sizeof(int16_t));
                 continue;
@@ -159,9 +160,27 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
                                         offset_bx, offset_by,
                                         restored_dct->coeffs[c]);
 
-        size_t total = (size_t)cur_bw[c] * cur_bh[c] * 64;
-        for (size_t i = 0; i < total; i++)
-            restored_dct->coeffs[c][i] += delta_dct->coeffs[c][i];
+        size_t blocks = (size_t)cur_bw[c] * cur_bh[c];
+
+        /* 定位该分量在 kept_bitmap 中的位图 */
+        size_t bmp_y_len  = ((size_t)cur_bw[0] * cur_bh[0] + 7) / 8;
+        size_t bmp_cb_len = ((size_t)cur_bw[1] * cur_bh[1] + 7) / 8;
+        size_t bmp_off = (c == 0) ? 0 :
+                         (c == 1) ? bmp_y_len : (bmp_y_len + bmp_cb_len);
+        const uint8_t *bmp = (cmp->kept_bitmap && cmp->kept_bitmap_len > bmp_off)
+                             ? cmp->kept_bitmap + bmp_off : NULL;
+
+        for (size_t b = 0; b < blocks; b++) {
+            int16_t *dst_block = restored_dct->coeffs[c] + b * 64;
+            const int16_t *delta_block = delta_dct->coeffs[c] + b * 64;
+            if (bmp && (bmp[b / 8] & (1u << (b % 8)))) {
+                /* kept 块: 存的是原始 cur 系数, 不叠加 base_uni */
+                memcpy(dst_block, delta_block, 64 * sizeof(int16_t));
+            } else {
+                for (int i = 0; i < 64; i++)
+                    dst_block[i] = (int16_t)(dst_block[i] + delta_block[i]);
+            }
+        }
     }
 
     dct_coeff_destroy(delta_dct);

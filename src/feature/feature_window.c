@@ -651,8 +651,10 @@ int feature_window_process(pipe_item_t *item)
                                          pixel_win_hash[PIXEL_WINDOW_HASH_FUNCTION].name,
                                          item->feat_x, item->feat_y);
 
+    #ifdef DEBUG_PRINTF
     fprintf(stderr, "[feature_window] 提取完成: %s, rc=%d, feats[0]=%016llx\n",
             item->filepath, rc, (unsigned long long)item->features[0].vector[0]);
+    #endif
 
     return rc;
 }

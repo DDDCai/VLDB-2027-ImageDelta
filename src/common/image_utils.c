@@ -916,15 +916,40 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
      * 导致 jpeg_finish_compress 死循环, 必须禁用 */
     cinfo.progressive_mode = FALSE;
 
-    /* copy_critical_parameters 共享了表指针, sent_table 需重置 */
-    for (int i = 0; i < 4; i++) {
-        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
-            memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-            cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+    if (dcinfo.progressive_mode) {
+        /* ---- 渐进式 head (SOF2) ----
+         * 用渐进式编码 (progressive_mode + jpeg_simple_progression) 保证像素无损,
+         * 并拷贝 head 的 Huffman 表 (与基线分支相同的先例), 使熵编码尽量接近原始。
+         * encode_jpeg_from_dct 会拼接原始 head 的 APP 元数据段, 保留 EXIF 等。 */
+        cinfo.progressive_mode = TRUE;
+        cinfo.optimize_coding = FALSE;
+        jpeg_simple_progression(&cinfo);
+
+        /* 拷贝 head 的 Huffman 表 (与基线分支相同的先例) */
+        for (int i = 0; i < 4; i++) {
+            if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+                memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+            }
+            if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+                memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+            }
         }
-        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
-            memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-            cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+    } else {
+        /* ---- 基线 head (SOF0) ----
+         * 复制 head 的 Huffman 表, 使扫描数据用与 head 相同的表熵编码,
+         * 这样 encode_jpeg_from_dct 用 head 替换头部后整个文件与原始一致
+         * (文件级无损)。 */
+        for (int i = 0; i < 4; i++) {
+            if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+                memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+            }
+            if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+                memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+            }
         }
     }
     cinfo.restart_interval = dcinfo.restart_interval;

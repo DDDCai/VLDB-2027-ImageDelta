@@ -17,6 +17,14 @@
 #include "common/image_utils.h"
 #include <stdint.h>
 
+/* DCT_SUB 差量系数的最大安全绝对值。
+ * libjpeg 熵编码限制 (jchuff.c): AC 系数 nbits>10 (|v|>=1024), DC 差值 nbits>11
+ * (|v|>=2048) 会触发 JERR_BAD_DCT_COEF。此处取 1023 为统一安全上限:
+ *   - AC: 差量 |v|<=1023 保证不触发
+ *   - DC: 差量 |v|<=1023 时相邻块 DC 差值至多 ~2046, 仍在安全边界内
+ * 差量超过此限值的块改存原始 cur 系数, 恢复时不与 base 相加。 */
+#define DCT_SUB_COEF_LIMIT  1023
+
 /* 复用 signed_quant 的共享函数 */
 extern int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
 extern int selective_compute_pixel_diff_s16(pipe_item_t *item,
@@ -56,6 +64,11 @@ extern int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h,
  *   - 使用 offset_blocks 进行对齐 (而非默认左上角对齐)
  *   - 处理不同尺寸: 非重叠区域保留 cur 原始值
  *
+ * 超范围保护: 若某重叠块的差量系数绝对值超过 DCT_SUB_COEF_LIMIT
+ * (即超过 libjpeg 熵编码可表示的范围, 会导致 JERR_BAD_DCT_COEF),
+ * 则将该块替换为 cur 原始 DCT 系数, 并在 kept_bmp 中置位。
+ * 恢复时对该块不再加 base_uni (直接用原始 cur 系数)。
+ *
  * @cur_coeffs:  cur 的量化 DCT 系数
  * @base_coeffs: base 的量化 DCT 系数
  * @base_Q:      base 量化表 (64 uint16_t)
@@ -66,7 +79,10 @@ extern int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h,
  * @base_bh:     base 块高
  * @offset_bx:   base 相对于 cur 的 X 方向块偏移 (base_bx = cur_bx + offset_bx)
  * @offset_by:   base 相对于 cur 的 Y 方向块偏移
- * @out:         输出差量 (重叠: cur - base_uni; 非重叠: cur)
+ * @kept_bmp:    可选, 超范围块的位图 (bit=1 表示该块存原始 cur, 不加 base)。
+ *               若为 NULL 则不检测超范围。
+ * @bmp_bytes:   kept_bmp 的字节数 (用于位索引越界保护)
+ * @out:         输出差量 (重叠: cur - base_uni; 非重叠/超范围: cur)
  */
 static void requant_aligned_plane(const int16_t *cur_coeffs,
                                    const int16_t *base_coeffs,
@@ -75,6 +91,7 @@ static void requant_aligned_plane(const int16_t *cur_coeffs,
                                    int cur_bw, int cur_bh,
                                    int base_bw, int base_bh,
                                    int offset_bx, int offset_by,
+                                   uint8_t *kept_bmp, size_t bmp_bytes,
                                    int16_t *out)
 {
     size_t total_cur = (size_t)cur_bh * cur_bw * 64;
@@ -95,6 +112,8 @@ static void requant_aligned_plane(const int16_t *cur_coeffs,
             const int16_t *base_block = base_coeffs + ((size_t)by * base_bw + bx) * 64;
             int16_t *out_block = out + ((size_t)cy * cur_bw + cx) * 64;
 
+            /* 单遍计算差量并检查是否超范围 (base_uni 只算一次) */
+            int overflow = 0;
             for (int i = 0; i < 64; i++) {
                 /* base 反量化 */
                 int32_t raw = (int32_t)base_block[i] * base_Q[i];
@@ -107,7 +126,20 @@ static void requant_aligned_plane(const int16_t *cur_coeffs,
                     base_uni = (int16_t)((raw - (int32_t)cur_Q[i] / 2) / cur_Q[i]);
 
                 /* 差分: cur - base_uni (cur 的量化空间, 可无损恢复) */
-                out_block[i] = cur_block[i] - base_uni;
+                out_block[i] = (int16_t)((int32_t)cur_block[i] - (int32_t)base_uni);
+
+                if (out_block[i] > DCT_SUB_COEF_LIMIT || out_block[i] < -DCT_SUB_COEF_LIMIT) {
+                    overflow = 1;
+                    break;  /* 已确定超范围, 剩余系数无需再算 (该块将整体改为原始 cur) */
+                }
+            }
+
+            if (overflow && kept_bmp) {
+                /* 差量超范围: 该块存原始 cur 系数, 恢复时不加 base */
+                memcpy(out_block, cur_block, 64 * sizeof(int16_t));
+                size_t block_idx = (size_t)cy * cur_bw + cx;
+                if (block_idx / 8 < bmp_bytes)
+                    kept_bmp[block_idx / 8] |= (uint8_t)(1u << (block_idx % 8));
             }
         }
     }
@@ -170,11 +202,36 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
     item->diff.cb_diff_len = cb_bytes;
     item->diff.cr_diff_len = cr_bytes;
 
+    /* 分配超范围块位图 (每个分量每块 1 bit, 拼接存储)。
+     * bit=1: 该块存原始 cur 系数, 恢复时不加 base_uni。 */
+    size_t y_blocks  = (size_t)cur_dct->blocks_w[0] * cur_dct->blocks_h[0];
+    size_t cb_blocks = (size_t)cur_dct->blocks_w[1] * cur_dct->blocks_h[1];
+    size_t cr_blocks = (size_t)cur_dct->blocks_w[2] * cur_dct->blocks_h[2];
+    size_t bmp_y_len  = (y_blocks  + 7) / 8;
+    size_t bmp_cb_len = (cb_blocks + 7) / 8;
+    size_t bmp_cr_len = (cr_blocks + 7) / 8;
+    size_t bmp_total  = bmp_y_len + bmp_cb_len + bmp_cr_len;
+
+    item->diff.kept_bitmap = g_malloc0(bmp_total);
+    if (!item->diff.kept_bitmap) {
+        g_free(item->diff.y_diff); g_free(item->diff.cb_diff); g_free(item->diff.cr_diff);
+        item->diff.y_diff = item->diff.cb_diff = item->diff.cr_diff = NULL;
+        return -1;
+    }
+    item->diff.kept_bitmap_len = bmp_total;
+
     /* 每个分量单独处理 */
     for (int c = 0; c < 3; c++) {
         int16_t *dst = (c == 0) ? (int16_t *)item->diff.y_diff :
                        (c == 1) ? (int16_t *)item->diff.cb_diff :
                                   (int16_t *)item->diff.cr_diff;
+
+        /* 各分量位图的起始偏移 */
+        size_t bmp_off = (c == 0) ? 0 :
+                         (c == 1) ? bmp_y_len : (bmp_y_len + bmp_cb_len);
+        uint8_t *bmp = item->diff.kept_bitmap + bmp_off;
+        size_t bmp_len = (c == 0) ? bmp_y_len :
+                         (c == 1) ? bmp_cb_len : bmp_cr_len;
 
         /* 色度分量: 仅当 cur/base 尺寸相等且无偏移时才计算 DCT 差量,
          * 否则保留 cur 原始值 (因为色度偏移量化关系复杂, 强做差量不会产生压缩效果) */
@@ -184,9 +241,10 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
             int chroma_no_offset = (offset_bx == 0 && offset_by == 0);
 
             if (!chroma_same_size || !chroma_no_offset) {
-                /* 色度不满足计算条件, 保留 cur 原始值 */
+                /* 色度不满足计算条件, 保留 cur 原始值, 所有块标记为 kept */
                 size_t total = (size_t)cur_dct->blocks_w[c] * cur_dct->blocks_h[c] * 64;
                 memcpy(dst, cur_dct->coeffs[c], total * sizeof(int16_t));
+                memset(bmp, 0xFF, bmp_len);  /* 全部块存原始 cur */
                 DPRINTF("[diff:adaptive] 色度分量%d 尺寸不等或有偏移, 保留原值 (cur:%dx%d base:%dx%d offset:%d,%d)\n",
                        c, cur_dct->blocks_w[c], cur_dct->blocks_h[c],
                        base_dct->blocks_w[c], base_dct->blocks_h[c],
@@ -200,11 +258,11 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
                                cur_dct->blocks_w[c], cur_dct->blocks_h[c],
                                base_dct->blocks_w[c], base_dct->blocks_h[c],
                                offset_bx, offset_by,
+                               bmp, bmp_len,
                                dst);
     }
 
-    /* 清空选择性差量相关字段 */
-    item->diff.kept_bitmap = NULL;  item->diff.kept_bitmap_len = 0;
+    /* 清空其余选择性差量相关字段 (kept_bitmap 已在上方分配并填充) */
     item->diff.kept_jpeg  = NULL;  item->diff.kept_jpeg_len  = 0;
     item->diff.y_dct_res  = NULL;  item->diff.y_dct_res_len  = 0;
     item->diff.cb_dct_res = NULL;  item->diff.cb_dct_res_len = 0;

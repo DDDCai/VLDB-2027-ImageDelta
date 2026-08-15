@@ -9,8 +9,25 @@
  *      (include_header=0 时原图自定义表有 sent_table 问题),
  *      量化表从原图复制 (DCT 差量在原量化空间)。
  */
+#include <setjmp.h>
 #include "compress_common.h"
 #include "common/selective_common.h"
+
+/* libjpeg 错误捕获: 避免 DCT 差量编码溢出 (JERR_BAD_DCT_COEF) 时直接 exit 终止进程 */
+struct jpeg_error_jmp {
+    struct jpeg_error_mgr mgr;
+    jmp_buf  jb;
+    int      failed;
+    char     msg[JMSG_LENGTH_MAX];
+};
+
+static void jpeg_error_exit(j_common_ptr cinfo)
+{
+    struct jpeg_error_jmp *ej = (struct jpeg_error_jmp *)cinfo->err;
+    ej->failed = 1;
+    (*cinfo->err->format_message)(cinfo, ej->msg);
+    longjmp(ej->jb, 1);
+}
 
 int compress_adaptive_init(void)
 {
@@ -39,11 +56,27 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
     unsigned long jpeg_data_len = 0;
 
     /* JPEG 熵编码 DCT 差量: 用 jpeg_set_defaults 的默认 Huffman 表,
-     * 编解码使用同一套表, 保证 round-trip 一致。 */
+     * 编解码使用同一套表, 保证 round-trip 一致。
+     * diff 阶段已对超范围块做了 kept 保护; 此处再加 setjmp 兜底,
+     * 若仍有系数触发 JERR_BAD_DCT_COEF, 则降级为 base 原样保留, 避免进程崩溃。 */
     {
         struct jpeg_compress_struct cinfo;
-        struct jpeg_error_mgr jerr;
-        cinfo.err = jpeg_std_error(&jerr);
+        struct jpeg_error_jmp ej;
+        cinfo.err = jpeg_std_error(&ej.mgr);
+        ej.mgr.error_exit = jpeg_error_exit;
+        ej.failed = 0;
+
+        if (setjmp(ej.jb)) {
+            fprintf(stderr, "[pipe_compress:adaptive] DCT差量熵编码失败, 降级为base保留: %s: %s\n",
+                    filename, ej.msg);
+            if (cinfo.global_state != 0)
+                jpeg_destroy_compress(&cinfo);
+            item->diff.compressed = NULL;
+            item->diff.compressed_len = 0;
+            item->output_path[0] = '\0';
+            return 0;
+        }
+
         jpeg_create_compress(&cinfo);
         jpeg_mem_dest(&cinfo, &jpeg_data, &jpeg_data_len);
 
@@ -112,24 +145,26 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
 
     DPRINTF("[pipe_compress:adaptive] JPEG熵编码: %s (%zu bytes)\n", filename, jpeg_data_len);
 
-    /* CMP 组装 (完整 JPEG 存 y_comp) */
+    /* CMP 组装 (完整 JPEG 存 y_comp, kept_bitmap 存超范围块标记) */
     {
         uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
         uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+        uint32_t kbmp_len = (uint32_t)item->diff.kept_bitmap_len;
         size_t y_len = jpeg_data_len;
         size_t header_size = CMP_MAGIC_LEN + 2 + 2 + 2;
         size_t total_len = header_size + 4 + base_path_len + 4 + jhead_len + 12 + 4 + 2
-                         + 4 + y_len + 4 + 0 + 4 + 0 + 4 + 4 + 4 + 4 + 4;
+                         + 4 + y_len + 4 + 0 + 4 + 0 + 4 + 4 + 4 + 4 + 4
+                         + 4 + kbmp_len;
         uint8_t *combined = g_malloc(total_len);
         if (!combined) { g_free(jpeg_data); return -1; }
         size_t off = 0;
         write_cmp_header(combined, item, base_path_len, jhead_len, &off);
         write_cmp_diff_data(combined, jpeg_data, y_len, NULL, 0, NULL, 0, &off);
-        write_cmp_selective_data(combined, item, 0, 0, NULL, 0, NULL, 0, NULL, 0, &off);
+        write_cmp_selective_data(combined, item, kbmp_len, 0, NULL, 0, NULL, 0, NULL, 0, &off);
         g_free(jpeg_data);
         finalize_compress(item, combined, total_len, filename,
                          base_path_len, jhead_len, y_len, (size_t)0, (size_t)0,
-                         0, 0, 0, 0, 0);
+                         kbmp_len, 0, 0, 0, 0);
     }
     return 0;
 }

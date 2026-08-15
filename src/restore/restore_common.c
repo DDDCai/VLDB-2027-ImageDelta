@@ -545,29 +545,110 @@ int encode_jpeg_from_dct(const char *output_path,
         return -1;
     }
 
-    /* 用 jpeg_head 替换编码输出的头部 */
-    size_t scan_start = check_jpeg_header(mem_outbuf, mem_outbuf_sz, 0xDA);
-    if (scan_start == 0) {
-        fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");
-        FILE *fp = fopen(output_path, "wb");
-        if (!fp) {
-            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
-            g_free(mem_outbuf);
-            return -1;
+    /* 检测 head 是否为渐进式 JPEG (SOF2 标记)。
+     * 按 JPEG 标记结构解析 (与 jpeg_extract_head 一致), 不能盲扫字节:
+     * APP 段 (EXIF 等) 内容可能含巧合的 0xFF 0xC0/0xC2 序列。
+     * 基线 head: 用 head 替换编码输出头部, 保留原始 head → 文件级无损。
+     * 渐进式 head: 其 Huffman 表与基线扫描不匹配, 直接用编码器完整输出
+     * (含优化生成的基线表), 仅保证像素无损。 */
+    int head_is_progressive = 0;
+    {
+        size_t pos = 2;
+        while (pos + 1 < jpeg_head_len) {
+            if (jpeg_head[pos] != 0xFF) { pos++; continue; }
+            uint8_t marker = jpeg_head[pos + 1];
+            if (marker == 0xFF) { pos++; continue; }
+            if (marker >= 0xD0 && marker <= 0xD7) { pos += 2; continue; }
+            if (marker == 0xDA) break;  /* SOS: 头部结束 */
+            if (pos + 3 >= jpeg_head_len) break;
+            if (marker == 0xC0 || marker == 0xC1) break;  /* 基线/扩展 SOF: 非渐进式 */
+            if (marker == 0xC2) { head_is_progressive = 1; break; }  /* SOF2: 渐进式 */
+            uint16_t seg_len = ((uint16_t)jpeg_head[pos + 2] << 8) | jpeg_head[pos + 3];
+            if (seg_len < 2) break;
+            pos += 2 + seg_len;
         }
-        fwrite(mem_outbuf, 1, mem_outbuf_sz, fp);
-        fclose(fp);
+    }
+
+    if (head_is_progressive) {
+        /* 渐进式: 保留原始 head 的 APP 元数据段 (EXIF 等), 扫描用编码器的渐进式输出。
+         * 结构: SOI + 原始head的APP段(SOF之前) + 编码器输出的SOF之后部分(含SOF2/表/扫描)。 */
+        size_t orig_app_end = 2;   /* 原始 head 中 SOF 之前的字节结束位置 */
+        size_t enc_sof_pos = 0;    /* 编码器输出中 SOF 标记位置 */
+        {
+            size_t pos = 2;
+            while (pos + 1 < jpeg_head_len) {
+                if (jpeg_head[pos] != 0xFF) { pos++; break; }
+                uint8_t m = jpeg_head[pos + 1];
+                if (m == 0xFF) { pos++; continue; }
+                if (m >= 0xD0 && m <= 0xD7) { pos += 2; continue; }
+                if (m == 0xDA) break;
+                if (pos + 3 >= jpeg_head_len) break;
+                uint16_t segl = ((uint16_t)jpeg_head[pos+2] << 8) | jpeg_head[pos+3];
+                if (segl < 2) break;
+                if (m == 0xC0 || m == 0xC1 || m == 0xC2) { orig_app_end = pos; break; }
+                pos += 2 + segl;
+            }
+            pos = 2;
+            while (pos + 1 < mem_outbuf_sz) {
+                if (mem_outbuf[pos] != 0xFF) { pos++; continue; }
+                uint8_t m = mem_outbuf[pos + 1];
+                if (m == 0xFF) { pos++; continue; }
+                if (m >= 0xD0 && m <= 0xD7) { pos += 2; continue; }
+                if (m == 0xDA) break;
+                if (pos + 3 >= mem_outbuf_sz) break;
+                uint16_t segl = ((uint16_t)mem_outbuf[pos+2] << 8) | mem_outbuf[pos+3];
+                if (segl < 2) break;
+                if (m == 0xC0 || m == 0xC1 || m == 0xC2) { enc_sof_pos = pos; break; }
+                pos += 2 + segl;
+            }
+        }
+        if (enc_sof_pos == 0) {
+            /* 找不到 SOF, 直接写编码器完整输出 */
+            FILE *fp = fopen(output_path, "wb");
+            if (!fp) {
+                fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+                g_free(mem_outbuf);
+                return -1;
+            }
+            fwrite(mem_outbuf, 1, mem_outbuf_sz, fp);
+            fclose(fp);
+        } else {
+            FILE *fp = fopen(output_path, "wb");
+            if (!fp) {
+                fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+                g_free(mem_outbuf);
+                return -1;
+            }
+            /* SOI + 原始 APP 段 + 编码器 SOF 之后部分 */
+            fwrite(jpeg_head, 1, orig_app_end, fp);
+            fwrite(mem_outbuf + enc_sof_pos, 1, mem_outbuf_sz - enc_sof_pos, fp);
+            fclose(fp);
+        }
     } else {
-        size_t scan_data_len = mem_outbuf_sz - scan_start;
-        FILE *fp = fopen(output_path, "wb");
-        if (!fp) {
-            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
-            g_free(mem_outbuf);
-            return -1;
+        /* 基线: 用 jpeg_head 替换编码输出的头部, 保留原始 head */
+        size_t scan_start = check_jpeg_header(mem_outbuf, mem_outbuf_sz, 0xDA);
+        if (scan_start == 0) {
+            fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");
+            FILE *fp = fopen(output_path, "wb");
+            if (!fp) {
+                fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+                g_free(mem_outbuf);
+                return -1;
+            }
+            fwrite(mem_outbuf, 1, mem_outbuf_sz, fp);
+            fclose(fp);
+        } else {
+            size_t scan_data_len = mem_outbuf_sz - scan_start;
+            FILE *fp = fopen(output_path, "wb");
+            if (!fp) {
+                fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+                g_free(mem_outbuf);
+                return -1;
+            }
+            fwrite(jpeg_head, 1, jpeg_head_len, fp);
+            fwrite(mem_outbuf + scan_start, 1, scan_data_len, fp);
+            fclose(fp);
         }
-        fwrite(jpeg_head, 1, jpeg_head_len, fp);
-        fwrite(mem_outbuf + scan_start, 1, scan_data_len, fp);
-        fclose(fp);
     }
 
     DPRINTF("[restore] JPG 已恢复: %s\n", output_path);
