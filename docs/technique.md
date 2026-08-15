@@ -82,3 +82,7 @@
   DCT用JPEG压缩。
 
   像素差量先RLE再zstd。
+
+# 4. 与AI的关系
+
+  https://chat.deepseek.com/share/omr2my2i7hw7irbhwx
