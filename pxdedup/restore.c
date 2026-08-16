@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include "pxdedup.h"
 
 /* 读 2B LE */
@@ -220,6 +221,49 @@ static void cached_cmp_free(cached_cmp_t *c)
     free(c);
 }
 
+/* 递归查找指定文件名的文件 (用于 source_file 引用解析回退) */
+static int find_file_recursive(const char *dir, const char *name,
+                               char *out, size_t out_sz)
+{
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *e;
+    int found = -1;
+    while ((e = readdir(d)) != NULL && found != 0) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        char path[MAX_PATH_LEN * 2];
+        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (find_file_recursive(path, name, out, out_sz) == 0)
+                found = 0;
+        } else if (S_ISREG(st.st_mode) && strcmp(e->d_name, name) == 0) {
+            strncpy(out, path, out_sz - 1);
+            out[out_sz - 1] = '\0';
+            found = 0;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* 解析源文件完整路径: 先平铺查找 (input_dir/name), 找不到则递归搜索 basename */
+static int resolve_source_path(const char *input_dir, const char *name,
+                               char *out, size_t out_sz)
+{
+    snprintf(out, out_sz, "%s/%s", input_dir, name);
+    struct stat st;
+    if (stat(out, &st) == 0)
+        return 0;
+
+    const char *base = strrchr(name, '/');
+    if (base) base++; else base = name;
+    return find_file_recursive(input_dir, base, out, out_sz);
+}
+
 /* 按需解码 source cmp 并加入 cache */
 static cached_cmp_t *get_or_decode_cmp(GHashTable *cache,
                                         const char *cmp_path, const char *input_dir)
@@ -227,31 +271,41 @@ static cached_cmp_t *get_or_decode_cmp(GHashTable *cache,
     cached_cmp_t *cached = (cached_cmp_t *)g_hash_table_lookup(cache, cmp_path);
     if (cached) return cached;
 
-    char full_path[MAX_PATH_LEN];
-    snprintf(full_path, sizeof(full_path), "%s/%s", input_dir, cmp_path);
-
     image_t *img = NULL;
+    char full_path[MAX_PATH_LEN];
 
-    /* 先尝试作为 .cmp 解析 */
-    parsed_cmp_t *parsed = parse_cmp(full_path);
-    if (parsed) {
-        if (jpeg_decode_to_pixels(parsed->kept_jpeg, parsed->kept_jpeg_len, &img) != 0) {
-            fprintf(stderr, "[restore] 无法解码源 kept_jpeg: %s\n", full_path);
+    /* 1. 先尝试作为 .cmp 解析 (平铺优先, 找不到则递归搜索 basename) */
+    if (resolve_source_path(input_dir, cmp_path, full_path, sizeof(full_path)) == 0) {
+        parsed_cmp_t *parsed = parse_cmp(full_path);
+        if (parsed) {
+            if (jpeg_decode_to_pixels(parsed->kept_jpeg, parsed->kept_jpeg_len, &img) != 0) {
+                fprintf(stderr, "[restore] 无法解码源 kept_jpeg: %s\n", full_path);
+                parsed_cmp_free(parsed);
+                return NULL;
+            }
             parsed_cmp_free(parsed);
-            return NULL;
         }
-        parsed_cmp_free(parsed);
-    } else {
-        /* .cmp 不存在, 尝试同名 .jpg (cmp 被放弃回退为原图) */
-        char jpg_path[MAX_PATH_LEN];
-        snprintf(jpg_path, sizeof(jpg_path), "%s/%s", input_dir, cmp_path);
-        char *dot = strrchr(jpg_path, '.');
+    }
+
+    /* 2. .cmp 解析失败, 尝试同名 .jpg (该源图当初被放弃 cmp、回退为原图) */
+    if (!img) {
+        char jpg_name[MAX_PATH_LEN];
+        snprintf(jpg_name, sizeof(jpg_name), "%s", cmp_path);
+        char *dot = strrchr(jpg_name, '.');
         if (dot) strcpy(dot, ".jpg");
-        if (jpeg_decode_file_to_pixels(jpg_path, &img) != 0) {
-            fprintf(stderr, "[restore] 无法解码源文件: %s / %s\n", full_path, jpg_path);
-            return NULL;
+        if (resolve_source_path(input_dir, jpg_name, full_path, sizeof(full_path)) == 0) {
+            if (jpeg_decode_file_to_pixels(full_path, &img) != 0) {
+                fprintf(stderr, "[restore] 无法解码源 jpg: %s\n", full_path);
+                return NULL;
+            }
+            DPRINTF("[restore] 从 JPEG 源解码: %s (%dx%d)\n",
+                    cmp_path, img->width, img->height);
         }
-        DPRINTF("[restore] 从 JPEG 源解码: %s (%dx%d)\n", cmp_path, img->width, img->height);
+    }
+
+    if (!img) {
+        fprintf(stderr, "[restore] 找不到源文件 (cmp/jpg 均失败): %s\n", cmp_path);
+        return NULL;
     }
 
     cached = malloc(sizeof(cached_cmp_t));
@@ -380,8 +434,11 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
     /* ---- 重新压缩为 JPG (用 jpeg_head) ---- */
     char out_path[MAX_PATH_LEN];
     {
+        /* 输出用 basename, 避免递归遍历时相对路径把文件写进不存在的子目录 */
+        const char *b = strrchr(cmp_path, '/');
+        if (b) b++; else b = cmp_path;
         char base_name[MAX_PATH_LEN];
-        strncpy(base_name, cmp_path, MAX_PATH_LEN - 1);
+        strncpy(base_name, b, MAX_PATH_LEN - 1);
         base_name[MAX_PATH_LEN - 1] = '\0';
         char *dot = strrchr(base_name, '.');
         if (dot) *dot = '\0';
@@ -433,6 +490,70 @@ static int is_cmp_file(const char *name)
     return ext && strcasecmp(ext, ".cmp") == 0;
 }
 
+/* ---- 目录栈递归遍历辅助 ---- */
+#define RSTACK_INIT_CAP   1024
+#define RSTACK_GROW_STEP  1024
+static DIR   *g_rdir       = NULL;
+static char   g_rcur_dir[MAX_PATH_LEN];
+static char **g_rstack     = NULL;
+static int    g_rstack_cap = 0;
+static int    g_rstack_top = -1;
+
+static void rdir_push(const char *path)
+{
+    if (g_rstack_top + 1 >= g_rstack_cap) {
+        int new_cap = g_rstack_cap + RSTACK_GROW_STEP;
+        char **ns = realloc(g_rstack, (size_t)new_cap * sizeof(char *));
+        if (!ns) {
+            fprintf(stderr, "[restore] 目录栈扩容失败, 忽略: %s\n", path);
+            return;
+        }
+        g_rstack = ns;
+        g_rstack_cap = new_cap;
+    }
+    g_rstack[++g_rstack_top] = strdup(path);
+    if (!g_rstack[g_rstack_top]) {
+        fprintf(stderr, "[restore] 目录路径分配失败, 忽略: %s\n", path);
+        g_rstack_top--;
+    }
+}
+
+static int rdir_pop(char *out, size_t out_size)
+{
+    if (g_rstack_top < 0) return -1;
+    char *p = g_rstack[g_rstack_top];
+    g_rstack_top--;
+    if (p) {
+        strncpy(out, p, out_size - 1);
+        out[out_size - 1] = '\0';
+        free(p);
+        return 0;
+    }
+    return -1;
+}
+
+static int rdir_open_next(void)
+{
+    char next[MAX_PATH_LEN];
+    if (g_rdir) { closedir(g_rdir); g_rdir = NULL; }
+    if (rdir_pop(next, sizeof(next)) != 0) return -1;
+    g_rdir = opendir(next);
+    if (!g_rdir) { perror("[restore] opendir 失败"); return -1; }
+    strncpy(g_rcur_dir, next, MAX_PATH_LEN - 1);
+    g_rcur_dir[MAX_PATH_LEN - 1] = '\0';
+    return 0;
+}
+
+static void rdir_cleanup(void)
+{
+    if (g_rdir) { closedir(g_rdir); g_rdir = NULL; }
+    for (int i = 0; i <= g_rstack_top; i++) { free(g_rstack[i]); g_rstack[i] = NULL; }
+    free(g_rstack);
+    g_rstack = NULL;
+    g_rstack_top = -1;
+    g_rstack_cap = 0;
+}
+
 int restore_run(const char *input_dir, const char *output_dir)
 {
     if (!input_dir || !output_dir) return -1;
@@ -445,25 +566,66 @@ int restore_run(const char *input_dir, const char *output_dir)
     fp_index_init();
     fp_index_deserialize(input_dir);
 
-    /* 遍历 .cmp 文件 */
-    DIR *dir = opendir(input_dir);
-    if (!dir) {
-        perror("[restore] opendir 失败");
+    /* 递归遍历 .cmp 文件 */
+    size_t root_len = strlen(input_dir);
+    g_rstack_top = -1;
+    g_rstack_cap = RSTACK_INIT_CAP;
+    g_rstack = malloc((size_t)g_rstack_cap * sizeof(char *));
+    if (!g_rstack) {
+        fprintf(stderr, "[restore] 目录栈初始化失败\n");
+        fp_index_cleanup();
+        return -1;
+    }
+    rdir_push(input_dir);
+    if (rdir_open_next() != 0) {
+        fprintf(stderr, "[restore] 无法打开输入目录: %s\n", input_dir);
+        rdir_cleanup();
         fp_index_cleanup();
         return -1;
     }
 
+    int count = 0, errors = 0;
     struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        if (!is_cmp_file(entry->d_name))
-            continue;
-        restore_single_cmp(entry->d_name, input_dir, output_dir);
+
+    for (;;) {
+        while ((entry = readdir(g_rdir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 ||
+                strcmp(entry->d_name, "..") == 0)
+                continue;
+
+            char full_path[MAX_PATH_LEN * 2];
+            snprintf(full_path, sizeof(full_path), "%s/%s", g_rcur_dir, entry->d_name);
+
+            struct stat st;
+            if (stat(full_path, &st) != 0)
+                continue;
+
+            if (S_ISDIR(st.st_mode)) {
+                rdir_push(full_path);
+                continue;
+            }
+
+            if (!S_ISREG(st.st_mode) || !is_cmp_file(entry->d_name))
+                continue;
+
+            /* 计算相对 input_dir 的路径 (供 source_file 解析用) */
+            const char *rel = full_path + root_len;
+            while (*rel == '/') rel++;
+
+            if (restore_single_cmp(rel, input_dir, output_dir) != 0)
+                errors++;
+            else
+                count++;
+        }
+
+        if (rdir_open_next() != 0)
+            break;
     }
 
-    closedir(dir);
+    rdir_cleanup();
 
     fp_index_cleanup();
 
-    DPRINTF("[restore] 恢复完成\n");
+    DPRINTF("[restore] 恢复完成: %d 成功, %d 失败\n", count, errors);
     return 0;
 }

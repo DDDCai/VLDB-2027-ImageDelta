@@ -20,6 +20,15 @@ static GBytes *fp_to_bytes(const fp_t *fp)
     return g_bytes_new(fp->data, FP_HASH_LEN);
 }
 
+/* fp_entry_t 的销毁回调: 释放动态分配的 source_file + 结构体本身 */
+static void fp_entry_free(gpointer data)
+{
+    fp_entry_t *e = (fp_entry_t *)data;
+    if (!e) return;
+    free(e->source_file);
+    free(e);
+}
+
 /* ============================================================
  *  索引操作
  * ============================================================ */
@@ -29,7 +38,7 @@ void fp_index_init(void)
     for (int c = 0; c < NUM_COMPONENTS; c++) {
         g_fp_idx[c] = g_hash_table_new_full(g_bytes_hash, g_bytes_equal,
                                              (GDestroyNotify)g_bytes_unref,
-                                             free);  /* value 是 fp_entry_t*, 直接 free */
+                                             fp_entry_free);
         g_mutex_init(&g_fp_mutex[c]);
     }
     DPRINTF("[fp_index] 三路指纹索引已初始化\n");
@@ -45,6 +54,14 @@ void fp_index_cleanup(void)
         g_mutex_clear(&g_fp_mutex[c]);
     }
     DPRINTF("[fp_index] 三路指纹索引已释放\n");
+}
+
+/* 查询某一路索引的当前条目数 (供统计用) */
+uint32_t fp_index_entry_count(int component)
+{
+    if (component < 0 || component >= NUM_COMPONENTS || !g_fp_idx[component])
+        return 0;
+    return (uint32_t)g_hash_table_size(g_fp_idx[component]);
 }
 
 int fp_index_lookup(const fp_t *fp, int component, fp_entry_t **entry_out)
@@ -75,24 +92,39 @@ void fp_index_insert(const fp_t *fp, int component,
     if (!fp || component < 0 || component >= NUM_COMPONENTS || !source_file)
         return;
 
+    g_mutex_lock(&g_fp_mutex[component]);
+
+    /* 先查重: 指纹已存在则释放临时 key 直接返回, 避免 entry/key 泄漏 */
+    GBytes *key = fp_to_bytes(fp);
+    if (g_hash_table_contains(g_fp_idx[component], key)) {
+        g_bytes_unref(key);
+        g_mutex_unlock(&g_fp_mutex[component]);
+        return;
+    }
+
     fp_entry_t *entry = malloc(sizeof(fp_entry_t));
-    if (!entry) return;
+    if (!entry) {
+        g_bytes_unref(key);
+        g_mutex_unlock(&g_fp_mutex[component]);
+        return;
+    }
+
+    entry->source_file = strdup(source_file);
+    if (!entry->source_file) {
+        free(entry);
+        g_bytes_unref(key);
+        g_mutex_unlock(&g_fp_mutex[component]);
+        return;
+    }
 
     memcpy(&entry->fp, fp, sizeof(fp_t));
-    strncpy(entry->source_file, source_file, MAX_PATH_LEN - 1);
-    entry->source_file[MAX_PATH_LEN - 1] = '\0';
     entry->block_x   = block_x;
     entry->block_y   = block_y;
     entry->pixel_w   = pixel_w;
     entry->pixel_h   = pixel_h;
-    entry->component  = component;
+    entry->component = component;
 
-    g_mutex_lock(&g_fp_mutex[component]);
-
-    GBytes *key = fp_to_bytes(fp);
-    if (!g_hash_table_contains(g_fp_idx[component], key))
-        g_hash_table_insert(g_fp_idx[component], key, entry);
-
+    g_hash_table_insert(g_fp_idx[component], key, entry);
     g_mutex_unlock(&g_fp_mutex[component]);
 }
 
@@ -224,8 +256,13 @@ int fp_index_deserialize(const char *output_dir)
             if (slen <= 0 || slen >= MAX_PATH_LEN) {
                 free(entry); fclose(fp_in); g_mutex_unlock(&g_fp_mutex[c]); return -1;
             }
-            if (fread(entry->source_file, 1, (size_t)slen, fp_in) != (size_t)slen) {
+            entry->source_file = malloc((size_t)slen + 1);
+            if (!entry->source_file) {
                 free(entry); fclose(fp_in); g_mutex_unlock(&g_fp_mutex[c]); return -1;
+            }
+            if (fread(entry->source_file, 1, (size_t)slen, fp_in) != (size_t)slen) {
+                free(entry->source_file); free(entry);
+                fclose(fp_in); g_mutex_unlock(&g_fp_mutex[c]); return -1;
             }
             entry->source_file[slen] = '\0';
 

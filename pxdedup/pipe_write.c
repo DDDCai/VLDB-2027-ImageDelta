@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "pxdedup.h"
+#include "exp_stats.h"
 
 static const char *g_output_dir = NULL;
 
@@ -51,6 +52,12 @@ int pipe_write_process(pipe_item_t *item)
         }
         fclose(src);
         fclose(dst);
+
+        g_pxd_stats.total_images++;
+        g_pxd_stats.fallback_images++;
+        g_pxd_stats.orig_total += item->orig_size;
+        g_pxd_stats.output_total += item->orig_size;  /* 保留原图, 大小不变 */
+
         DPRINTF("[pipe_write] 保留原 JPEG: %s\n", out_path);
         return 0;
     }
@@ -69,6 +76,13 @@ int pipe_write_process(pipe_item_t *item)
                 out_path, written, item->cmp_len);
         return -1;
     }
+
+    g_pxd_stats.total_images++;
+    g_pxd_stats.cmp_images++;
+    g_pxd_stats.orig_total += item->orig_size;
+    g_pxd_stats.output_total += item->cmp_len;
+    g_pxd_stats.nonbase_orig += item->orig_size;
+    g_pxd_stats.nonbase_output += item->cmp_len;
 
     DPRINTF("[pipe_write] 已写入: %s (%zu bytes)\n", out_path, written);
 

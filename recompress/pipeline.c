@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "recompress.h"
+#include "exp_stats.h"
 
 /* ============================================================
  *  image 创建/销毁
@@ -126,7 +127,9 @@ static void *stage_thread_func(void *arg)
                 break;
             }
 
+            uint64_t start_us = rc_stats_pipe_start(idx);
             int ret = stage->process(item);
+            rc_stats_pipe_end(idx, start_us);
 
             if (ret != 0) {
                 /* 无更多文件, 正常结束 */
@@ -156,7 +159,9 @@ static void *stage_thread_func(void *arg)
             }
 
             /* 执行本阶段处理 */
+            uint64_t start_us = rc_stats_pipe_start(idx);
             int ret = stage->process(item);
+            rc_stats_pipe_end(idx, start_us);
 
             if (ret != 0) {
                 fprintf(stderr, "[pipeline] 阶段 %d (%s) 处理失败: %s\n",

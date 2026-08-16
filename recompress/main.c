@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "recompress.h"
+#include "exp_stats.h"
 
 static void print_usage(const char *prog)
 {
@@ -70,6 +71,8 @@ int main(int argc, char *argv[])
     printf("[recompress] 方法: %s, 质量: %d, 输入: %s, 输出: %s\n",
            method, quality, input_dir, output_dir);
 
+    rc_stats_init(input_dir, output_dir, argv[0], selected->name, quality);
+
     /* 创建并运行流水线 */
     pipeline_t *pl = pipeline_create(input_dir, output_dir, selected, quality);
     if (!pl) {
@@ -79,6 +82,8 @@ int main(int argc, char *argv[])
 
     int ret = pipeline_run(pl);
     pipeline_destroy(pl);
+
+    rc_stats_finish();
 
     if (ret != 0) {
         fprintf(stderr, "[recompress] 流水线执行失败\n");

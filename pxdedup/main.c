@@ -7,7 +7,9 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "pxdedup.h"
+#include "exp_stats.h"
 
 static void print_usage(const char *prog)
 {
@@ -41,6 +43,8 @@ int main(int argc, char *argv[])
         /* 压缩模式: 6级流水线 */
         printf("[pxdedup] 压缩模式: %s → %s\n", input_dir, output_dir);
 
+        pxd_stats_init(input_dir, output_dir, argv[0]);
+
         fp_index_init();
 
         pipeline_t *pl = pipeline_create(input_dir, output_dir);
@@ -54,9 +58,26 @@ int main(int argc, char *argv[])
 
         /* 序列化指纹索引 */
         fp_index_serialize(output_dir);
+
+        /* 填入指纹索引统计 (条目数 + 索引文件大小) */
+        {
+            static const char *comp_names[NUM_COMPONENTS] = { "Y", "Cb", "Cr" };
+            for (int c = 0; c < NUM_COMPONENTS; c++) {
+                g_pxd_stats.fp_entries[c] = fp_index_entry_count(c);
+                char path[MAX_PATH_LEN];
+                snprintf(path, sizeof(path), "%s/fp_index_%s.dat",
+                         output_dir, comp_names[c]);
+                struct stat st;
+                g_pxd_stats.fp_bytes[c] = (stat(path, &st) == 0)
+                                          ? (uint64_t)st.st_size : 0;
+            }
+        }
+
         fp_index_cleanup();
 
         pipeline_destroy(pl);
+
+        pxd_stats_finish();
 
         if (ret != 0) {
             fprintf(stderr, "[pxdedup] 流水线执行失败\n");

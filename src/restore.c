@@ -130,41 +130,128 @@ static int is_cmp_file(const char *name)
     return (strcasecmp(ext, ".cmp") == 0);
 }
 
+/* ---- 目录栈递归遍历辅助 ---- */
+#define RSTACK_INIT_CAP   1024
+#define RSTACK_GROW_STEP  1024
+static DIR   *g_rdir       = NULL;
+static char   g_rcur_dir[MAX_PATH_LEN];
+static char **g_rstack     = NULL;
+static int    g_rstack_cap = 0;
+static int    g_rstack_top = -1;
+
+static void rdir_push(const char *path)
+{
+    if (g_rstack_top + 1 >= g_rstack_cap) {
+        int new_cap = g_rstack_cap + RSTACK_GROW_STEP;
+        char **ns = realloc(g_rstack, (size_t)new_cap * sizeof(char *));
+        if (!ns) {
+            fprintf(stderr, "[restore] 目录栈扩容失败, 忽略: %s\n", path);
+            return;
+        }
+        g_rstack = ns;
+        g_rstack_cap = new_cap;
+    }
+    g_rstack[++g_rstack_top] = strdup(path);
+    if (!g_rstack[g_rstack_top]) {
+        fprintf(stderr, "[restore] 目录路径分配失败, 忽略: %s\n", path);
+        g_rstack_top--;
+    }
+}
+
+static int rdir_pop(char *out, size_t out_size)
+{
+    if (g_rstack_top < 0) return -1;
+    char *p = g_rstack[g_rstack_top];
+    g_rstack_top--;
+    if (p) {
+        strncpy(out, p, out_size - 1);
+        out[out_size - 1] = '\0';
+        free(p);
+        return 0;
+    }
+    return -1;
+}
+
+static int rdir_open_next(void)
+{
+    char next[MAX_PATH_LEN];
+    if (g_rdir) { closedir(g_rdir); g_rdir = NULL; }
+    if (rdir_pop(next, sizeof(next)) != 0) return -1;
+    g_rdir = opendir(next);
+    if (!g_rdir) { perror("[restore] opendir 失败"); return -1; }
+    strncpy(g_rcur_dir, next, MAX_PATH_LEN - 1);
+    g_rcur_dir[MAX_PATH_LEN - 1] = '\0';
+    return 0;
+}
+
+static void rdir_cleanup(void)
+{
+    if (g_rdir) { closedir(g_rdir); g_rdir = NULL; }
+    for (int i = 0; i <= g_rstack_top; i++) { free(g_rstack[i]); g_rstack[i] = NULL; }
+    free(g_rstack);
+    g_rstack = NULL;
+    g_rstack_top = -1;
+    g_rstack_cap = 0;
+}
+
 int restore_run(const char *input_dir, const char *output_dir)
 {
-    DIR *dir = opendir(input_dir);
-    if (!dir) {
-        perror("[restore] opendir 失败");
+    DPRINTF("[restore] 恢复模式启动, 输入: %s, 输出: %s\n", input_dir, output_dir);
+
+    /* 初始化目录栈并打开根目录 */
+    g_rstack_top = -1;
+    g_rstack_cap = RSTACK_INIT_CAP;
+    g_rstack = malloc((size_t)g_rstack_cap * sizeof(char *));
+    if (!g_rstack) {
+        fprintf(stderr, "[restore] 目录栈初始化失败\n");
         return -1;
     }
-
-    DPRINTF("[restore] 恢复模式启动, 输入: %s, 输出: %s\n", input_dir, output_dir);
+    rdir_push(input_dir);
+    if (rdir_open_next() != 0) {
+        fprintf(stderr, "[restore] 无法打开输入目录: %s\n", input_dir);
+        rdir_cleanup();
+        return -1;
+    }
 
     int count = 0, errors = 0;
     struct dirent *entry;
 
-    while ((entry = readdir(dir)) != NULL) {
-        if (!is_cmp_file(entry->d_name))
-            continue;
+    for (;;) {
+        while ((entry = readdir(g_rdir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 ||
+                strcmp(entry->d_name, "..") == 0)
+                continue;
 
-        char cmp_path[MAX_PATH_LEN * 2];
-        snprintf(cmp_path, sizeof(cmp_path), "%s/%s", input_dir, entry->d_name);
+            char full_path[MAX_PATH_LEN * 2];
+            snprintf(full_path, sizeof(full_path), "%s/%s", g_rcur_dir, entry->d_name);
 
-        struct stat st;
-        if (stat(cmp_path, &st) != 0 || !S_ISREG(st.st_mode))
-            continue;
+            struct stat st;
+            if (stat(full_path, &st) != 0)
+                continue;
 
-        DPRINTF("[restore] 处理: %s\n", entry->d_name);
+            if (S_ISDIR(st.st_mode)) {
+                rdir_push(full_path);
+                continue;
+            }
 
-        if (restore_single(cmp_path, output_dir) != 0) {
-            fprintf(stderr, "[restore] 恢复失败: %s\n", entry->d_name);
-            errors++;
-        } else {
-            count++;
+            if (!S_ISREG(st.st_mode) || !is_cmp_file(entry->d_name))
+                continue;
+
+            DPRINTF("[restore] 处理: %s\n", full_path);
+
+            if (restore_single(full_path, output_dir) != 0) {
+                fprintf(stderr, "[restore] 恢复失败: %s\n", full_path);
+                errors++;
+            } else {
+                count++;
+            }
         }
+
+        if (rdir_open_next() != 0)
+            break;
     }
 
-    closedir(dir);
+    rdir_cleanup();
 
     DPRINTF("[restore] 恢复完成: %d 成功, %d 失败\n", count, errors);
     return errors > 0 ? -1 : 0;

@@ -56,7 +56,7 @@ typedef struct {
 /* 指纹索引条目: 仅存路由信息 (不存像素数据) */
 typedef struct {
     fp_t    fp;
-    char    source_file[MAX_PATH_LEN];  /* 所在的 cmp 文件名 */
+    char    *source_file;                /* 所在的 cmp 文件名 (动态分配, 由 fp_entry_free 释放) */
     int     block_x;                     /* 块列索引 */
     int     block_y;                     /* 块行索引 */
     int     pixel_w;                     /* 块实际像素宽度 (边缘块可能<50) */
@@ -175,6 +175,7 @@ int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const 
 /* fp_index.c */
 void fp_index_init(void);
 void fp_index_cleanup(void);
+uint32_t fp_index_entry_count(int component);
 int  fp_index_lookup(const fp_t *fp, int component, fp_entry_t **entry_out);
 void fp_index_insert(const fp_t *fp, int component,
                      const char *source_file, int block_x, int block_y,
