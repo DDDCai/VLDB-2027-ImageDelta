@@ -62,6 +62,59 @@ const char *g_pipeline_output_dir = NULL;
 static const intptr_t SENTINEL_VALUE = 0;
 #define SENTINEL ((gpointer)&SENTINEL_VALUE)
 
+/* ============================================================
+ *  有界异步队列 (单生产者-单消费者 + 背压)
+ *
+ *  每个阶段间队列只有唯一的生产者 (上一阶段的唯一线程) 和唯一的
+ *  消费者 (下一阶段的唯一线程)。当队列深度达到 PIPE_QUEUE_LIMIT 时,
+ *  生产者阻塞等待, 防止上游过快导致队列无限堆积、内存爆炸。
+ * ============================================================ */
+struct pipe_queue_s {
+    GAsyncQueue *q;
+    GMutex       mutex;
+    GCond        not_full;   /* 队列满 → 有空间时唤醒生产者 */
+    gint         size;       /* 当前队列中的元素数 (含哨兵) */
+};
+
+static pipe_queue_t *pipe_queue_new(void)
+{
+    pipe_queue_t *pq = g_new0(pipe_queue_t, 1);
+    pq->q = g_async_queue_new();
+    g_mutex_init(&pq->mutex);
+    g_cond_init(&pq->not_full);
+    pq->size = 0;
+    return pq;
+}
+
+static void pipe_queue_push(pipe_queue_t *pq, gpointer data)
+{
+    g_mutex_lock(&pq->mutex);
+    while (pq->size >= PIPE_QUEUE_LIMIT)
+        g_cond_wait(&pq->not_full, &pq->mutex);
+    g_async_queue_push(pq->q, data);
+    pq->size++;
+    g_mutex_unlock(&pq->mutex);
+}
+
+static gpointer pipe_queue_pop(pipe_queue_t *pq)
+{
+    gpointer data = g_async_queue_pop(pq->q);   /* 空时阻塞 */
+    g_mutex_lock(&pq->mutex);
+    pq->size--;
+    g_cond_signal(&pq->not_full);
+    g_mutex_unlock(&pq->mutex);
+    return data;
+}
+
+static void pipe_queue_free(pipe_queue_t *pq)
+{
+    if (!pq) return;
+    g_async_queue_unref(pq->q);
+    g_mutex_clear(&pq->mutex);
+    g_cond_clear(&pq->not_full);
+    g_free(pq);
+}
+
 static void *stage_thread_func(void *arg)
 {
     thread_arg_t *ta = (thread_arg_t *)arg;
@@ -69,6 +122,7 @@ static void *stage_thread_func(void *arg)
     int idx = ta->stage_idx;
     pipe_stage_t *stage = &pl->stages[idx];
     gboolean is_first = (idx == 0);
+    gboolean is_last  = (idx == pl->count - 1);
 
     DPRINTF("[pipeline] 阶段 %d (%s) 启动\n", idx, stage->name);
 
@@ -93,21 +147,21 @@ static void *stage_thread_func(void *arg)
                 DPRINTF("[pipeline] 阶段 %d (%s) 输入结束\n", idx, stage->name);
                 /* 向下游发送哨兵 */
                 if (pl->queues[idx + 1])
-                    g_async_queue_push(pl->queues[idx + 1], SENTINEL);
+                    pipe_queue_push(pl->queues[idx + 1], SENTINEL);
                 break;
             }
         } else {
             /* 非首阶段: 从输入队列阻塞等待 */
-            GAsyncQueue *in_queue = pl->queues[idx];
-            GAsyncQueue *out_queue = pl->queues[idx + 1];
+            pipe_queue_t *in_queue = pl->queues[idx];
+            pipe_queue_t *out_queue = pl->queues[idx + 1];
 
-            item = (pipe_item_t *)g_async_queue_pop(in_queue);
+            item = (pipe_item_t *)pipe_queue_pop(in_queue);
             if (item == SENTINEL) {
                 /* 收到哨兵, 上游已结束 */
                 DPRINTF("[pipeline] 阶段 %d (%s) 收到结束信号\n", idx, stage->name);
                 /* 向下游传递哨兵 */
                 if (out_queue)
-                    g_async_queue_push(out_queue, SENTINEL);
+                    pipe_queue_push(out_queue, SENTINEL);
                 break;
             }
 
@@ -121,12 +175,22 @@ static void *stage_thread_func(void *arg)
                         idx, stage->name, item->filepath);
             }
 
-            g_async_queue_push(out_queue, item);
+            if (is_last) {
+                /* 最后阶段 (write): 不再向下游传递。
+                 * 释放 pipeline 持有的引用, ref_count 从 2 降为 1
+                 * (仅 g_item_table 持有), 由 pipe_search 的 LRU 逐出
+                 * 机制在内存超限时真正销毁 item。
+                 * 若不释放, item 会堆积在无人消费的末端队列且
+                 * ref_count 恒为 2 导致 LRU 逐出失效, 内存无限增长。 */
+                pipe_search_put_item(item);
+            } else {
+                pipe_queue_push(out_queue, item);
+            }
         }
 
         if (is_first) {
-            /* read 阶段: 将 item push 到下一阶段 */
-            g_async_queue_push(pl->queues[1], item);
+            /* read 阶段: 将 item push 到下一阶段 (有界队列, 满则背压阻塞) */
+            pipe_queue_push(pl->queues[1], item);
         }
     }
 
@@ -159,11 +223,10 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     memcpy(pl->stages, stages, count * sizeof(pipe_stage_t));
     pl->count = count;
 
-    /* 创建阶段间队列 */
-    pl->queues = malloc((count + 1) * sizeof(GAsyncQueue *));
+    /* 创建阶段间队列 (有界, 带背压) */
+    pl->queues = malloc((count + 1) * sizeof(pipe_queue_t *));
     for (int i = 0; i <= count; i++) {
-        pl->queues[i] = g_async_queue_new();
-        g_async_queue_ref(pl->queues[i]);
+        pl->queues[i] = pipe_queue_new();
     }
 
     return pl;
@@ -222,7 +285,7 @@ void pipeline_destroy(pipeline_t *pl)
     if (pl->queues) {
         for (int i = 0; i <= pl->count; i++) {
             if (pl->queues[i])
-                g_async_queue_unref(pl->queues[i]);
+                pipe_queue_free(pl->queues[i]);
         }
         free(pl->queues);
     }

@@ -26,10 +26,14 @@
 
 static int restore_single(const char *cmp_path, const char *output_dir)
 {
-    /* 解析 cmp 文件 */
-    cmp_data_t cmp;
+    /* 解析 cmp 文件。
+     * 零初始化保证 cmp_parse 早期失败(如文件过大/内存不足, 尚未 memset cmp)时,
+     * 下面失败分支调用 cmp_data_free 也不会误 free 野指针。 */
+    cmp_data_t cmp = {0};
     if (cmp_parse(cmp_path, &cmp) != 0) {
         fprintf(stderr, "[restore] cmp 文件解析失败: %s\n", cmp_path);
+        /* 解析中途可能已分配部分字段, 统一释放 (NULL 字段 g_free 安全) */
+        cmp_data_free(&cmp);
         return -1;
     }
 

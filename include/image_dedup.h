@@ -22,7 +22,7 @@
 #define MAX_PATH_LEN      512
 #define FEATURE_DIM       8       /* 特征向量维度 (8 字节 = 64-bit hash) */
 #define NUM_FEATURES      8       /* 每张图提取的特征个数 */
-#define PIPE_QUEUE_LIMIT  16      /* 管道间队列最大深度 */
+#define PIPE_QUEUE_LIMIT  256     /* 管道间队列最大深度 */
 
 /* 相似图匹配阈值: 与最相似 base 匹配的特征数达到该值才认为相似。
  * 低于阈值的 cur 不被差量压缩, 作为 base 原样保留。
@@ -33,7 +33,7 @@
 
 /* g_item_table 内存上限 */
 #ifndef ITEM_TABLE_MAX_MEMORY
-#define ITEM_TABLE_MAX_MEMORY  (32ULL * 1024 * 1024 * 1024)
+#define ITEM_TABLE_MAX_MEMORY  (64ULL * 1024 * 1024 * 1024)
 #endif
 
 /* 运行模式 */
@@ -95,6 +95,7 @@ typedef struct pipe_item_s pipe_item_t;
 typedef struct image_s image_t;
 typedef struct dct_coeff_s dct_coeff_t;
 typedef struct feature_s feature_t;
+typedef struct pipe_queue_s pipe_queue_t;   /* 有界异步队列 (定义于 pipeline.c, 带背压) */
 
 /* ---- Feature 函数指针 ---- */
 typedef int  (*feature_init_fn)(void);
@@ -279,7 +280,7 @@ typedef struct {
     int           count;
     const char   *input_dir;
     const char   *output_dir;
-    GAsyncQueue  **queues;
+    struct pipe_queue_s **queues;   /* 有界异步队列数组 (count+1 个, 带背压) */
     GThread      **threads;
     gboolean      error_flag;
 } pipeline_t;

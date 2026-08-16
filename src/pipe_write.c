@@ -9,6 +9,38 @@
 
 static const char *g_output_dir = NULL;
 
+/* 释放 item->diff 的所有中间数据 (含 compressed)。
+ * write 阶段结束后 diff 中间数据已完成使命, 不再需要。
+ * item 之后可能作为 base 缓存在 g_item_table 中, 提前释放可显著
+ * 降低缓存内存占用 (这些字段不计入 pipe_item_estimate_memory)。 */
+static void diff_clear_all(pipe_item_t *item)
+{
+    g_free(item->diff.y_diff);        item->diff.y_diff = NULL;
+    g_free(item->diff.cb_diff);       item->diff.cb_diff = NULL;
+    g_free(item->diff.cr_diff);       item->diff.cr_diff = NULL;
+    g_free(item->diff.kept_bitmap);   item->diff.kept_bitmap = NULL;
+    g_free(item->diff.kept_jpeg);     item->diff.kept_jpeg = NULL;
+    g_free(item->diff.y_dct_res);     item->diff.y_dct_res = NULL;
+    g_free(item->diff.cb_dct_res);    item->diff.cb_dct_res = NULL;
+    g_free(item->diff.cr_dct_res);    item->diff.cr_dct_res = NULL;
+    g_free(item->diff.commands);      item->diff.commands = NULL;
+    g_free(item->diff.unique_bitmap); item->diff.unique_bitmap = NULL;
+    g_free(item->diff.unique_jpeg);   item->diff.unique_jpeg = NULL;
+    g_free(item->diff.compressed);    item->diff.compressed = NULL;
+    item->diff.y_diff_len = 0;
+    item->diff.cb_diff_len = 0;
+    item->diff.cr_diff_len = 0;
+    item->diff.kept_bitmap_len = 0;
+    item->diff.kept_jpeg_len = 0;
+    item->diff.y_dct_res_len = 0;
+    item->diff.cb_dct_res_len = 0;
+    item->diff.cr_dct_res_len = 0;
+    item->diff.commands_len = 0;
+    item->diff.unique_bitmap_len = 0;
+    item->diff.unique_jpeg_len = 0;
+    item->diff.compressed_len = 0;
+}
+
 int pipe_write_init(void) { return 0; }
 void pipe_write_cleanup(void) { g_output_dir = NULL; }
 
@@ -23,6 +55,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         g_exp_stats.base_images++;
         DPRINTF("[pipe_write] base 图片, 跳过: %s\n",
                 get_filename_from_path(item->filepath));
+        diff_clear_all(item);
         return 0;
     }
 
@@ -64,10 +97,8 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
 
     DPRINTF("[pipe_write] 已写入: %s (%zu bytes)\n", out_path, written);
 
-    /* 释放压缩数据 */
-    g_free(item->diff.compressed);
-    item->diff.compressed = NULL;
-    item->diff.compressed_len = 0;
+    /* 释放所有 diff 中间数据 (含 compressed) */
+    diff_clear_all(item);
 
     return 0;
 }
