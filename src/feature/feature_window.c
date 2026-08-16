@@ -651,9 +651,16 @@ int feature_window_process(pipe_item_t *item)
                                          pixel_win_hash[PIXEL_WINDOW_HASH_FUNCTION].name,
                                          item->feat_x, item->feat_y);
 
-    #ifdef DEBUG_PRINTF
-    fprintf(stderr, "[feature_window] 提取完成: %s, rc=%d, feats[0]=%016llx\n",
-            item->filepath, rc, (unsigned long long)item->features[0].vector[0]);
+    #if DEBUG_PRINTF
+    {
+        /* feature_t.vector 为 8 字节小端存储 (vector[0] 是最低字节),
+         * 按与 feature_hash 一致的方式拼回完整 64-bit 特征值再打印 */
+        uint64_t f0 = 0;
+        for (int i = 0; i < FEATURE_DIM; i++)
+            f0 |= ((uint64_t)item->features[0].vector[i]) << (i * 8);
+        fprintf(stderr, "[feature_window] 提取完成: %s, rc=%d, feats[0]=%016llx\n",
+                item->filepath, rc, (unsigned long long)f0);
+    }
     #endif
 
     return rc;

@@ -42,14 +42,12 @@ typedef struct {
     uint64_t nonbase_orig;              /* 非base图原始大小之和 */
     uint64_t nonbase_output;            /* 非base图 .cmp 大小之和 */
 
-    /* (3) 总图片数量和大小 */
+    /* (3) 总图片数量 */
     uint32_t total_images;
-    uint64_t total_images_size;         /* = orig_total */
 
-    /* (4) 非base数量和大小 */
+    /* (4) 非base数量和 base 数量 */
     uint32_t nonbase_images;
     uint32_t base_images;
-    uint64_t nonbase_images_size;       /* = nonbase_orig */
 
     /* (5) 总耗时 */
     uint64_t total_elapsed_us;          /* 总耗时 (微秒) */

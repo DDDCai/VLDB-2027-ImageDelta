@@ -20,6 +20,9 @@ exp_stats_t g_exp_stats;
 /* 结果文件句柄 */
 static FILE *g_result_fp = NULL;
 
+/* 实验开始时的单调时间 (微秒), 供 finish 计算总耗时 */
+static uint64_t g_start_wall_us = 0;
+
 /* ============================================================
  *  内部辅助
  * ============================================================ */
@@ -67,6 +70,7 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
                     const char *program_path)
 {
     memset(&g_exp_stats, 0, sizeof(g_exp_stats));
+    g_start_wall_us = now_us();   /* 记录开始时间, 供 finish 计算总耗时 */
 
     /* 基本信息 */
     format_time(g_exp_stats.start_time, sizeof(g_exp_stats.start_time));
@@ -117,7 +121,8 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
 
 void exp_stats_finish(void)
 {
-    /* 计算总耗时已由调用者设置到 g_exp_stats.total_elapsed_us */
+    /* 计算总耗时 (init → finish 的单调时间差) */
+    g_exp_stats.total_elapsed_us = now_us() - g_start_wall_us;
 
     if (!g_result_fp) return;
 

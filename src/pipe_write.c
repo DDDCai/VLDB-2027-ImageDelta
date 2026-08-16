@@ -53,6 +53,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         g_exp_stats.orig_total   += item->orig_jpg_size;
         g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
         g_exp_stats.base_images++;
+        g_exp_stats.total_images++;
         DPRINTF("[pipe_write] base 图片, 跳过: %s\n",
                 get_filename_from_path(item->filepath));
         diff_clear_all(item);
@@ -93,7 +94,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
     g_exp_stats.nonbase_orig += item->orig_jpg_size;
     g_exp_stats.nonbase_output += item->diff.compressed_len;
     g_exp_stats.nonbase_images++;
-    g_exp_stats.nonbase_images_size += item->orig_jpg_size;
+    g_exp_stats.total_images++;
 
     DPRINTF("[pipe_write] 已写入: %s (%zu bytes)\n", out_path, written);
 
