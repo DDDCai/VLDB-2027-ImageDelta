@@ -47,6 +47,8 @@ for root, _dirs, fs in os.walk(b_dir):
 files.sort()
 
 scores = []
+LPIPS_THRESHOLD = 0.05  # 大于该值计为不达标
+LPIPS_EPS = 1e-6        # 小于该值计为完全一致 (0)
 
 for rel in files:
     ap = os.path.join(a_dir, rel)
@@ -62,4 +64,8 @@ for rel in files:
         print(f'  {rel:40s}  lpips_{model} = {d:.6f}')
 
 if scores:
+    above = sum(1 for d in scores if d > LPIPS_THRESHOLD)
+    zero = sum(1 for d in scores if d <= LPIPS_EPS)
     print(f'\n  均值 ({len(scores)} 文件): {sum(scores)/len(scores):.4f}')
+    print(f'  不达标 (大于 {LPIPS_THRESHOLD:.2f}): {above} 张')
+    print(f'  完全一致 (等于 0): {zero} 张')

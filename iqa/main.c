@@ -24,9 +24,9 @@ extern double iqa_psnr(const uint8_t *a, const uint8_t *b, int w, int h);
 extern double iqa_ssim(const uint8_t *a, const uint8_t *b, int w, int h);
 
 const iqa_method_t iqa_methods[] = {
-    { "psnr", iqa_psnr },   // > 40
-    { "ssim", iqa_ssim },   // > 0.95
-    /* LPIPS 用 Python 脚本: python3 iqa/lpips_torch.py <a> <b> [alex|vgg|squeeze] */   // < 0.05
+    { "psnr", iqa_psnr, 40.0, 100.0 },   // > 40; ==100 完全一致
+    { "ssim", iqa_ssim, 0.95, 1.0  },   // > 0.95; ==1.0 完全一致
+    /* LPIPS 用 Python 脚本: python3 iqa/lpips_torch.py <a> <b> [alex|vgg|squeeze] */   // < 0.05; ==0 完全一致
 };
 const int iqa_method_count = sizeof(iqa_methods) / sizeof(iqa_methods[0]);
 
@@ -177,10 +177,14 @@ int main(int argc, char **argv)
 
     /* 查找方法 */
     iqa_func_t iqa_func = NULL;
+    double threshold = 0.0;
+    double perfect_val = -1.0;   /* -1 表示无完美统计 */
     const char *unit = "";
     for (int i = 0; i < iqa_method_count; i++) {
         if (strcasecmp(iqa_methods[i].name, method_name) == 0) {
             iqa_func = iqa_methods[i].func;
+            threshold = iqa_methods[i].threshold;
+            perfect_val = iqa_methods[i].perfect;
             if (strcasecmp(method_name, "psnr") == 0)
                 unit = " dB";
             break;
@@ -212,8 +216,10 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        double   sum   = 0.0;
-        int      count = 0;
+        double   sum          = 0.0;
+        int      count        = 0;
+        int      below        = 0;   /* 低于阈值的不达标文件数 */
+        int      perfect_cnt  = 0;   /* 等于完美分值 (完全一致) 的文件数 */
         struct dirent *ent;
 
         for (;;) {
@@ -275,6 +281,11 @@ int main(int argc, char **argv)
 #endif
                 sum += score;
                 count++;
+                if (score < threshold)
+                    below++;
+                if (perfect_val >= 0.0 &&
+                    score >= perfect_val - 1e-9 && score <= perfect_val + 1e-9)
+                    perfect_cnt++;
 
                 free(po); free(pr);
             }
@@ -285,10 +296,14 @@ int main(int argc, char **argv)
 
         dir_cleanup();
 
-        if (count > 0)
+        if (count > 0) {
             printf("\n  均值 (%d 文件): %.4f%s\n", count, sum / count, unit);
-        else
+            printf("  不达标 (低于 %.2f): %d 张\n", threshold, below);
+            if (perfect_val >= 0.0)
+                printf("  完全一致 (等于 %.2f): %d 张\n", perfect_val, perfect_cnt);
+        } else {
             printf("\n  无有效比较\n");
+        }
     }
 
     return 0;

@@ -60,6 +60,7 @@ compress_adaptive_signed_quant的逻辑与compress_pixel_entropy相同，为什�
 还没验证过带偏移的DCT_SUB
 
 优化速度
+解码速度如果要提升，还可以进一步把像素和dct拆成两个pipe
 
 <!-- 给recompress和pxdedup的log打印设限 -->
 <!-- jxl似乎没必要经历decode -->
@@ -84,6 +85,6 @@ png数据集存在冗余source图
 
 多线程iqa
 
-iqa的神经网络方法也是32线程在跑的
+<!-- iqa的神经网络方法也是32线程在跑的 -->
 
 limitation：滤镜；旋转非90度倍数；缩放；渐进式编码无法文件级无损，但是是像素级无损，只是文件头里的Huffman表无法复原，其他标志都还在；
