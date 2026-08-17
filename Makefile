@@ -1,6 +1,6 @@
 CC = gcc
 JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install
-CFLAGS = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0)
+CFLAGS = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
 LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0)
 
 PROJECT_ROOT ?= $(shell pwd)
@@ -146,6 +146,9 @@ $(TARGET): $(OBJS)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 引入头文件依赖 (由 -MMD -MP 生成 .d 文件), 改头文件时自动重编译依赖源文件
+-include $(OBJS:.o=.d)
 
 # 从当前 CFLAGS 生成 clangd 配置文件 (.clangd), 使用绝对路径
 clangd:

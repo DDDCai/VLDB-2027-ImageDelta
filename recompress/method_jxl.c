@@ -13,6 +13,23 @@
 
 #include "recompress.h"
 
+static int g_jxl_effort = 7;  /* 默认 effort 7 (libjxl 默认) */
+
+int method_jxl_init(int quality)
+{
+    /* effort 合法范围 1-9 (libjxl), 越大压缩率越高但越慢 */
+    if (quality < 1) quality = 1;
+    if (quality > 9) quality = 9;
+    g_jxl_effort = quality;
+    DPRINTF("[jxl] effort=%d\n", g_jxl_effort);
+    return 0;
+}
+
+void method_jxl_fini(void)
+{
+    g_jxl_effort = 7;
+}
+
 int method_jxl_process(pipe_item_t *item)
 {
     if (!item || !item->raw_data || item->raw_size == 0)
@@ -37,7 +54,7 @@ int method_jxl_process(pipe_item_t *item)
     JxlEncoderStoreJPEGMetadata(encoder, JXL_TRUE);
     JxlEncoderFrameSettings *frame_settings =
         JxlEncoderFrameSettingsCreate(encoder, NULL);
-    JxlEncoderFrameSettingsSetOption(frame_settings, JXL_ENC_FRAME_SETTING_EFFORT, 7);
+    JxlEncoderFrameSettingsSetOption(frame_settings, JXL_ENC_FRAME_SETTING_EFFORT, g_jxl_effort);
 
     /* 直接传入原始 JPEG 字节, 在 DCT 域重压缩 */
     if (JxlEncoderAddJPEGFrame(frame_settings, item->raw_data, item->raw_size)
@@ -97,15 +114,8 @@ int method_jxl_process(pipe_item_t *item)
         item->cmp_len  = jxl_size;
     }
 
-    /* 设置输出文件名: <原名>.jxl */
-    {
-        const char *filename = strrchr(item->filepath, '/');
-        if (!filename) filename = item->filepath; else filename++;
-        snprintf(item->output_path, MAX_PATH_LEN, "%s", filename);
-        char *dot = strrchr(item->output_path, '.');
-        if (dot) *dot = '\0';
-        strncat(item->output_path, ".jxl", MAX_PATH_LEN - strlen(item->output_path) - 1);
-    }
+    /* 设置输出文件名: <原名>.jxl (保留子目录结构) */
+    set_output_path_ext(item, ".jxl");
 
     return 0;
 }

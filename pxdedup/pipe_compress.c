@@ -222,30 +222,30 @@ int pipe_compress_process(pipe_item_t *item)
     /* 替换: .cmp 数据覆盖 kept_jpeg */
     g_free(kept_jpeg);
 
-    /* 构造基础文件名 */
-    const char *fname = strrchr(item->filepath, '/');
-    if (fname) fname++; else fname = item->filepath;
-    char base_name[MAX_PATH_LEN];
-    strncpy(base_name, fname, MAX_PATH_LEN - 1);
-    base_name[MAX_PATH_LEN - 1] = '\0';
-    char *dot = strrchr(base_name, '.');
-    if (dot) *dot = '\0';
+    /* 构造基础路径: 保留子目录结构 (rel_path 去扩展名) */
+    {
+        const char *base = (item->rel_path[0] != '\0') ? item->rel_path : item->filepath;
+        size_t blen = strlen(base);
+        const char *dot = strrchr(base, '.');
+        if (dot) blen = (size_t)(dot - base);
+        if (blen > MAX_PATH_LEN - 5) blen = MAX_PATH_LEN - 5;
+        memcpy(item->output_path, base, blen);
 
-    /* .cmp 不比原始 JPEG 小时, 放弃 cmp 直接保留原 JPEG */
-    if (cmp_total >= item->orig_size) {
-        g_free(cmp_buf);
-        item->cmp_data = NULL;
-        item->cmp_len  = 0;
-        snprintf(item->output_path, MAX_PATH_LEN, "%s.jpg", base_name);
-
-        DPRINTF("[pipe_compress] cmp >= 原图, 保留原 JPEG: %s → %s\n",
-               item->filepath, item->output_path);
-    } else {
-        item->cmp_data = cmp_buf;
-        item->cmp_len  = cmp_total;
-        snprintf(item->output_path, MAX_PATH_LEN, "%s.cmp", base_name);
-        DPRINTF("[pipe_compress] 压缩完成: %s → %s (%zu bytes)\n",
-               item->filepath, item->output_path, cmp_total);
+        /* .cmp 不比原始 JPEG 小时, 放弃 cmp 直接保留原 JPEG */
+        if (cmp_total >= item->orig_size) {
+            g_free(cmp_buf);
+            item->cmp_data = NULL;
+            item->cmp_len  = 0;
+            memcpy(item->output_path + blen, ".jpg", 5);  /* 含 '\0' */
+            DPRINTF("[pipe_compress] cmp >= 原图, 保留原 JPEG: %s → %s\n",
+                   item->filepath, item->output_path);
+        } else {
+            item->cmp_data = cmp_buf;
+            item->cmp_len  = cmp_total;
+            memcpy(item->output_path + blen, ".cmp", 5);  /* 含 '\0' */
+            DPRINTF("[pipe_compress] 压缩完成: %s → %s (%zu bytes)\n",
+                   item->filepath, item->output_path, cmp_total);
+        }
     }
 
     return 0;

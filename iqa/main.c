@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <jpeglib.h>
 
 #include "iqa.h"
@@ -95,6 +96,72 @@ static int has_ext(const char *name, const char *ext)
     return nl > el && strcasecmp(name + nl - el, ext) == 0;
 }
 
+/* ============================================================
+ *  目录栈递归遍历辅助 (仿 pipe_read / restore)
+ * ============================================================ */
+#define IQA_STACK_INIT_CAP   1024
+#define IQA_STACK_GROW_STEP  1024
+static DIR   *g_dir       = NULL;
+static char   g_cur_dir[1024];
+static char **g_stack     = NULL;
+static int    g_stack_cap = 0;
+static int    g_stack_top = -1;
+
+static void dir_push(const char *path)
+{
+    if (g_stack_top + 1 >= g_stack_cap) {
+        int new_cap = g_stack_cap + IQA_STACK_GROW_STEP;
+        char **ns = realloc(g_stack, (size_t)new_cap * sizeof(char *));
+        if (!ns) {
+            fprintf(stderr, "[iqa] 目录栈扩容失败, 忽略: %s\n", path);
+            return;
+        }
+        g_stack = ns;
+        g_stack_cap = new_cap;
+    }
+    g_stack[++g_stack_top] = strdup(path);
+    if (!g_stack[g_stack_top]) {
+        fprintf(stderr, "[iqa] 目录路径分配失败, 忽略: %s\n", path);
+        g_stack_top--;
+    }
+}
+
+static int dir_pop(char *out, size_t out_size)
+{
+    if (g_stack_top < 0) return -1;
+    char *p = g_stack[g_stack_top];
+    g_stack_top--;
+    if (p) {
+        strncpy(out, p, out_size - 1);
+        out[out_size - 1] = '\0';
+        free(p);
+        return 0;
+    }
+    return -1;
+}
+
+static int dir_open_next(void)
+{
+    char next[1024];
+    if (g_dir) { closedir(g_dir); g_dir = NULL; }
+    if (dir_pop(next, sizeof(next)) != 0) return -1;
+    g_dir = opendir(next);
+    if (!g_dir) { perror("[iqa] opendir 失败"); return -1; }
+    strncpy(g_cur_dir, next, sizeof(g_cur_dir) - 1);
+    g_cur_dir[sizeof(g_cur_dir) - 1] = '\0';
+    return 0;
+}
+
+static void dir_cleanup(void)
+{
+    if (g_dir) { closedir(g_dir); g_dir = NULL; }
+    for (int i = 0; i <= g_stack_top; i++) { free(g_stack[i]); g_stack[i] = NULL; }
+    free(g_stack);
+    g_stack = NULL;
+    g_stack_top = -1;
+    g_stack_cap = 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -127,61 +194,102 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* 遍历 restore_dir */
-    DIR *dir = opendir(restore_dir);
-    if (!dir) {
-        fprintf(stderr, "[iqa] 无法打开 restore 目录: %s\n", restore_dir);
-        return 1;
-    }
+    /* 递归遍历 restore_dir, 参考图按相同子目录路径在 orig_dir 下查找 */
+    {
+        size_t restore_len = strlen(restore_dir);
 
-    double   sum   = 0.0;
-    int      count = 0;
-    struct dirent *ent;
-
-    while ((ent = readdir(dir)) != NULL) {
-        if (!has_ext(ent->d_name, ".jpg") && !has_ext(ent->d_name, ".jpeg"))
-            continue;
-
-        char orig_path[1024], restore_path[1024];
-        snprintf(orig_path,    sizeof(orig_path),    "%s/%s", orig_dir,    ent->d_name);
-        snprintf(restore_path, sizeof(restore_path), "%s/%s", restore_dir, ent->d_name);
-
-        int wo, ho, wr, hr;
-        uint8_t *po = NULL, *pr = NULL;
-        size_t no, nr;
-
-        if (read_jpeg_gray(orig_path, &wo, &ho, &po, &no) != 0) {
-            fprintf(stderr, "[iqa] 跳过 (原始图解码失败): %s\n", ent->d_name);
-            continue;
+        g_stack_top = -1;
+        g_stack_cap = IQA_STACK_INIT_CAP;
+        g_stack = malloc((size_t)g_stack_cap * sizeof(char *));
+        if (!g_stack) {
+            fprintf(stderr, "[iqa] 目录栈初始化失败\n");
+            return 1;
         }
-        if (read_jpeg_gray(restore_path, &wr, &hr, &pr, &nr) != 0) {
-            fprintf(stderr, "[iqa] 跳过 (恢复图解码失败): %s\n", ent->d_name);
-            free(po);
-            continue;
+        dir_push(restore_dir);
+        if (dir_open_next() != 0) {
+            fprintf(stderr, "[iqa] 无法打开 restore 目录: %s\n", restore_dir);
+            dir_cleanup();
+            return 1;
         }
 
-        if (wo != wr || ho != hr) {
-            fprintf(stderr, "[iqa] 尺寸不匹配, 跳过: %s (%dx%d vs %dx%d)\n",
-                    ent->d_name, wo, ho, wr, hr);
-            free(po); free(pr);
-            continue;
-        }
+        double   sum   = 0.0;
+        int      count = 0;
+        struct dirent *ent;
 
-        double score = iqa_func(po, pr, wo, ho);
+        for (;;) {
+            while ((ent = readdir(g_dir)) != NULL) {
+                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+                    continue;
+
+                char full_path[2048];
+                snprintf(full_path, sizeof(full_path), "%s/%s", g_cur_dir, ent->d_name);
+
+                struct stat st;
+                if (stat(full_path, &st) != 0)
+                    continue;
+
+                if (S_ISDIR(st.st_mode)) {
+                    dir_push(full_path);
+                    continue;
+                }
+
+                if (!S_ISREG(st.st_mode) ||
+                    (!has_ext(ent->d_name, ".jpg") && !has_ext(ent->d_name, ".jpeg")))
+                    continue;
+
+                /* 计算相对 restore_dir 的路径 (含子目录) */
+                const char *rel = full_path;
+                if (strncmp(rel, restore_dir, restore_len) == 0) {
+                    rel += restore_len;
+                    while (*rel == '/') rel++;
+                }
+
+                /* 参考图按相同子目录路径在 orig_dir 下查找 */
+                char orig_path[2048];
+                snprintf(orig_path, sizeof(orig_path), "%s/%s", orig_dir, rel);
+
+                int wo, ho, wr, hr;
+                uint8_t *po = NULL, *pr = NULL;
+                size_t no, nr;
+
+                if (read_jpeg_gray(orig_path, &wo, &ho, &po, &no) != 0) {
+                    fprintf(stderr, "[iqa] 跳过 (原始图缺失或解码失败): %s\n", rel);
+                    continue;
+                }
+                if (read_jpeg_gray(full_path, &wr, &hr, &pr, &nr) != 0) {
+                    fprintf(stderr, "[iqa] 跳过 (恢复图解码失败): %s\n", rel);
+                    free(po);
+                    continue;
+                }
+
+                if (wo != wr || ho != hr) {
+                    fprintf(stderr, "[iqa] 尺寸不匹配, 跳过: %s (%dx%d vs %dx%d)\n",
+                            rel, wo, ho, wr, hr);
+                    free(po); free(pr);
+                    continue;
+                }
+
+                double score = iqa_func(po, pr, wo, ho);
 #ifdef IQA_DEBUG_PER_IMAGE
-        printf("  %-40s  %s = %.4f%s\n", ent->d_name, method_name, score, unit);
+                printf("  %-40s  %s = %.4f%s\n", rel, method_name, score, unit);
 #endif
-        sum += score;
-        count++;
+                sum += score;
+                count++;
 
-        free(po); free(pr);
+                free(po); free(pr);
+            }
+
+            if (dir_open_next() != 0)
+                break;
+        }
+
+        dir_cleanup();
+
+        if (count > 0)
+            printf("\n  均值 (%d 文件): %.4f%s\n", count, sum / count, unit);
+        else
+            printf("\n  无有效比较\n");
     }
-    closedir(dir);
-
-    if (count > 0)
-        printf("\n  均值 (%d 文件): %.4f%s\n", count, sum / count, unit);
-    else
-        printf("\n  无有效比较\n");
 
     return 0;
 }

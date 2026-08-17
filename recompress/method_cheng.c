@@ -276,14 +276,8 @@ int method_cheng_process(pipe_item_t *item)
             100.0 * (double)item->cmp_len / (double)item->orig_size, jpeg_q);
 
 set_output_path:
-    {
-        const char *filename = strrchr(item->filepath, '/');
-        if (!filename) filename = item->filepath; else filename++;
-        snprintf(item->output_path, MAX_PATH_LEN, "%s", filename);
-        char *dot = strrchr(item->output_path, '.');
-        if (dot) *dot = '\0';
-        strncat(item->output_path, ".cheng", MAX_PATH_LEN - strlen(item->output_path) - 1);
-    }
+    /* 输出文件名: <原名>.cheng (保留子目录结构) */
+    set_output_path_ext(item, ".cheng");
 
     return 0;
 }

@@ -31,6 +31,17 @@ int pipe_write_process(pipe_item_t *item)
     char out_path[MAX_PATH_LEN];
     snprintf(out_path, sizeof(out_path), "%s/%s", odir, item->output_path);
 
+    /* 创建输出文件的父目录 (output_path 可能含子目录结构) */
+    {
+        char dir[MAX_PATH_LEN];
+        snprintf(dir, sizeof(dir), "%s", out_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
+
     if (!item->cmp_data || item->cmp_len == 0) {
         /* 压缩放弃, 直接复制原始 JPEG */
         FILE *src = fopen(item->filepath, "rb");

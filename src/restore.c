@@ -24,7 +24,7 @@
  *  恢复单个 .cmp 文件
  * ============================================================ */
 
-static int restore_single(const char *cmp_path, const char *output_dir)
+static int restore_single(const char *cmp_path, const char *rel_path, const char *output_dir)
 {
     /* 解析 cmp 文件。
      * 零初始化保证 cmp_parse 早期失败(如文件过大/内存不足, 尚未 memset cmp)时,
@@ -76,16 +76,31 @@ static int restore_single(const char *cmp_path, const char *output_dir)
         }
     }
 
-    /* 输出文件名 */
-    const char *cmp_filename = get_filename_from_path(cmp_path);
-    char jpg_name[MAX_PATH_LEN];
-    strncpy(jpg_name, cmp_filename, MAX_PATH_LEN - 1);
-    jpg_name[MAX_PATH_LEN - 1] = '\0';
-    char *dot = strrchr(jpg_name, '.');
-    if (dot && strcasecmp(dot, ".cmp") == 0) *dot = '\0';
+    /* 输出路径: 保留子目录结构, 扩展名 .cmp → .jpg */
+    char rel_jpg[MAX_PATH_LEN];
+    {
+        size_t rlen = strlen(rel_path);
+        const char *dot = strrchr(rel_path, '.');
+        if (dot && strcasecmp(dot, ".cmp") == 0)
+            rlen = (size_t)(dot - rel_path);
+        if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+        memcpy(rel_jpg, rel_path, rlen);
+        memcpy(rel_jpg + rlen, ".jpg", 5);  /* 含 '\0' */
+    }
 
     char output_path[MAX_PATH_LEN * 2];
-    snprintf(output_path, sizeof(output_path), "%s/%s", output_dir, jpg_name);
+    snprintf(output_path, sizeof(output_path), "%s/%s", output_dir, rel_jpg);
+
+    /* 创建输出文件的父目录 (output_path 可能含子目录结构) */
+    {
+        char dir[MAX_PATH_LEN * 2];
+        snprintf(dir, sizeof(dir), "%s", output_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
 
     int ret = -1;
 
@@ -237,9 +252,17 @@ int restore_run(const char *input_dir, const char *output_dir)
             if (!S_ISREG(st.st_mode) || !is_cmp_file(entry->d_name))
                 continue;
 
+            /* 计算相对 input_dir 的路径 (保留子目录结构, 供输出路径使用) */
+            const char *rel = full_path;
+            size_t input_len = strlen(input_dir);
+            if (strncmp(rel, input_dir, input_len) == 0) {
+                rel += input_len;
+                while (*rel == '/') rel++;
+            }
+
             DPRINTF("[restore] 处理: %s\n", full_path);
 
-            if (restore_single(full_path, output_dir) != 0) {
+            if (restore_single(full_path, rel, output_dir) != 0) {
                 fprintf(stderr, "[restore] 恢复失败: %s\n", full_path);
                 errors++;
             } else {

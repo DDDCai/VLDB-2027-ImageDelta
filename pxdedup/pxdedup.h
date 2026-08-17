@@ -67,6 +67,7 @@ typedef struct {
 /* 流水线传递的条目 */
 typedef struct pipe_item_s {
     char     filepath[MAX_PATH_LEN];
+    char     rel_path[MAX_PATH_LEN];   /* 相对 input_dir 的路径 (含子目录+文件名), 供保留目录结构 */
 
     /* pipe_read 产出 */
     uint8_t *raw_data;

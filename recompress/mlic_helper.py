@@ -32,6 +32,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# ---- CPU 线程数: 固定值, 严禁变更 ----
+# 关键: MLIC++ 的压缩与解压必须在「完全相同」的线程数下运行。
+# 不同线程数会使卷积浮点 reduce 顺序不同, 导致熵编码的 cdf 索引错位,
+# 进而符号解码错误 → 级联放大 → NaN → 恢复出纯黑图。
+# 因此这里【硬编码固定值】, 绝不可改成自动探测或环境变量覆盖!
+torch.set_num_threads(8)
+
 # ---- CPU 兼容: 禁用 cuda.synchronize (模型 compress/decompress 内部调用) ----
 if not torch.cuda.is_available():
     torch.cuda.synchronize = lambda: None

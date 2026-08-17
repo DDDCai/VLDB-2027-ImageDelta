@@ -6,8 +6,8 @@
 #   ./run_recompress.sh -m <方法名> [-i <输入目录>] [-q <质量>]
 #
 # 可用方法:
-#   naive          - JPEG Q 估计 + Q-5 重压缩
-#   jxl            - JPEG XL 无损压缩
+#   naive          - JPEG Q 估计 + Q-5 重压缩 (可以通过 -q 指定质量下降量)
+#   jxl            - JPEG XL 无损压缩 (需 -q 指定effort 1-9)
 #   jxl_restore    - JPEG XL 恢复为 JPEG
 #   cheng          - Cheng2020 AI 压缩 (需 -q 指定模型质量 1-6)
 #   cheng_restore  - Cheng2020 恢复为 JPEG (-q 可省略，自动检测)
@@ -29,27 +29,26 @@ MAKE_DIR="${RECOMPRESS_DIR}"
 
 INPUT_DIR="test/input"
 METHOD=""
-QUALITY=6
-DO_RESTORE_VERIFY=false
-RESTORE_INPUT_DIR=""   # 用于 restore 方法的原始输入 (做 MD5 比对)
+QUALITY=""            # 空表示未指定, 由下方按方法赋予默认值
+QUALITY_SET=0
+
 
 usage() {
-    echo "用法: $0 -m <方法> [-i <输入目录>] [-o <输出目录>] [-q <质量>] [-r <原始目录>] [-h]"
+    echo "用法: $0 -m <方法> [-i <输入目录>] [-o <输出目录>] [-q <质量>] [-h]"
     echo ""
     echo "选项:"
     echo "  -m <方法>     压缩/恢复方法 (必选)"
     echo "  -i <目录>     输入目录 (默认: test/input)"
     echo "  -o <目录>     输出目录 (默认: recompress/test/out_<方法>)"
-    echo "  -q <质量>     compress: 模型质量 (1-6, 默认:6) | restore: 0=自动 (从文件检测) | naive: 质量下降量 (默认:5)"
-    echo "  -r <目录>     原始图片目录 (仅 restore 方法做一致性验证用)"
+    echo "  -q <质量>     cheng/mlic: 模型质量 (1-6, 默认:6) | jxl: effort (1-9, 默认:7) | naive: 质量下降量 (默认:5) | restore: 0=自动检测"
     echo "  -h            帮助"
     echo ""
     echo "示例:"
     echo "  $0 -m naive -i test/input"
     echo "  $0 -m cheng -q 1 -i test/input -o recompress/test/out_cheng_q1"
-    echo "  $0 -m cheng_restore -i recompress/test/out_cheng -r test/input   # 自动检测"
+    echo "  $0 -m cheng_restore -i recompress/test/out_cheng   # 自动检测"
     echo "  $0 -m mlic -q 3 -i test/input"
-    echo "  $0 -m mlic_restore -i test/output/mlic_3 -r test/input           # 自动检测"
+    echo "  $0 -m mlic_restore -i test/output/mlic_3           # 自动检测"
     echo ""
     echo "可用方法:"
     echo "  naive          JPEG Q 估计 + Q-5 重压缩"
@@ -62,13 +61,12 @@ usage() {
     exit 0
 }
 
-while getopts "m:i:q:o:r:h" opt; do
+while getopts "m:i:q:o:h" opt; do
     case $opt in
         m) METHOD="$OPTARG" ;;
         i) INPUT_DIR="$OPTARG" ;;
-        q) QUALITY="$OPTARG" ;;
+        q) QUALITY="$OPTARG"; QUALITY_SET=1 ;;
         o) OUTPUT_DIR="$OPTARG" ;;
-        r) RESTORE_INPUT_DIR="$OPTARG"; DO_RESTORE_VERIFY=true ;;
         h) usage ;;
         *) usage ;;
     esac
@@ -79,33 +77,43 @@ if [ -z "${METHOD}" ]; then
     usage
 fi
 
-if [ -z "${QUALITY}" ]; then
-    if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "mlic" ]; then
-        QUALITY=6
-    fi
-    if [ "${METHOD}" = "naive" ]; then
-        QUALITY=5
-    fi
-    # restore 方法: 未指定 -q 则自动检测
-    if [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "mlic_restore" ]; then
-        QUALITY=0
-    fi
+# 未指定 -q 时, 按方法赋予默认值
+if [ "${QUALITY_SET}" = 0 ]; then
+    case "${METHOD}" in
+        naive)          QUALITY=5 ;;   # 质量下降量
+        jxl)            QUALITY=7 ;;   # effort (libjxl 默认)
+        cheng|mlic)     QUALITY=6 ;;   # 模型质量等级
+        cheng_restore|mlic_restore) QUALITY=0 ;;  # 自动检测
+    esac
 fi
 
 # 验证 quality
-if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "mlic" ]; then
-    if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 1 ] || [ "${QUALITY}" -gt 6 ]; then
-        echo "错误: 质量等级必须在 1-6 之间"
-        exit 1
-    fi
-fi
-# restore 方法: quality 可为 0 (自动) 或 1-6
-if [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "mlic_restore" ]; then
-    if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 0 ] || [ "${QUALITY}" -gt 6 ]; then
-        echo "错误: 质量等级必须在 0 (自动) 或 1-6 之间"
-        exit 1
-    fi
-fi
+case "${METHOD}" in
+    cheng|mlic)
+        if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 1 ] || [ "${QUALITY}" -gt 6 ]; then
+            echo "错误: 模型质量等级必须在 1-6 之间"
+            exit 1
+        fi
+        ;;
+    cheng_restore|mlic_restore)
+        if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 0 ] || [ "${QUALITY}" -gt 6 ]; then
+            echo "错误: 质量等级必须在 0 (自动) 或 1-6 之间"
+            exit 1
+        fi
+        ;;
+    jxl)
+        if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 1 ] || [ "${QUALITY}" -gt 9 ]; then
+            echo "错误: jxl effort 必须在 1-9 之间"
+            exit 1
+        fi
+        ;;
+    naive)
+        if ! [[ "${QUALITY}" =~ ^[0-9]+$ ]] || [ "${QUALITY}" -lt 1 ]; then
+            echo "错误: naive 质量下降量必须是正整数"
+            exit 1
+        fi
+        ;;
+esac
 
 cd "${SCRIPT_DIR}"
 
@@ -128,8 +136,8 @@ if [ ! -d "${INPUT_DIR}" ]; then
     exit 1
 fi
 
-# ---- 统计输入 ----
-IMG_COUNT=$(find "${INPUT_DIR}" -maxdepth 1 -type f 2>/dev/null | wc -l)
+# ---- 统计输入 (递归遍历所有子目录) ----
+IMG_COUNT=$(find "${INPUT_DIR}" -type f 2>/dev/null | wc -l)
 INPUT_BYTES=$(du -sb "${INPUT_DIR}" 2>/dev/null | awk '{print $1}')
 INPUT_MB=$(awk "BEGIN {printf \"%.2f\", ${INPUT_BYTES} / 1048576}")
 
@@ -161,9 +169,11 @@ START_NS=$(date +%s%N)
 
 # 构建参数
 ARGS=(-m "${METHOD}" -i "${INPUT_DIR}" -o "${OUTPUT_DIR}")
-if [ "${METHOD}" = "cheng" ] || [ "${METHOD}" = "cheng_restore" ] || [ "${METHOD}" = "mlic" ] || [ "${METHOD}" = "mlic_restore" ] || [ "${METHOD}" = "naive" ]; then
-    ARGS+=(-q "${QUALITY}")
-fi
+case "${METHOD}" in
+    cheng|cheng_restore|mlic|mlic_restore|naive|jxl)
+        ARGS+=(-q "${QUALITY}")
+        ;;
+esac
 
 "${BIN}" "${ARGS[@]}" > "${OUTPUT_DIR}/run.log" 2>&1 || {
     echo "      执行失败! 日志: ${OUTPUT_DIR}/run.log"
@@ -175,8 +185,8 @@ fi
 END_NS=$(date +%s%N)
 ELAPSED_MS=$(( (END_NS - START_NS) / 1000000 ))
 
-# ---- 统计输出 ----
-OUT_COUNT=$(find "${OUTPUT_DIR}" -maxdepth 1 -type f 2>/dev/null | wc -l)
+# ---- 统计输出 (递归遍历所有子目录) ----
+OUT_COUNT=$(find "${OUTPUT_DIR}" -type f 2>/dev/null | wc -l)
 OUT_BYTES=$(du -sb "${OUTPUT_DIR}" 2>/dev/null | awk '{print $1}')
 OUT_MB=$(awk "BEGIN {printf \"%.2f\", ${OUT_BYTES} / 1048576}")
 if [ "${INPUT_BYTES}" -gt 0 ]; then
@@ -197,46 +207,6 @@ echo    "  ├──────────────────────
 printf  "  │ 输出文件数:  %-5d                                       │\n" "${OUT_COUNT}"
 printf  "  │ 输出总大小:  %-8s MB  (压缩率: %s%%)                     │\n" "${OUT_MB}" "${OUT_RATIO}"
 printf  "  │ 耗时:        %-6d ms                                    │\n" "${ELAPSED_MS}"
-echo    "  ├──────────────────────────────────────────────────────────┤"
-
-# restore 方法额外做一致性验证
-if [ "${DO_RESTORE_VERIFY}" = true ] && [ -d "${RESTORE_INPUT_DIR}" ]; then
-    MISMATCH=0
-    TOTAL=0
-    for f in "${RESTORE_INPUT_DIR}"/*; do
-        [ -f "$f" ] || continue
-        base=$(basename "$f")
-        name_noext="${base%.*}"
-        # 尝试找 .jpg 输出
-        found=""
-        for ext in jpg jpeg; do
-            if [ -f "${OUTPUT_DIR}/${name_noext}.${ext}" ]; then
-                found="${OUTPUT_DIR}/${name_noext}.${ext}"
-                break
-            fi
-        done
-        # 也尝试搜索输出目录中的所有 jpg
-        if [ -z "$found" ]; then
-            for out_f in "${OUTPUT_DIR}"/*.jpg; do
-                [ -f "$out_f" ] || continue
-                out_base=$(basename "$out_f" .jpg)
-                if [ "${name_noext}" = "${out_base}" ]; then
-                    found="$out_f"
-                    break
-                fi
-            done
-        fi
-        if [ -n "$found" ] && [ -f "$found" ]; then
-            TOTAL=$((TOTAL + 1))
-            if ! cmp -s "$f" "$found"; then
-                MISMATCH=$((MISMATCH + 1))
-            fi
-        fi
-    done
-    echo "  ├──────────────────────────────────────────────────────────┤"
-    printf  "  │ 一致性检查:   %-5d 一致 / %-5d 不一致                   │\n" "$((TOTAL - MISMATCH))" "${MISMATCH}"
-fi
-
 echo    "  └──────────────────────────────────────────────────────────┘"
 echo ""
 echo "  日志:   ${OUTPUT_DIR}/run.log"

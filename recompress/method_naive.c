@@ -141,16 +141,8 @@ int method_naive_process(pipe_item_t *item)
     image_destroy(img);
 
 set_output_path:
-    /* 设置输出文件名: <原名>.jpg */
-    {
-        const char *filename = strrchr(item->filepath, '/');
-        if (!filename) filename = item->filepath; else filename++;
-        snprintf(item->output_path, MAX_PATH_LEN, "%s", filename);
-        /* 确保扩展名是 .jpg */
-        char *dot = strrchr(item->output_path, '.');
-        if (dot) *dot = '\0';
-        strncat(item->output_path, ".jpg", MAX_PATH_LEN - strlen(item->output_path) - 1);
-    }
+    /* 设置输出文件名: <原名>.jpg (保留子目录结构) */
+    set_output_path_ext(item, ".jpg");
 
     return 0;
 }

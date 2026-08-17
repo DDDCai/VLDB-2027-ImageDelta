@@ -121,8 +121,16 @@ void finalize_compress(pipe_item_t *item, uint8_t *combined, size_t total_len,
     item->diff.compressed     = combined;
     item->diff.compressed_len = total_len;
 
-    /* 设置输出路径 */
-    snprintf(item->output_path, MAX_PATH_LEN, "%s.cmp", filename);
+    /* 设置输出路径: 保留原始输入目录的子目录结构 (rel_path = "subdir/xxx.jpg" → "subdir/xxx.cmp") */
+    {
+        const char *base = (item->rel_path[0] != '\0') ? item->rel_path : filename;
+        size_t blen = strlen(base);
+        const char *dot = strrchr(base, '.');
+        if (dot) blen = (size_t)(dot - base);
+        if (blen > MAX_PATH_LEN - 5) blen = MAX_PATH_LEN - 5;
+        memcpy(item->output_path, base, blen);
+        memcpy(item->output_path + blen, ".cmp", 5);  /* 含 '\0' */
+    }
 
     /* 累积各部分大小统计 */
     exp_stats_section_add(

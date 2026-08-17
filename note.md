@@ -59,6 +59,11 @@ compress_adaptive_signed_quant的逻辑与compress_pixel_entropy相同，为什�
 <!-- 无法使用JPEG压缩DCT差量 -->
 还没验证过带偏移的DCT_SUB
 
+优化速度
+
+给recompress和pxdedup的log打印设限
+jxl似乎没必要经历decode
+
 kept_bmp是不是也要压缩？
 
 现在的signed-diff方法里：entropy默认统计每个子图的分布然后计算每个子图的熵值。但实际上某些那些已经确定存在|diff|>127的子图一定会保留，所以没必要计算它们的熵值。或者说，更大范围上来讲，应该根据传入的kept_bitmap来跳过那些已经被标记为1的子图。
@@ -78,5 +83,7 @@ BD-Rate是什么
 png数据集存在冗余source图
 
 多线程iqa
+
+iqa的神经网络方法也是32线程在跑的
 
 limitation：滤镜；旋转非90度倍数；缩放；渐进式编码无法文件级无损，但是是像素级无损，只是文件头里的Huffman表无法复原，其他标志都还在；

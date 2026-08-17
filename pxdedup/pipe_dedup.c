@@ -71,17 +71,17 @@ int pipe_dedup_process(pipe_item_t *item)
 
     image_t *img = item->image;
 
-    /* 从 filepath 提取文件名 (用于 cmp 名称) */
-    const char *fname = strrchr(item->filepath, '/');
-    if (fname) fname++; else fname = item->filepath;
-
-    /* 构造 cmp 文件名: 将 .jpg/.jpeg 替换为 .cmp */
+    /* 构造 cmp 名称: 保留子目录结构 (rel_path 去扩展名 + .cmp) */
     char cmp_name[MAX_PATH_LEN];
-    strncpy(cmp_name, fname, MAX_PATH_LEN - 1);
-    cmp_name[MAX_PATH_LEN - 1] = '\0';
-    char *dot = strrchr(cmp_name, '.');
-    if (dot) *dot = '\0';
-    strncat(cmp_name, ".cmp", MAX_PATH_LEN - strlen(cmp_name) - 1);
+    {
+        const char *base = (item->rel_path[0] != '\0') ? item->rel_path : item->filepath;
+        size_t blen = strlen(base);
+        const char *dot = strrchr(base, '.');
+        if (dot) blen = (size_t)(dot - base);
+        if (blen > MAX_PATH_LEN - 5) blen = MAX_PATH_LEN - 5;
+        memcpy(cmp_name, base, blen);
+        memcpy(cmp_name + blen, ".cmp", 5);  /* 含 '\0' */
+    }
 
     /* Y 路去重 */
     dedup_component(cmp_name, COMPONENT_Y,

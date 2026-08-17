@@ -9,7 +9,7 @@ static int                        g_quality = 6;
 /* 方法注册表: 新增方法只需在这里加一项即可 */
 static const recompress_method_t g_methods[] = {
     { "naive",          method_naive_init,           method_naive_fini,           method_naive_process          },
-    { "jxl",            NULL,                        NULL,                        method_jxl_process            },
+    { "jxl",            method_jxl_init,             method_jxl_fini,             method_jxl_process            },
     { "jxl_restore",    NULL,                        NULL,                        method_jxl_restore_process    },
     { "cheng",          method_cheng_init,           method_cheng_fini,           method_cheng_process          },
     { "cheng_restore",  method_cheng_restore_init,   method_cheng_restore_fini,   method_cheng_restore_process  },

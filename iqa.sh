@@ -135,8 +135,8 @@ case "${METHOD}" in
         ;;
 esac
 
-# ---- 统计输入 ----
-IMG_COUNT=$(find "${INPUT_DIR}" -maxdepth 1 \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)
+# ---- 统计输入 (递归遍历所有子目录) ----
+IMG_COUNT=$(find "${INPUT_DIR}" \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)
 
 echo ""
 echo "============================================================"
@@ -170,28 +170,29 @@ case "${METHOD}" in
         diff_count=0
         missing=0
 
-        for f in "${INPUT_DIR}"/*.jpg "${INPUT_DIR}"/*.jpeg; do
+        # 递归遍历 INPUT_DIR, 参考图按相同子目录路径在 ORIG_DIR 下查找
+        while IFS= read -r f; do
             [ -f "$f" ] || continue
-            base=$(basename "$f")
-            orig="${ORIG_DIR}/${base}"
+            rel="${f#"${INPUT_DIR}"/}"
+            orig="${ORIG_DIR}/${rel}"
             total=$((total + 1))
 
             if [ ! -f "${orig}" ]; then
                 if [ "${VERBOSE}" = 1 ]; then
-                    echo "  [跳过] ${base} (原图缺失)"
+                    echo "  [跳过] ${rel} (原图缺失)"
                 fi
                 missing=$((missing + 1))
                 continue
             fi
 
             if diff -q "$f" "$orig" > /dev/null 2>&1; then
-                [ "${VERBOSE}" = 1 ] && echo "  ${base}: 相同"
+                [ "${VERBOSE}" = 1 ] && echo "  ${rel}: 相同"
                 same=$((same + 1))
             else
-                [ "${VERBOSE}" = 1 ] && echo "  ${base}: 不同"
+                [ "${VERBOSE}" = 1 ] && echo "  ${rel}: 不同"
                 diff_count=$((diff_count + 1))
             fi
-        done
+        done < <(find "${INPUT_DIR}" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | sort)
 
         echo ""
         echo "  汇总: ${total} 文件, ${same} 相同, ${diff_count} 不同, ${missing} 跳过"

@@ -154,6 +154,15 @@ int pipe_read_process(pipe_item_t *item)
                 strncpy(item->filepath, full_path, MAX_PATH_LEN - 1);
                 item->filepath[MAX_PATH_LEN - 1] = '\0';
 
+                /* 计算相对 input_dir 的路径 (保留子目录结构, 供输出路径使用) */
+                size_t input_len = strlen(g_input_dir);
+                const char *rel = item->filepath;
+                if (strncmp(rel, g_input_dir, input_len) == 0) {
+                    rel += input_len;
+                    while (*rel == '/') rel++;
+                }
+                snprintf(item->rel_path, MAX_PATH_LEN, "%s", rel);
+
                 /* 读取整个文件到内存 */
                 FILE *fp = fopen(item->filepath, "rb");
                 if (!fp) {

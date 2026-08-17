@@ -431,18 +431,24 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
         }
     }
 
-    /* ---- 重新压缩为 JPG (用 jpeg_head) ---- */
+    /* ---- 重新压缩为 JPG (用 jpeg_head) ----
+     * 保留子目录结构: cmp_path 是相对 input_dir 的路径, 去扩展名 + .jpg */
     char out_path[MAX_PATH_LEN];
     {
-        /* 输出用 basename, 避免递归遍历时相对路径把文件写进不存在的子目录 */
-        const char *b = strrchr(cmp_path, '/');
-        if (b) b++; else b = cmp_path;
-        char base_name[MAX_PATH_LEN];
-        strncpy(base_name, b, MAX_PATH_LEN - 1);
-        base_name[MAX_PATH_LEN - 1] = '\0';
-        char *dot = strrchr(base_name, '.');
-        if (dot) *dot = '\0';
-        snprintf(out_path, sizeof(out_path), "%s/%s.jpg", output_dir, base_name);
+        char rel_jpg[MAX_PATH_LEN];
+        size_t rlen = strlen(cmp_path);
+        const char *dot = strrchr(cmp_path, '.');
+        if (dot) rlen = (size_t)(dot - cmp_path);
+        if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+        memcpy(rel_jpg, cmp_path, rlen);
+        memcpy(rel_jpg + rlen, ".jpg", 5);  /* 含 '\0' */
+        snprintf(out_path, sizeof(out_path), "%s/%s", output_dir, rel_jpg);
+
+        /* 创建输出文件的父目录 */
+        char dir[MAX_PATH_LEN];
+        snprintf(dir, sizeof(dir), "%s", out_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) { *slash = '\0'; ensure_dir_exists(dir); }
     }
 
     /* 编码像素为 JPEG (jpeg_head替换格式) */

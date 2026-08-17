@@ -14,6 +14,10 @@ import torch
 from PIL import Image
 from torchvision import transforms
 
+# 限制 CPU 线程数: LPIPS 逐张图 batch=1 前向推理, 开满线程(如32)会因调度/同步
+# 开销反而变慢。与 MLIC 不同, 这里无压缩/解压对称性约束, 纯性能优化, 无正确性风险。
+torch.set_num_threads(8)
+
 transform = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
@@ -33,22 +37,29 @@ for a in sys.argv[3:]:
 
 loss_fn = lpips.LPIPS(net=model)
 
-files = sorted(f for f in os.listdir(b_dir)
-               if f.lower().endswith(('.jpg', '.jpeg')))
+# 递归遍历 dir_b, 参考图按相同子目录路径在 dir_a 下查找
+files = []
+for root, _dirs, fs in os.walk(b_dir):
+    for f in fs:
+        if f.lower().endswith(('.jpg', '.jpeg')):
+            rel = os.path.relpath(os.path.join(root, f), b_dir)
+            files.append(rel)
+files.sort()
+
 scores = []
 
-for fn in files:
-    ap = os.path.join(a_dir, fn)
-    bp = os.path.join(b_dir, fn)
+for rel in files:
+    ap = os.path.join(a_dir, rel)
+    bp = os.path.join(b_dir, rel)
     if not os.path.exists(ap):
-        print(f'  [跳过] {fn} (原图缺失)', file=sys.stderr)
+        print(f'  [跳过] {rel} (原图缺失)', file=sys.stderr)
         continue
     a = transform(Image.open(ap).convert('RGB')).unsqueeze(0)
     b = transform(Image.open(bp).convert('RGB')).unsqueeze(0)
     d = loss_fn(a, b).item()
     scores.append(d)
     if verbose:
-        print(f'  {fn:40s}  lpips_{model} = {d:.6f}')
+        print(f'  {rel:40s}  lpips_{model} = {d:.6f}')
 
 if scores:
     print(f'\n  均值 ({len(scores)} 文件): {sum(scores)/len(scores):.4f}')

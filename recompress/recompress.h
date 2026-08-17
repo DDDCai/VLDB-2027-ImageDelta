@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <glib.h>
 
 /* ============================================================
@@ -37,6 +38,7 @@ typedef struct {
 /* 流水线传递的条目 */
 typedef struct pipe_item_s {
     char     filepath[MAX_PATH_LEN];
+    char     rel_path[MAX_PATH_LEN];   /* 相对 input_dir 的路径 (含子目录+文件名), 供保留目录结构 */
 
     /* pipe_read 产出 */
     uint8_t *raw_data;
@@ -54,6 +56,19 @@ typedef struct pipe_item_s {
 
     char     output_path[MAX_PATH_LEN];
 } pipe_item_t;
+
+/* 根据 rel_path 设置输出路径 (保留子目录结构), 扩展名替换为 ext */
+static inline void set_output_path_ext(pipe_item_t *item, const char *ext)
+{
+    const char *base = (item->rel_path[0] != '\0') ? item->rel_path : item->filepath;
+    size_t blen = strlen(base);
+    const char *dot = strrchr(base, '.');
+    if (dot) blen = (size_t)(dot - base);
+    size_t extlen = strlen(ext);
+    if (blen > MAX_PATH_LEN - extlen - 1) blen = MAX_PATH_LEN - extlen - 1;
+    memcpy(item->output_path, base, blen);
+    memcpy(item->output_path + blen, ext, extlen + 1);  /* 含 '\0' */
+}
 
 /* 重压缩方法统一接口 */
 typedef int (*recompress_func_t)(struct pipe_item_s *item);
@@ -137,6 +152,8 @@ int  jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
 int method_naive_process(pipe_item_t *item);
 int method_naive_init(int quality);
 void method_naive_fini(void);
+int method_jxl_init(int quality);
+void method_jxl_fini(void);
 int method_jxl_process(pipe_item_t *item);
 int method_jxl_restore_process(pipe_item_t *item);
 int method_cheng_process(pipe_item_t *item);
