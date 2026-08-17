@@ -78,7 +78,7 @@ cd "${SCRIPT_DIR}"
 # ---- 编译 ----
 echo "[build] 编译..."
 make -C "${MAKE_DIR}" clean > /dev/null 2>&1
-make -C "${MAKE_DIR}" 2>&1 | tail -1
+make -C "${MAKE_DIR}" DEBUG_PRINTF=0 2>&1 | tail -1
 
 # ---- 校验 ----
 if [ "${DO_COMPRESS}" = true ]; then

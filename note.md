@@ -42,7 +42,7 @@
 <!-- 我直接替换呢？ -->
 <!-- mlic -->
 
-dct系数差值也要根据subblock的熵值决定是否保留原压缩
+<!-- dct系数差值也要根据subblock的熵值决定是否保留原压缩 -->
 <!-- 如果dct的采样率不同，则色度无法处理、直接跳过？ -->
 <!-- 问题：针对不同质量的图片，检测变弱了：还是应该算均值？只不过每次重算，不用子块均值算总均值；或者同时保存均值和总和，避免重算均值，用总和重算整体均值 -->
 <!-- 优化：游程编码？ -->
@@ -61,8 +61,8 @@ compress_adaptive_signed_quant的逻辑与compress_pixel_entropy相同，为什�
 
 优化速度
 
-给recompress和pxdedup的log打印设限
-jxl似乎没必要经历decode
+<!-- 给recompress和pxdedup的log打印设限 -->
+<!-- jxl似乎没必要经历decode -->
 
 kept_bmp是不是也要压缩？
 

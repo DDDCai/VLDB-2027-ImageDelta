@@ -33,7 +33,16 @@
 #define COMPONENT_CR  2
 #define NUM_COMPONENTS 3
 
+/* 调试打印开关 */
+#ifndef DEBUG_PRINTF
+#define DEBUG_PRINTF 1
+#endif
+
+#if DEBUG_PRINTF
 #define DPRINTF(...) do { printf(__VA_ARGS__); fflush(stdout); } while(0)
+#else
+#define DPRINTF(...) do { ((void)0); } while(0)
+#endif
 
 /* ============================================================
  *  类型定义

@@ -129,7 +129,7 @@ fi
 # ---- 编译 ----
 echo "[build] 编译..."
 make -C "${MAKE_DIR}" clean > /dev/null 2>&1
-make -C "${MAKE_DIR}" 2>&1 | tail -1
+make -C "${MAKE_DIR}" DEBUG_PRINTF=0 2>&1 | tail -1
 
 if [ ! -d "${INPUT_DIR}" ]; then
     echo "错误: 输入目录不存在: ${INPUT_DIR}"

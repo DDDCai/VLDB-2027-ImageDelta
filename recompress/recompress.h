@@ -20,7 +20,16 @@
 #define MAX_PATH_LEN      512
 #define PIPE_QUEUE_LIMIT   16
 
+/* 调试打印开关 */
+#ifndef DEBUG_PRINTF
+#define DEBUG_PRINTF 1
+#endif
+
+#if DEBUG_PRINTF
 #define DPRINTF(...) do { printf(__VA_ARGS__); fflush(stdout); } while(0)
+#else
+#define DPRINTF(...) do { ((void)0); } while(0)
+#endif
 
 /* ============================================================
  *  类型定义
@@ -35,6 +44,16 @@ typedef struct {
     int      chroma_height;
 } image_t;
 
+/* DCT 系数 (量化后, 三分量独立块网格) */
+typedef struct dct_coeff_s {
+    int16_t *coeffs[3];     /* [comp][block_row*blocks_per_row + block_col][64] */
+    int      blocks_w[3];
+    int      blocks_h[3];
+} dct_coeff_t;
+
+dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3]);
+void         dct_coeff_destroy(dct_coeff_t *dct);
+
 /* 流水线传递的条目 */
 typedef struct pipe_item_s {
     char     filepath[MAX_PATH_LEN];
@@ -45,8 +64,9 @@ typedef struct pipe_item_s {
     size_t   raw_size;
     size_t   orig_size;
 
-    /* pipe_decode 产出: RGB 像素 (w*h*3 连续存储) */
-    uint8_t *dec_data;
+    /* pipe_decode 产出 (按方法需求: DCT 或 RGB) */
+    dct_coeff_t *dec_dct;    /* 量化后 DCT 系数 (naive 方法使用) */
+    uint8_t *dec_data;       /* RGB 像素 (w*h*3 连续存储, cheng/mlic 方法使用) */
     int      dec_w;
     int      dec_h;
 
@@ -77,6 +97,8 @@ typedef void (*recompress_fini_func_t)(void);
 
 typedef struct {
     const char              *name;
+    int                      needs_decode;   /* 1=方法需要解码; 0=不需要 */
+    int                      decode_dct;     /* 1=解码到 DCT 系数 (naive); 0=解码到 RGB (cheng/mlic) */
     recompress_init_func_t   init;
     recompress_fini_func_t   fini;
     recompress_func_t        process;
@@ -122,6 +144,7 @@ void pipe_read_cleanup(void);
 int  pipe_decode_init(void);
 int  pipe_decode_process(pipe_item_t *item);
 void pipe_decode_cleanup(void);
+void pipe_decode_set_mode(int needs_decode, int decode_yuv);
 
 /* pipe_recompress.c */
 int  pipe_recompress_init(const recompress_method_t *method, int quality);
@@ -147,6 +170,11 @@ int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const 
 int  jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
                            int crop_w, int crop_h, int quality,
                            uint8_t **out_data, size_t *out_len);
+/* DCT 域转码 */
+int  jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out);
+int  jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
+                                const dct_coeff_t *dct, int new_Q,
+                                uint8_t **out_data, size_t *out_len);
 
 /* 方法声明 */
 int method_naive_process(pipe_item_t *item);

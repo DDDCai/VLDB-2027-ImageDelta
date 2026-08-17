@@ -80,6 +80,7 @@ void pipe_item_destroy(pipe_item_t *item)
     if (!item) return;
 
     g_free(item->raw_data);
+    dct_coeff_destroy(item->dec_dct);
     g_free(item->dec_data);
     g_free(item->cmp_data);
 
@@ -220,6 +221,8 @@ int pipeline_run(pipeline_t *pl)
     /* 初始化各阶段 */
     pipe_read_init(pl->input_dir);
     pipe_decode_init();
+    pipe_decode_set_mode(pl->method ? pl->method->needs_decode : 1,
+                         pl->method ? pl->method->decode_dct : 0);
     pipe_recompress_init(pl->method, pl->quality);
     pipe_write_init(pl->output_dir);
 

@@ -8,13 +8,13 @@ static int                        g_quality = 6;
 
 /* 方法注册表: 新增方法只需在这里加一项即可 */
 static const recompress_method_t g_methods[] = {
-    { "naive",          method_naive_init,           method_naive_fini,           method_naive_process          },
-    { "jxl",            method_jxl_init,             method_jxl_fini,             method_jxl_process            },
-    { "jxl_restore",    NULL,                        NULL,                        method_jxl_restore_process    },
-    { "cheng",          method_cheng_init,           method_cheng_fini,           method_cheng_process          },
-    { "cheng_restore",  method_cheng_restore_init,   method_cheng_restore_fini,   method_cheng_restore_process  },
-    { "mlic",           method_mlic_init,            method_mlic_fini,            method_mlic_process           },
-    { "mlic_restore",   method_mlic_restore_init,    method_mlic_restore_fini,    method_mlic_restore_process   },
+    { "naive",          1, 1, method_naive_init,           method_naive_fini,           method_naive_process          },
+    { "jxl",            0, 0, method_jxl_init,             method_jxl_fini,             method_jxl_process            },
+    { "jxl_restore",    0, 0, NULL,                        NULL,                        method_jxl_restore_process    },
+    { "cheng",          1, 0, method_cheng_init,           method_cheng_fini,           method_cheng_process          },
+    { "cheng_restore",  0, 0, method_cheng_restore_init,   method_cheng_restore_fini,   method_cheng_restore_process  },
+    { "mlic",           1, 0, method_mlic_init,            method_mlic_fini,            method_mlic_process           },
+    { "mlic_restore",   0, 0, method_mlic_restore_init,    method_mlic_restore_fini,    method_mlic_restore_process   },
 };
 static const int g_method_count = sizeof(g_methods) / sizeof(g_methods[0]);
 

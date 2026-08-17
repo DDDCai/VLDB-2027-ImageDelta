@@ -4,11 +4,14 @@ CC       = gcc
 JPEG_TURBO_DIR = ../libjpeg-turbo-1.5.2/install
 PROJECT_ROOT = $(abspath ..)
 
+DEBUG_PRINTF ?= 0
+
 CFLAGS   = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE \
            -DCHENG_SCRIPT=\"$(CURDIR)/pants_helper.py\" \
            -DMLIC_SCRIPT=\"$(CURDIR)/mlic_helper.py\" \
            -DMLIC_MODELS_DIR=\"$(CURDIR)/models\" \
            -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" \
+           -DDEBUG_PRINTF=$(DEBUG_PRINTF) \
            -I. -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0)
 
 LDFLAGS  = -L$(JPEG_TURBO_DIR)/lib \

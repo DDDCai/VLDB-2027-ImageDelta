@@ -427,3 +427,304 @@ int jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const u
 
     return 0;
 }
+
+/* ============================================================
+ *  DCT 系数数据结构
+ * ============================================================ */
+
+dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3])
+{
+    dct_coeff_t *dct = calloc(1, sizeof(dct_coeff_t));
+    if (!dct) return NULL;
+
+    for (int c = 0; c < 3; c++) {
+        dct->blocks_w[c] = blocks_w[c];
+        dct->blocks_h[c] = blocks_h[c];
+        size_t nblocks = (size_t)blocks_w[c] * blocks_h[c];
+        if (nblocks > 0) {
+            dct->coeffs[c] = malloc(nblocks * 64 * sizeof(int16_t));
+            if (!dct->coeffs[c]) {
+                for (int k = 0; k < c; k++) free(dct->coeffs[k]);
+                free(dct);
+                return NULL;
+            }
+        }
+    }
+    return dct;
+}
+
+void dct_coeff_destroy(dct_coeff_t *dct)
+{
+    if (!dct) return;
+    for (int c = 0; c < 3; c++) free(dct->coeffs[c]);
+    free(dct);
+}
+
+/* ============================================================
+ *  JPEG 解码到量化后 DCT 系数
+ * ============================================================ */
+
+/**
+ * jpeg_decode_to_dct - 将 JPEG 解码为量化后 DCT 系数 (不解码到像素)
+ *
+ * 使用 jpeg_read_coefficients() 读取 DCT 系数 (熵解码), 通过
+ * access_virt_barray 逐块复制到 dct_coeff_t。完全不经过 IDCT。
+ */
+int jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out)
+{
+    if (!data || data_len == 0 || !dct_out)
+        return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr         jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, data_len);
+
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(&cinfo);
+    if (!coef_arrays) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    int blocks_w[3], blocks_h[3];
+    for (int c = 0; c < 3; c++) {
+        blocks_w[c] = (int)cinfo.comp_info[c].width_in_blocks;
+        blocks_h[c] = (int)cinfo.comp_info[c].height_in_blocks;
+    }
+
+    dct_coeff_t *dct = dct_coeff_create(blocks_w, blocks_h);
+    if (!dct) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    for (int c = 0; c < 3; c++) {
+        JDIMENSION blocks_per_row = cinfo.comp_info[c].width_in_blocks;
+        for (JDIMENSION blk_row = 0; blk_row < cinfo.comp_info[c].height_in_blocks; blk_row++) {
+            JBLOCKARRAY row_buf = cinfo.mem->access_virt_barray(
+                (j_common_ptr)&cinfo, coef_arrays[c], blk_row, 1, FALSE);
+            for (JDIMENSION blk_col = 0; blk_col < blocks_per_row; blk_col++) {
+                int16_t *dst = &dct->coeffs[c][((size_t)blk_row * blocks_per_row + blk_col) * 64];
+                memcpy(dst, row_buf[0][blk_col], 64 * sizeof(JCOEF));
+            }
+        }
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    *dct_out = dct;
+    return 0;
+}
+
+/* ============================================================
+ *  DCT 系数重新量化 → JPEG 编码 (DCT 域转码)
+ * ============================================================ */
+
+/* 暴露 libjpeg-turbo 私有的 jvirt_barray_control 结构 (libjpeg-turbo 1.5.2 jmemmgr.h),
+ * 用于向 jpeg_write_coefficients 传递平坦的 DCT 系数缓冲区。
+ * 必须以带标签的 struct 定义补全 libjpeg 中的不完整类型声明。 */
+struct jvirt_barray_control {
+    JBLOCKARRAY mem_buffer;
+    JDIMENSION  rows_in_array;
+    JDIMENSION  blocksperrow;
+    JDIMENSION  maxaccess;
+    JDIMENSION  rows_in_mem;
+    JDIMENSION  rowsperchunk;
+    JDIMENSION  cur_start_row;
+    JDIMENSION  first_undef_row;
+    boolean     pre_zero;
+    boolean     dirty;
+    boolean     b_s_open;
+    jvirt_barray_ptr next;
+};
+
+/**
+ * jpeg_requantize_encode_dct - DCT 域重新量化并编码为 JPEG
+ *
+ * 流程:
+ *   1. 从 raw_data 解析编码参数 (采样因子/尺寸/Huffman表)
+ *   2. 用新质量 Q 生成新量化表 (jpeg_set_quality, 标准表缩放)
+ *   3. 对每个 DCT 块重新量化: new_coef = round(old_coef * old_q[i] / new_q[i])
+ *   4. jpeg_write_coefficients 熵编码输出完整 JPEG
+ */
+int jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
+                               const dct_coeff_t *dct, int new_Q,
+                               uint8_t **out_data, size_t *out_len)
+{
+    if (!raw_data || raw_size == 0 || !dct || !out_data || !out_len)
+        return -1;
+
+    /* ---- 第1步: 解码源 JPEG 头部, 获取编码参数 ---- */
+    struct jpeg_decompress_struct srcinfo;
+    struct jpeg_error_mgr         sjerr;
+    srcinfo.err = jpeg_std_error(&sjerr);
+    jpeg_create_decompress(&srcinfo);
+    jpeg_mem_src(&srcinfo, raw_data, raw_size);
+
+    if (jpeg_read_header(&srcinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&srcinfo);
+        return -1;
+    }
+
+    /* ---- 第2步: 创建压缩对象并复制关键参数 ---- */
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr       jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+
+    uint8_t *outbuf = NULL;
+    unsigned long outbuf_size = 0;
+    jpeg_mem_dest(&cinfo, &outbuf, &outbuf_size);
+
+    jpeg_copy_critical_parameters(&srcinfo, &cinfo);
+
+    /* libjpeg-turbo 的 jpeg_copy_critical_parameters 不复制采样因子,
+     * 需从源解码器显式设置 (与主项目 image_utils.c 相同处理) */
+    int max_h = srcinfo.max_h_samp_factor;
+    int max_v = srcinfo.max_v_samp_factor;
+    int h_samp[3], v_samp[3];
+    for (int c = 0; c < 3; c++) {
+        h_samp[c] = srcinfo.comp_info[c].h_samp_factor;
+        v_samp[c] = srcinfo.comp_info[c].v_samp_factor;
+    }
+    cinfo.num_components    = 3;
+    cinfo.max_h_samp_factor = max_h;
+    cinfo.max_v_samp_factor = max_v;
+    cinfo.image_width       = srcinfo.image_width;
+    cinfo.image_height      = srcinfo.image_height;
+    for (int c = 0; c < 3; c++) {
+        cinfo.comp_info[c].h_samp_factor = h_samp[c];
+        cinfo.comp_info[c].v_samp_factor = v_samp[c];
+    }
+
+    /* 渐进式处理: copy_critical_parameters 会复制 progressive_mode,
+     * 直接用它会导致 jpeg_finish_compress 死循环, 需要显式处理 */
+    if (srcinfo.progressive_mode) {
+        cinfo.progressive_mode = TRUE;
+        cinfo.optimize_coding  = FALSE;
+        jpeg_simple_progression(&cinfo);
+    } else {
+        cinfo.progressive_mode = FALSE;
+    }
+
+    /* 复制 Huffman 表 (与源一致, 熵编码更紧凑) */
+    for (int i = 0; i < 4; i++) {
+        if (srcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+            memcpy(cinfo.dc_huff_tbl_ptrs[i], srcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+            cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+        }
+        if (srcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+            memcpy(cinfo.ac_huff_tbl_ptrs[i], srcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+            cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+        }
+    }
+    cinfo.restart_interval = srcinfo.restart_interval;
+
+    /* ---- 第3步: 用新质量生成新量化表 ---- */
+    jpeg_set_quality(&cinfo, new_Q, TRUE);
+
+    /* ---- 第4步: 重新量化 DCT 系数并填入平坦缓冲区 ---- */
+    JBLOCKROW data_bufs[3] = {NULL, NULL, NULL};
+    JBLOCKROW *jbrow_ptrs[3] = {NULL, NULL, NULL};
+    jvirt_barray_ptr coe[3] = {NULL, NULL, NULL};
+
+    for (int c = 0; c < 3; c++) {
+        JDIMENSION bw = (JDIMENSION)dct->blocks_w[c];
+        JDIMENSION bh = (JDIMENSION)dct->blocks_h[c];
+
+        JDIMENSION padded_bw = bw;
+        JDIMENSION padded_bh = bh;
+        int h_samp_c = h_samp[c];
+        if (padded_bw % (JDIMENSION)h_samp_c != 0)
+            padded_bw += (JDIMENSION)h_samp_c - padded_bw % (JDIMENSION)h_samp_c;
+        if (padded_bh % (JDIMENSION)max_v != 0)
+            padded_bh += (JDIMENSION)max_v - padded_bh % (JDIMENSION)max_v;
+
+        size_t total_blocks = (size_t)padded_bh * padded_bw;
+        JBLOCKROW data_buf = calloc(total_blocks, sizeof(JBLOCK));
+        if (!data_buf) goto encode_fail;
+        data_bufs[c] = data_buf;
+
+        int qindex_src = srcinfo.comp_info[c].quant_tbl_no;
+        int qindex_dst = cinfo.comp_info[c].quant_tbl_no;
+        JQUANT_TBL *old_q = srcinfo.quant_tbl_ptrs[qindex_src];
+        JQUANT_TBL *new_q = cinfo.quant_tbl_ptrs[qindex_dst];
+
+        for (JDIMENSION row = 0; row < bh; row++) {
+            for (JDIMENSION col = 0; col < bw; col++) {
+                const int16_t *src = &dct->coeffs[c][((size_t)row * bw + col) * 64];
+                JCOEF *dst = data_buf[(size_t)row * padded_bw + col];
+                for (int i = 0; i < 64; i++) {
+                    int qo = old_q ? old_q->quantval[i] : 1;
+                    int qn = new_q ? new_q->quantval[i] : 1;
+                    if (qn < 1) qn = 1;
+                    /* 还原到原始 DCT 域再按新表量化 (四舍五入) */
+                    long t = (long)src[i] * qo;
+                    long r = t / qn;
+                    long rem = t % qn;
+                    if (2 * rem >= qn) r += (t >= 0 ? 1 : -1);
+                    dst[i] = (JCOEF)r;
+                }
+            }
+        }
+
+        JBLOCKROW *jbrow = malloc((size_t)padded_bh * sizeof(JBLOCKROW));
+        if (!jbrow) goto encode_fail;
+        jbrow_ptrs[c] = jbrow;
+        for (JDIMENSION row = 0; row < padded_bh; row++)
+            jbrow[row] = &data_buf[(size_t)row * padded_bw];
+
+        struct jvirt_barray_control *vc = calloc(1, sizeof(struct jvirt_barray_control));
+        if (!vc) goto encode_fail;
+        vc->mem_buffer      = (JBLOCKARRAY)jbrow;
+        vc->blocksperrow    = padded_bw;
+        vc->rows_in_array   = padded_bh;
+        vc->maxaccess       = max_v;
+        vc->rows_in_mem     = padded_bh;
+        vc->rowsperchunk    = padded_bh;
+        vc->first_undef_row = padded_bh;
+        vc->pre_zero        = 1;
+        vc->dirty           = 0;
+        coe[c] = (jvirt_barray_ptr)vc;
+    }
+
+    coe[2]->next = coe[1];
+    coe[1]->next = coe[0];
+    coe[0]->next = NULL;
+
+    /* ---- 第5步: 编码 JPEG ---- */
+    jpeg_write_coefficients(&cinfo, coe);
+    jpeg_finish_compress(&cinfo);
+
+    jpeg_destroy_compress(&cinfo);
+    jpeg_destroy_decompress(&srcinfo);
+
+    for (int c = 0; c < 3; c++) {
+        free(data_bufs[c]);
+        free(jbrow_ptrs[c]);
+        free(coe[c]);
+    }
+
+    *out_data = outbuf;
+    *out_len  = (size_t)outbuf_size;
+    return 0;
+
+encode_fail:
+    jpeg_destroy_compress(&cinfo);
+    jpeg_destroy_decompress(&srcinfo);
+    for (int c = 0; c < 3; c++) {
+        free(data_bufs[c]);
+        free(jbrow_ptrs[c]);
+        free(coe[c]);
+    }
+    free(outbuf);
+    return -1;
+}
