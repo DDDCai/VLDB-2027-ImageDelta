@@ -52,7 +52,7 @@ void select_features_by_linear_transform(const uint64_t *candidates,
  *
  * sub_sums[c][r] 存储第 c 列、第 r 物理行的子窗口像素总和 (8×8)。
  * row_offset: 循环偏移, 逻辑行 k = sub_sums[c][(row_offset + k) & 7]。
- * extra: ahash 存储 sub_sums 的总和, dhash/gear 保留为 0。
+ * extra: 存储 sub_sums 的总和 (供 Compass-aHash 计算全局均值 avg)。
  */
 typedef struct {
     uint64_t hash;
@@ -70,22 +70,7 @@ typedef void (*hash_init_fn)(hash_ctx_t *ctx, const uint8_t *quant,
 typedef void (*hash_slide_fn)(hash_ctx_t *ctx, const uint8_t *quant,
                                int data_w, int sx, int sy, int win_w, int win_h);
 
-/* 统一的哈希函数声明 */
-extern void dhash_init(hash_ctx_t *ctx, const uint8_t *quant,
-                      int data_w, int sx, int sy, int win_w, int win_h);
-extern void dhash_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                       int data_w, int sx, int sy, int win_w, int win_h);
-
-extern void ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
-                       int data_w, int sx, int sy, int win_w, int win_h);
-extern void ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                        int data_w, int sx, int sy, int win_w, int win_h);
-
-extern void gear_init(hash_ctx_t *ctx, const uint8_t *quant,
-                      int data_w, int sx, int sy, int win_w, int win_h);
-extern void gear_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                       int data_w, int sx, int sy, int win_w, int win_h);
-
+/* 统一的哈希函数声明 (唯一方法: Compass aHash) */
 extern void compass_ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
                                int data_w, int sx, int sy, int win_w, int win_h);
 extern void compass_ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
