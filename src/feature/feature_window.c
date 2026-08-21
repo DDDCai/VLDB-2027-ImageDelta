@@ -463,6 +463,28 @@ static int build_N(uint16_t *N, const uint8_t *quant, int data_w, int data_h,
 }
 
 /* ============================================================
+ *  相位拆分 (供 bits 阶段顺序 load)
+ *
+ *  Np[p][y][k] = N[y][p + 8k], p=0..7 (列按 mod 8 分 8 个相位)。
+ *  总大小 ≈ N (底层数据只存一次, 仅相位行宽向上取整的少量冗余)。
+ *
+ *  窗口 (X,Y) 行 r 列 c 的 N 元素:
+ *    N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
+ *  即 8 列在 Np 中连续 (16 字节), bits 阶段可用顺序 load 代替 gather。
+ * ============================================================ */
+static void build_N_phase(uint16_t *Np, int phase_w, int rows_N,
+                          const uint16_t *N, int width_N)
+{
+    for (int y = 0; y < rows_N; y++) {
+        const uint16_t *src = N + (size_t)y * width_N;
+        for (int x = 0; x < width_N; x++) {
+            int p = x & 7, k = x >> 3;
+            Np[(size_t)p * rows_N * phase_w + (size_t)y * phase_w + k] = src[x];
+        }
+    }
+}
+
+/* ============================================================
  *  第 2 层: R 矩阵 (窗口列 × 全行, 8 个相隔 SUB 的子窗口和)
  * ============================================================ */
 
@@ -521,17 +543,22 @@ static void build_R(int32_t *R, const uint16_t *N, int width_N,
  * ============================================================ */
 
 /**
- * window_bits_scalar - 窗口 (X,Y) 的 64-bit 比特矩阵: n_i > avg (标量基准版)
+ * window_bits_phase_scalar - 窗口 (X,Y) 的 64-bit 比特矩阵: n_i > avg
+ * 输入为相位拆分布局 Np (见 build_N_phase): 8 列连续, 无需 gather。
  * 位 (r*8 + c) 表示第 r 行第 c 列子窗口和 > avg。
  */
-static inline uint64_t window_bits_scalar(const uint16_t *N, int width_N,
-                                          int X, int Y, uint32_t avg)
+static inline uint64_t window_bits_phase_scalar(const uint16_t *Np, int phase_w,
+                                                int rows_N,
+                                                int X, int Y, uint32_t avg)
 {
+    const int p = X & 7;
+    const int k0 = X >> 3;
     uint64_t bits = 0;
     for (int r = 0; r < 8; r++) {
-        const uint16_t *nrow = N + (size_t)(Y + SUB_WIN * r) * width_N;
+        const uint16_t *row = Np
+            + ((size_t)p * rows_N + (Y + SUB_WIN * r)) * phase_w + k0;
         for (int c = 0; c < 8; c++) {
-            if (nrow[X + SUB_WIN * c] > avg)
+            if (row[c] > avg)
                 bits |= 1ULL << (r * 8 + c);
         }
     }
@@ -546,61 +573,47 @@ static inline uint64_t window_bits_scalar(const uint16_t *N, int width_N,
  *  后续所有 SIMD 加速都应复用 g_window_bits 这类分派机制,
  *  并统一由 FEATURE_SIMD 宏开关控制。
  * ============================================================ */
-typedef uint64_t (*window_bits_fn_t)(const uint16_t *, int, int, int, uint32_t);
+typedef uint64_t (*window_bits_fn_t)(const uint16_t *, int, int, int, int, uint32_t);
+/* 参数: Np, phase_w, rows_N, X, Y, avg */
 
-static window_bits_fn_t g_window_bits = window_bits_scalar;
+static window_bits_fn_t g_window_bits = window_bits_phase_scalar;
 
 #if defined(FEATURE_SIMD) && FEATURE_SIMD
 #include <immintrin.h>
 
-/* gather 索引偏移缓存: 线程局部 (多线程流水线/OpenMP 下每线程独立缓存, 无竞争)。
- * GCC 8.x 无 16-bit gather, 改用 32-bit gather + 低 16 位掩码:
- *   gather 从 uint16 数组读 4 字节 = {n_i, n_next}, 低 16 位即 n_i;
- *   N 末尾需有 padding (见 compute_window_feature 分配处), 保证 n_next
- *   不越界。比较前 and 0xFFFF 清掉高 16 位垃圾。
- * 512-bit / 32-bit 元素 = 16 lane, 故 64 个 n_i 需要 4 条 gather。
- * 偏移只依赖 width_N, 每线程每尺寸最多重建一次。 */
-typedef struct {
-    int     width_N;
-    int32_t off[4][16];
-} fp_off_cache_t;
-
-static __thread fp_off_cache_t s_off = { .width_N = -1 };
-
 /**
- * window_bits_avx512 - AVX512 版 (4 次 32-bit gather + 掩码比较)
- * gather 顺序 = r*8+c, 与标量版位布局一致; 4 个 16 位 mask 拼成 64-bit。
+ * window_bits_phase_avx512 - AVX512 版 (8 次顺序 16B load + 16-bit 比较)
+ * 相位布局下每行 8 列连续, 4 行一组装入 zmm, 两次 vpcmpuw 得 64 位 mask。
+ * 位 (r*8+c) 与标量版逐位一致。
  */
-__attribute__((target("avx512f")))
-static uint64_t window_bits_avx512(const uint16_t *N, int width_N,
-                                   int X, int Y, uint32_t avg)
+__attribute__((target("avx512f,avx512bw")))
+static uint64_t window_bits_phase_avx512(const uint16_t *Np, int phase_w,
+                                         int rows_N,
+                                         int X, int Y, uint32_t avg)
 {
-    if (s_off.width_N != width_N) {
-        for (int g = 0; g < 4; g++) {
-            int32_t *o = s_off.off[g];
-            for (int i = 0; i < 16; i++) {
-                int r = g * 2 + i / 8, c = i % 8;   /* 每条 gather 覆盖 2 行 × 8 列 */
-                o[i] = r * SUB_WIN * width_N + c * SUB_WIN;
-            }
-        }
-        s_off.width_N = width_N;
-    }
+    const int p = X & 7;
+    const int k0 = X >> 3;
+    const uint16_t *base = Np
+        + ((size_t)p * rows_N + Y) * phase_w + k0;
 
-    __m512i base_v = _mm512_set1_epi32(Y * width_N + X);
-    const __mmask16 k_all = 0xFFFFu;
-    __m512i lo = _mm512_set1_epi32(0xFFFF);
-    __m512i avg_b = _mm512_set1_epi32((int)avg);
+    __m128i r0 = _mm_loadu_si128((const __m128i *)(base));
+    __m128i r1 = _mm_loadu_si128((const __m128i *)(base + 8 * phase_w));
+    __m128i r2 = _mm_loadu_si128((const __m128i *)(base + 16 * phase_w));
+    __m128i r3 = _mm_loadu_si128((const __m128i *)(base + 24 * phase_w));
+    __m128i r4 = _mm_loadu_si128((const __m128i *)(base + 32 * phase_w));
+    __m128i r5 = _mm_loadu_si128((const __m128i *)(base + 40 * phase_w));
+    __m128i r6 = _mm_loadu_si128((const __m128i *)(base + 48 * phase_w));
+    __m128i r7 = _mm_loadu_si128((const __m128i *)(base + 56 * phase_w));
 
-    uint64_t bits = 0;
-    for (int g = 0; g < 4; g++) {
-        __m512i idx = _mm512_add_epi32(base_v, _mm512_loadu_si512(s_off.off[g]));
-        __m512i v = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), k_all,
-                                                idx, (const void *)N, 2);
-        v = _mm512_and_si512(v, lo);
-        __mmask16 m = _mm512_cmpgt_epi32_mask(v, avg_b);
-        bits |= (uint64_t)m << (g * 16);
-    }
-    return bits;
+    __m512i lo = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(
+                _mm512_castsi128_si512(r0), r1, 1), r2, 2), r3, 3);
+    __m512i hi = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(
+                _mm512_castsi128_si512(r4), r5, 1), r6, 2), r7, 3);
+
+    __m512i avg16 = _mm512_set1_epi16((short)avg);
+    __mmask32 m_lo = _mm512_cmp_epu16_mask(lo, avg16, _MM_CMPINT_GT); /* 行 0-3 */
+    __mmask32 m_hi = _mm512_cmp_epu16_mask(hi, avg16, _MM_CMPINT_GT); /* 行 4-7 */
+    return (uint64_t)(uint32_t)m_lo | ((uint64_t)(uint32_t)m_hi << 32);
 }
 #endif /* FEATURE_SIMD */
 
@@ -630,12 +643,12 @@ static void m_col_roll(int X, const int32_t *R, int rows_R,
  * m_col_bits - 用窗口列 X 的 M 列生成该列全部窗口的 64-bit 比特矩阵
  * 每窗口: n_i 与 avg 比较 → 比特矩阵, 结果写入 bits_out[Y]。
  */
-static void m_col_bits(int X, const uint16_t *N, int width_N,
+static void m_col_bits(int X, const uint16_t *Np, int phase_w, int rows_N,
                        int scan_h, const int32_t *M_col, uint64_t *bits_out)
 {
     for (int Y = 0; Y < scan_h; Y++) {
         uint32_t avg = (uint32_t)(M_col[Y] / 64);
-        bits_out[Y] = g_window_bits(N, width_N, X, Y, avg);
+        bits_out[Y] = g_window_bits(Np, phase_w, rows_N, X, Y, avg);
     }
 }
 
@@ -741,16 +754,22 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
     uint64_t *bits_cols = (uint64_t *)malloc((size_t)nthreads * scan_h * sizeof(uint64_t));
     if (!bits_cols) { free(M); free(R); free(N); free(candidates); return -1; }
 
+    /* 相位拆分布局: 供 bits 顺序 load (总大小 ≈ N) */
+    const int phase_w = (width_N + 7) / 8;
+    uint16_t *Np = (uint16_t *)malloc((size_t)8 * rows_N * phase_w * 2 + 16);
+    if (!Np) { free(bits_cols); free(M); free(R); free(N); free(candidates); return -1; }
+    build_N_phase(Np, phase_w, rows_N, N, width_N);
+
 #if defined(FEATURE_PROFILE) && FEATURE_PROFILE
     /* profile: bits/compass 串行, 差分拆分 (T1=bits, T2=bits+compass) */
     fp_start(fp_bs);
     for (int X = 0; X < scan_w; X++)
-        m_col_bits(X, N, width_N, scan_h, M + (size_t)X * scan_h, bits_cols);
+        m_col_bits(X, Np, phase_w, rows_N, scan_h, M + (size_t)X * scan_h, bits_cols);
     fp_stop(fp_bs);
 
     fp_start(fp_cp);
     for (int X = 0; X < scan_w; X++) {
-        m_col_bits(X, N, width_N, scan_h, M + (size_t)X * scan_h, bits_cols);
+        m_col_bits(X, Np, phase_w, rows_N, scan_h, M + (size_t)X * scan_h, bits_cols);
         m_col_compass(scan_h, bits_cols, candidates + (size_t)X * scan_h);
     }
     fp_stop(fp_cp);
@@ -765,19 +784,20 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
         #pragma omp for schedule(dynamic)
         for (int X = 0; X < scan_w; X++) {
             const int32_t *M_col = M + (size_t)X * scan_h;
-            m_col_bits(X, N, width_N, scan_h, M_col, bits_buf);
+            m_col_bits(X, Np, phase_w, rows_N, scan_h, M_col, bits_buf);
             m_col_compass(scan_h, bits_buf, candidates + (size_t)X * scan_h);
         }
     }
 #else
     for (int X = 0; X < scan_w; X++) {
         const int32_t *M_col = M + (size_t)X * scan_h;
-        m_col_bits(X, N, width_N, scan_h, M_col, bits_cols);
+        m_col_bits(X, Np, phase_w, rows_N, scan_h, M_col, bits_cols);
         m_col_compass(scan_h, bits_cols, candidates + (size_t)X * scan_h);
     }
 #endif
 #endif
 
+    free(Np);
     free(bits_cols);
     free(M);
     free(R);
@@ -883,8 +903,8 @@ int feature_window_init(void)
     build_scan_tables();
 #if defined(FEATURE_SIMD) && FEATURE_SIMD
     if (__builtin_cpu_supports("avx512bw")) {
-        g_window_bits = window_bits_avx512;
-        DPRINTF("[feature] SIMD: 启用 AVX512 window_bits\n");
+        g_window_bits = window_bits_phase_avx512;
+        DPRINTF("[feature] SIMD: 启用 AVX512 window_bits (相位布局)\n");
     } else {
         DPRINTF("[feature] SIMD: CPU 不支持 AVX512BW, 回退标量\n");
     }
@@ -1041,8 +1061,10 @@ typedef struct {
     int scan_w, scan_h;
     int width_N, rows_N;
 
-    /* S1: N/M;  S2: bits;  S3: start;  S4: dir;  S5: candidates */
-    uint16_t *N;
+    /* S1: N/Np/M;  S2: bits;  S3: start;  S4: dir;  S5: candidates */
+    uint16_t *N;        /* 原布局, 供 R/M 构建 */
+    uint16_t *Np;       /* 相位拆分布局, 供 bits 顺序 load */
+    int       phase_w;
     int32_t  *M;
     uint64_t *bits;
     int8_t   *start;    /* 角索引 0-3, -1=放弃 */
@@ -1074,6 +1096,11 @@ static void fp_s1_matrix(fp_work_t *w)
     build_N(w->N, quant, w->img_w, w->img_h, w->width_N, w->rows_N);
     free(quant);
 
+    /* 相位拆分 (总大小 ≈ N): bits 阶段顺序 load 用 */
+    w->phase_w = (w->width_N + 7) / 8;
+    w->Np = (uint16_t *)malloc((size_t)8 * w->rows_N * w->phase_w * 2 + 16);
+    build_N_phase(w->Np, w->phase_w, w->rows_N, w->N, w->width_N);
+
     int32_t *R = (int32_t *)malloc((size_t)w->scan_w * w->rows_N * 4);
     build_R(R, w->N, w->width_N, w->rows_N, w->scan_w);
 
@@ -1088,14 +1115,13 @@ static void fp_s1_matrix(fp_work_t *w)
 static void fp_s2_bits(fp_work_t *w)
 {
     w->bits = (uint64_t *)malloc((size_t)w->scan_w * w->scan_h * 8);
-    uint64_t *bits_col = (uint64_t *)malloc((size_t)w->scan_h * 8);
+    /* bits 布局与 m_col_bits 输出同为列主序 (X*scan_h+Y), 直接写目标,
+     * 省去中转缓冲 + 每列一次 memcpy。 */
     for (int X = 0; X < w->scan_w; X++) {
-        m_col_bits(X, w->N, w->width_N, w->scan_h,
-                   w->M + (size_t)X * w->scan_h, bits_col);
-        memcpy(w->bits + (size_t)X * w->scan_h, bits_col,
-               (size_t)w->scan_h * 8);
+        m_col_bits(X, w->Np, w->phase_w, w->rows_N, w->scan_h,
+                   w->M + (size_t)X * w->scan_h,
+                   w->bits + (size_t)X * w->scan_h);
     }
-    free(bits_col);
 }
 
 /* S3: 选起点 (逐窗口) */
@@ -1158,12 +1184,14 @@ static void fp_s6_select(fp_work_t *w)
         memcpy(w->item->feat_y, w->feat_y, sizeof(int16_t) * NUM_FEATURES);
     }
     free(w->N);
+    free(w->Np);
     free(w->M);
     free(w->bits);
     free(w->start);
     free(w->dir);
     free(w->candidates);
     w->N = NULL;
+    w->Np = NULL;
     w->M = NULL;
     w->bits = NULL;
     w->start = NULL;
