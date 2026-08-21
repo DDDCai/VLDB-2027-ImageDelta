@@ -43,6 +43,8 @@ void pipe_item_destroy(pipe_item_t *item)
 
 /* feature 阶段专用线程函数 (图像级流水线, 定义于 feature_window.c) */
 extern gpointer fp_feature_stage_thread(gpointer arg);
+/* 像素窗口特征处理 (判据: 仅当方法 feat_process 是它时才走 fp 流水线) */
+extern int feature_window_process(pipe_item_t *item);
 
 /* write 阶段的 wrapper: 将 (pipe_item_t*, const char*) 签名适配为 (pipe_item_t*) */
 static int write_stage_wrapper(pipe_item_t *item)
@@ -202,12 +204,20 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     static pipe_stage_t stages[] = {
         { "read",     pipe_read_process,     NULL },
         { "decode",   pipe_decode_process,   NULL },
-        { "feature",  pipe_feature_process,  fp_feature_stage_thread },
+        { "feature",  pipe_feature_process,  NULL },   /* thread_func 按方法设置 ↓ */
         { "search",   pipe_search_process,   NULL },
         { "diff",     pipe_diff_process,     NULL },
         { "compress", pipe_compress_process, NULL },
         { "write",    write_stage_wrapper,   NULL },
     };
+    /* feature 阶段: 图像级像素流水线 (fp_feature_stage_thread) 硬编码 window 计算
+     * 且不调用 feat_process, 故仅当当前方法的 feat_process 就是 feature_window_process
+     * (且需要像素解码以保证 image 存在) 时才启用; 其他方法 (如 IMDEDUP 的
+     * feature_imdedup_process) 走默认线程, 由 pipe_feature_process 按方法注册表分派。 */
+    const method_desc_t *cur = method_get_current();
+    stages[2].thread_func = (cur && cur->need_pixel_decode
+                             && cur->feat_process == feature_window_process)
+                            ? fp_feature_stage_thread : NULL;
     int count = sizeof(stages) / sizeof(stages[0]);
 
     pl->stages = malloc(count * sizeof(pipe_stage_t));

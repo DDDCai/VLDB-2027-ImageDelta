@@ -44,9 +44,13 @@
  *
  * 注意: 并列回退 (起点/方向无法唯一确定) 会破坏旋转/翻转不变性
  * (实测 ~5% 失败), 这是原版设计的既有残余缺陷, 单次检查会放大到
- * ~40%, 故必须保留 k=4..7 循环以最小化并列。 */
-#define COMPASS_K_MIN  4
-#define COMPASS_K_MAX  7
+ * ~40%, 故必须保留 k 循环以最小化并列。
+ * 选起点 (S3) 与选方向 (S4) 统一从完整边 k=7 递减到 k=1: k=7 时 4 条
+ * 边 (上/右/下/左) 恰好 7 元素且互不重叠 (不含对角点), 打包/重排
+ * 可行性好; 完整边 1 数 0..7 范围大, 并列概率低, 绝大多数窗口一次
+ * 即唯一; 并列时递减 k 并减掉被移除的远端位 (位检查, 非 popcount)。 */
+#define COMPASS_K_MIN      1
+#define COMPASS_K_MAX_START 7   /* 起点/方向统一: 从完整边 (7 元素) 递减 */
 
 _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
 
@@ -163,26 +167,43 @@ static void fp_report_total(void)
  *  起点/方向统计从原先 ~550 次全量比较降为掩码 + popcount。
  * ============================================================ */
 
-/* 4 个角落 (TL/TR/BL/BR) × k=COMPASS_K_MIN..COMPASS_K_MAX 的掩码,
- * feature_window_init 中构建一次。s_corner_mask[corner][k-4]。 */
-static uint64_t s_corner_mask[4][COMPASS_K_MAX - COMPASS_K_MIN + 1];
+/* 4 个角落 (TL/TR/BL/BR) × k=COMPASS_K_MIN..COMPASS_K_MAX_START 的掩码,
+ * feature_window_init 中构建一次。s_corner_mask[corner][k-K_MIN]。
+ * 每个角落取"从角点沿顺时针方向走 k 个格子" (k≤7, 即对应一条边):
+ *   TL → 上边向右,  TR → 右边向下,  BR → 下边向左,  BL → 左边向上。
+ * 与旋转/翻转对称 (旋转后各角的边依次对应)。
+ * k=7 为完整边 (不含对角点, 4 条边互不重叠), 选起点从 k=7 递减到
+ * k=1, 递减时去掉远端元素, 去掉的单个位位置存于
+ * s_corner_dropbit[corner][k-K_MIN] (即从 k+1 缩到 k 时移除的位)。 */
+static uint64_t s_corner_mask[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
+static uint8_t  s_corner_dropbit[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
 
 static void build_corner_masks(void)
 {
     for (int corner = 0; corner < 4; corner++) {
-        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX; k++) {
-            int r0, r1, c0, c1;
-            switch (corner) {
-                case 0: r0 = 0; r1 = k - 1; c0 = 0; c1 = k - 1; break; /* TL */
-                case 1: r0 = 0; r1 = k - 1; c0 = 8 - k; c1 = 7; break; /* TR */
-                case 2: r0 = 8 - k; r1 = 7; c0 = 0; c1 = k - 1; break; /* BL */
-                default:r0 = 8 - k; r1 = 7; c0 = 8 - k; c1 = 7; break; /* BR */
-            }
+        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX_START; k++) {
             uint64_t m = 0;
-            for (int r = r0; r <= r1; r++)
-                for (int c = c0; c <= c1; c++)
-                    m |= 1ULL << (r * 8 + c);
+            switch (corner) {
+                case 0: /* TL: 上边向右 */
+                    for (int c = 0; c < k; c++) m |= 1ULL << c;
+                    break;
+                case 1: /* TR: 右边向下 */
+                    for (int r = 0; r < k; r++) m |= 1ULL << (r * 8 + 7);
+                    break;
+                case 2: /* BL: 左边向上 */
+                    for (int r = 0; r < k; r++) m |= 1ULL << ((7 - r) * 8);
+                    break;
+                default: /* BR: 下边向左 */
+                    for (int c = 0; c < k; c++) m |= 1ULL << (7 * 8 + (7 - c));
+                    break;
+            }
             s_corner_mask[corner][k - COMPASS_K_MIN] = m;
+        }
+        /* 递减辅助: 从 k+1 缩到 k 时移除的远端位 (k=4..MAX_START-1) */
+        for (int k = COMPASS_K_MIN; k < COMPASS_K_MAX_START; k++) {
+            uint64_t dropped = s_corner_mask[corner][k + 1 - COMPASS_K_MIN]
+                             & ~s_corner_mask[corner][k - COMPASS_K_MIN];
+            s_corner_dropbit[corner][k - COMPASS_K_MIN] = (uint8_t)__builtin_ctzll(dropped);
         }
     }
 }
@@ -191,9 +212,13 @@ static void build_corner_masks(void)
  * (0=TL,1=TR,2=BL,3=BR)。
  * 水平掩码 s_dir_mask_h: 起点所在行沿内侧水平方向延伸 k 格;
  * 垂直掩码 s_dir_mask_v: 起点所在列沿内侧垂直方向延伸 k 格。
- * 掩码只依赖起点与 k, 与比特内容无关, 故全局预计算一次。 */
-static uint64_t s_dir_mask_h[4][COMPASS_K_MAX - COMPASS_K_MIN + 1];
-static uint64_t s_dir_mask_v[4][COMPASS_K_MAX - COMPASS_K_MIN + 1];
+ * 掩码只依赖起点与 k, 与比特内容无关, 故全局预计算一次。
+ * k=7 为完整行/列 (与选起点同为完整边递减)。
+ * s_dir_dropbit_h/v: 从 k+1 缩到 k 时移除的远端位位置。 */
+static uint64_t s_dir_mask_h[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
+static uint64_t s_dir_mask_v[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
+static uint8_t  s_dir_dropbit_h[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
+static uint8_t  s_dir_dropbit_v[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
 
 static void build_dir_masks(void)
 {
@@ -202,7 +227,7 @@ static void build_dir_masks(void)
         int sr = s_starts[ci][0], sc = s_starts[ci][1];
         int dh_c = (sc < 4) ? +1 : -1;   /* 水平: 列向内 */
         int dv_r = (sr < 4) ? +1 : -1;   /* 垂直: 行向内 */
-        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX; k++) {
+        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX_START; k++) {
             uint64_t hm = 0, vm = 0;
             for (int i = 0; i < k; i++) {
                 hm |= 1ULL << (sr * 8 + sc + i * dh_c);
@@ -210,6 +235,14 @@ static void build_dir_masks(void)
             }
             s_dir_mask_h[ci][k - COMPASS_K_MIN] = hm;
             s_dir_mask_v[ci][k - COMPASS_K_MIN] = vm;
+        }
+        for (int k = COMPASS_K_MIN; k < COMPASS_K_MAX_START; k++) {
+            uint64_t dh = s_dir_mask_h[ci][k + 1 - COMPASS_K_MIN]
+                        & ~s_dir_mask_h[ci][k - COMPASS_K_MIN];
+            uint64_t dv = s_dir_mask_v[ci][k + 1 - COMPASS_K_MIN]
+                        & ~s_dir_mask_v[ci][k - COMPASS_K_MIN];
+            s_dir_dropbit_h[ci][k - COMPASS_K_MIN] = (uint8_t)__builtin_ctzll(dh);
+            s_dir_dropbit_v[ci][k - COMPASS_K_MIN] = (uint8_t)__builtin_ctzll(dv);
         }
     }
 }
@@ -269,41 +302,48 @@ static void build_scan_tables(void)
 }
 
 /**
- * compass_pick_start_bits - 选起点: 4 个角落 k×k 区域比特 1 最少者
- * 从 k=COMPASS_K_MIN 起步, 并列扩大到 COMPASS_K_MAX; 仍并列返回 0
- * (调用方回退默认起点)。循环扩大能最小化并列, 从而最小化
- * 并列回退对旋转/翻转不变性的破坏 (实测单次检查失败率 ~40%,
- * 循环 ~5%, 全部失败来自并列回退)。
+ * compass_pick_start_bits - 选起点: 4 个角落"顺时针 k 个元素"比特 1 最少者
+ * (见 build_corner_masks: 每角取从角点沿顺时针方向的一条边)。
+ * 从完整边 k=COMPASS_K_MAX_START 递减到 COMPASS_K_MIN: 初始 k=7 做
+ * 4 次 popcount (1 数 0..7, 并列概率最低, 绝大多数窗口一次即唯一),
+ * 并列时递减 k 并减掉被移除的远端位 (位检查, 非 popcount)。仍并列返回 0
+ * (调用方回退默认起点)。递减同样保持旋转/翻转不变性 (同 k 比较关系不变)。
  */
 static int compass_pick_start_bits(uint64_t bits, int *out_r, int *out_c)
 {
-    for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX; k++) {
-        int ones[4];
-        for (int co = 0; co < 4; co++)
-            ones[co] = __builtin_popcountll(bits & s_corner_mask[co][k - COMPASS_K_MIN]);
-        int min = ones[0];
-        for (int i = 1; i < 4; i++)
-            if (ones[i] < min) min = ones[i];
-        int count = 0, best = -1;
-        for (int i = 0; i < 4; i++)
-            if (ones[i] == min) { count++; best = i; }
-        if (count == 1) {
-            switch (best) {
-                case 0: *out_r = 0; *out_c = 0; break; /* TL */
-                case 1: *out_r = 0; *out_c = 7; break; /* TR */
-                case 2: *out_r = 7; *out_c = 0; break; /* BL */
-                default:*out_r = 7; *out_c = 7; break; /* BR */
-            }
+    int ones[4];
+    for (int k = COMPASS_K_MAX_START; k >= COMPASS_K_MIN; k--) {
+        if (k == COMPASS_K_MAX_START) {
+            for (int co = 0; co < 4; co++)
+                ones[co] = __builtin_popcountll(bits & s_corner_mask[co][k - COMPASS_K_MIN]);
+        } else {
+            for (int co = 0; co < 4; co++)
+                ones[co] -= (bits >> s_corner_dropbit[co][k - COMPASS_K_MIN]) & 1;
+        }
+        /* 找最小 (branchless: 比较网络, 编译为 cmov) */
+        int m01 = ones[0] < ones[1] ? ones[0] : ones[1];
+        int m23 = ones[2] < ones[3] ? ones[2] : ones[3];
+        int min = m01 < m23 ? m01 : m23;
+        /* 唯一性 + 角索引 (bit0=列7?, bit1=行7?) */
+        int eq0 = (ones[0] == min);
+        int eq1 = (ones[1] == min);
+        int eq2 = (ones[2] == min);
+        int eq3 = (ones[3] == min);
+        if (eq0 + eq1 + eq2 + eq3 == 1) {
+            int best = eq0 ? 0 : (eq1 ? 1 : (eq2 ? 2 : 3));
+            *out_r = (best & 2) ? 7 : 0;   /* 0=TL,1=TR,2=BL,3=BR */
+            *out_c = (best & 1) ? 7 : 0;
             return 1;
         }
     }
-    return 0;  /* k=COMPASS_K_MAX 仍并列, 回退默认 */
+    return 0;  /* k=COMPASS_K_MIN 仍并列, 回退默认 */
 }
 
 /**
  * compass_pick_direction_bits - 选第一行方向: 起点两内侧方向比特 1 更少者
- * 从 k=COMPASS_K_MIN 起步, 并列扩大到 COMPASS_K_MAX; 仍并列返回 0。
- * 方向掩码已预计算为全局表 (build_dir_masks), 每窗口查表 + popcount。
+ * 与选起点统一: 从完整行/列 k=COMPASS_K_MAX_START 递减到 COMPASS_K_MIN,
+ * 初始 k=7 各 1 次 popcount, 并列时递减并减掉远端位 (位检查)。
+ * 方向掩码已预计算为全局表 (build_dir_masks)。
  */
 static int compass_pick_direction_bits(uint64_t bits, int sr, int sc,
                                        int *out_dr, int *out_dc)
@@ -313,13 +353,19 @@ static int compass_pick_direction_bits(uint64_t bits, int sr, int sc,
     int dh_c = (sc < 4) ? +1 : -1;   /* 水平: 列向内 */
     int dv_r = (sr < 4) ? +1 : -1;   /* 垂直: 行向内 */
 
-    for (int k = COMPASS_K_MAX; k >= COMPASS_K_MIN; k--) {
-        int ones_h = __builtin_popcountll(bits & s_dir_mask_h[ci][k - COMPASS_K_MIN]);
-        int ones_v = __builtin_popcountll(bits & s_dir_mask_v[ci][k - COMPASS_K_MIN]);
+    int ones_h = 0, ones_v = 0;
+    for (int k = COMPASS_K_MAX_START; k >= COMPASS_K_MIN; k--) {
+        if (k == COMPASS_K_MAX_START) {
+            ones_h = __builtin_popcountll(bits & s_dir_mask_h[ci][k - COMPASS_K_MIN]);
+            ones_v = __builtin_popcountll(bits & s_dir_mask_v[ci][k - COMPASS_K_MIN]);
+        } else {
+            ones_h -= (bits >> s_dir_dropbit_h[ci][k - COMPASS_K_MIN]) & 1;
+            ones_v -= (bits >> s_dir_dropbit_v[ci][k - COMPASS_K_MIN]) & 1;
+        }
         if (ones_h < ones_v) { *out_dr = 0; *out_dc = dh_c; return 1; }
         if (ones_v < ones_h) { *out_dr = dv_r; *out_dc = 0; return 1; }
     }
-    return 0;  /* k=COMPASS_K_MAX 仍并列, 回退默认 */
+    return 0;  /* k=COMPASS_K_MIN 仍并列, 回退默认 */
 }
 
 /**
