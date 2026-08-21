@@ -35,6 +35,16 @@ DELTA_QUANT_DIV ?= 10
 # 像素布局优化
 OPTIMIZE_PIXEL_LAYOUT ?= 0
 
+# 特征窗口计算并行化 (OpenMP, 按窗口列并行)
+USE_OPENMP ?= 0
+
+# 特征提取分层耗时统计 (调试, 0=关 1=开; 开启后每张图打印 breakdown)
+FEATURE_PROFILE ?= 1
+
+# 特征计算 SIMD 加速 (统一开关: 0=全部标量 1=启用 SIMD 路径)
+# 编译进 AVX512 版本, 运行时检测 CPU, 不支持自动回退标量
+USE_SIMD ?= 1
+
 # Debug 开关
 DEBUG_DIFF_VISUALIZE ?= 0
 DEBUG_DIFF_DISTRIBUTION ?= 0
@@ -55,6 +65,19 @@ CFLAGS += -DMETHOD=$(METHOD) \
             -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE) \
             -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
+
+ifeq ($(USE_OPENMP),1)
+CFLAGS += -fopenmp
+LDFLAGS += -fopenmp
+endif
+
+ifeq ($(FEATURE_PROFILE),1)
+CFLAGS += -DFEATURE_PROFILE=1
+endif
+
+ifeq ($(USE_SIMD),1)
+CFLAGS += -DFEATURE_SIMD=1
+endif
 
 SRC_DIR = src
 OBJ_DIR = obj

@@ -45,36 +45,11 @@ void select_features_by_linear_transform(const uint64_t *candidates,
 
 /* ============================================================
  *  统一滑动窗口哈希框架 (PIXEL_WINDOW / DCT_WINDOW)
- * ============================================================ */
-
-/**
- * hash_ctx_t - 滚动哈希上下文
  *
- * sub_sums[c][r] 存储第 c 列、第 r 物理行的子窗口像素总和 (8×8)。
- * row_offset: 循环偏移, 逻辑行 k = sub_sums[c][(row_offset + k) & 7]。
- * extra: 存储 sub_sums 的总和 (供 Compass-aHash 计算全局均值 avg)。
- */
-typedef struct {
-    uint64_t hash;
-    uint64_t extra;
-    uint64_t sub_sums[8][8];
-    int      row_offset;
-} hash_ctx_t;
-
-/**
- * hash_init_fn  - 在窗口位置 (sx, sy) 完整计算哈希
- * hash_slide_fn - 窗口向下滑动 slide_step 行时更新哈希上下文 (滚动计算)
- */
-typedef void (*hash_init_fn)(hash_ctx_t *ctx, const uint8_t *quant,
-                              int data_w, int sx, int sy, int win_w, int win_h);
-typedef void (*hash_slide_fn)(hash_ctx_t *ctx, const uint8_t *quant,
-                               int data_w, int sx, int sy, int win_w, int win_h);
-
-/* 统一的哈希函数声明 (唯一方法: Compass aHash) */
-extern void compass_ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
-                               int data_w, int sx, int sy, int win_w, int win_h);
-extern void compass_ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                                int data_w, int sx, int sy, int win_w, int win_h);
+ *  计算在 feature_window.c 中实现为三层整数滚动:
+ *    N (满密度子窗口和) → R (行子窗口和) → M (窗口总和),
+ *   Compass-aHash 由 64-bit 比特矩阵 + 掩码/popcount 拼装。
+ * ============================================================ */
 
 /**
  * compute_pixel_window_feature - 像素量化 + 滑动窗口哈希 + 线性变换
@@ -82,8 +57,6 @@ extern void compass_ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
 int compute_pixel_window_feature(const image_t *img,
                                  feature_t features[NUM_FEATURES],
                                  int win_w, int win_h,
-                                 hash_init_fn init_fn,
-                                 hash_slide_fn slide_fn,
                                  const char *method_name,
                                  int16_t feat_x[NUM_FEATURES],
                                  int16_t feat_y[NUM_FEATURES]);
@@ -94,8 +67,6 @@ int compute_pixel_window_feature(const image_t *img,
 int compute_dct_window_feature(const dct_coeff_t *dct,
                                feature_t features[NUM_FEATURES],
                                int win_w, int win_h,
-                               hash_init_fn init_fn,
-                               hash_slide_fn slide_fn,
                                const char *method_name,
                                int16_t feat_x[NUM_FEATURES],
                                int16_t feat_y[NUM_FEATURES]);
@@ -106,8 +77,6 @@ int compute_dct_window_feature(const dct_coeff_t *dct,
 int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
                           feature_t features[NUM_FEATURES],
                           int win_w, int win_h,
-                          hash_init_fn init_fn,
-                          hash_slide_fn slide_fn,
                           const char *method_name,
                           int16_t feat_x[NUM_FEATURES],
                           int16_t feat_y[NUM_FEATURES]);

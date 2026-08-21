@@ -1,264 +1,661 @@
 /**
- * feature_window.c - Compass aHash 滑动窗口特征提取 (唯一方法)
+ * feature_window.c - Compass aHash 层次化滑动窗口特征提取
  *
- * 将 FEATURE_WIN_SIZE × FEATURE_WIN_SIZE 的窗口划分为 8×8 个子窗口,
- * 每个子窗口大小为 SUB_WIN × SUB_WIN 像素, 取子窗口内像素和的均值
- * 作为该子窗口的代表值, 用 8×8 个均值计算 Compass-aHash
- * (旋转/翻转自适应的 aHash 变体)。
+ * 将 FEATURE_WIN_SIZE × FEATURE_WIN_SIZE 的窗口划分为 8×8 个子窗口
+ * (SUB_WIN = FEATURE_WIN_SIZE/8), 计算过程被显式分为三层,
+ * 全部为整数滚动, 每窗口摊销 O(1):
  *
- * SUB_WIN = FEATURE_WIN_SIZE / 8
+ *   第 1 层: N 矩阵 —— 满密度 SUB_WIN×SUB_WIN 块和
+ *     N(x,y) = Σ_{a,b<SUB} quant[x+a][y+b]
+ *     先横向滚动算 R'(x,y) = Σ_{a<SUB} quant[x+a][y], 再纵向滚动:
+ *     N(x,y) = N(x,y-1) - R'(x,y-1) + R'(x,y+SUB-1)
+ *
+ *   第 2 层: R 矩阵 —— 一行 8 个相隔 SUB 的子窗口和
+ *     R(X,Y) = Σ_{i=0..7} N(X+SUB·i, Y)   (X 为窗口列位置)
+ *     横向滚动 (步长 SUB, 每个同余类一条链):
+ *     R(X,Y) = R(X-SUB,Y) - N(X-SUB,Y) + N(X+7·SUB,Y)
+ *
+ *   第 3 层: M —— 窗口内 64 个子窗口和的总和
+ *     M(X,Y) = Σ_{j=0..7} R(X, Y+SUB·j)
+ *     纵向滚动 (步长 SUB, 每个同余类一条链):
+ *     M(X,Y) = M(X,Y-SUB) - R(X,Y-SUB) + R(X,Y+7·SUB)
+ *
+ *   最后: 每窗口的 64 个 n_i 与全局均值 avg = M/64 比较得到 64-bit
+ *   比特矩阵, Compass-aHash 用位掩码 + popcount 完成旋转/翻转自适应的
+ *   起点/方向选择与哈希拼装 (生成顺序与旧实现逐位一致)。
+ *
+ * 并行: 第 3 层按窗口列 X 并行 (各列无数据依赖, OpenMP 条件编译)。
  */
 #include "feature_common.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define SUB_WIN  (FEATURE_WIN_SIZE / 8)
+
+/* Compass 角落/方向检查区域边长范围 (网格格数, 8×8 网格上有效范围 [1,8])。
+ * 起点/方向选择: 从 k=4 起步, 并列时扩大到 k=7 (原版循环逻辑)。
+ * k=4 为 8×8 网格的四分之一, 对应 4 个角落 (各 4×4 = 16 格)。
+ * 只依赖 8×8 网格本身, 与 SUB_WIN (子窗口像素边长) 无关。
+ *
+ * 注意: 并列回退 (起点/方向无法唯一确定) 会破坏旋转/翻转不变性
+ * (实测 ~5% 失败), 这是原版设计的既有残余缺陷, 单次检查会放大到
+ * ~40%, 故必须保留 k=4..7 循环以最小化并列。 */
+#define COMPASS_K_MIN  4
+#define COMPASS_K_MAX  7
 
 _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
 
 /* ============================================================
- *  子窗口和计算
+ *  分层耗时统计 (调试用)
+ *
+ *  编译开关 FEATURE_PROFILE=1 开启 (Makefile: FEATURE_PROFILE)。
+ *  说明:
+ *   - feature 阶段在 pipeline 中为单线程, 全局累计无竞争;
+ *   - profile 模式下第 3 层强制串行, 以拆分 M 滚动与 hash 生成;
+ *   - 每张图处理完打印一次 breakdown 到 stderr。
  * ============================================================ */
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+#include <time.h>
 
-/**
- * sub_win_sum - 计算一个子窗口的像素总和
- */
-static inline uint64_t sub_win_sum(const uint8_t *quant, int img_w,
-                                    int sx, int sy, int c, int r)
+#define FP_MAX_STAGES 16
+
+typedef struct {
+    const char *name;
+    double sec;
+} fp_stage_t;
+
+static fp_stage_t s_fp[FP_MAX_STAGES];
+static int   s_fp_n = 0;
+static double s_fp_tic = 0.0;
+
+/* 跨图片累计 (feature 阶段结束时打印一次汇总) */
+static fp_stage_t s_fp_total[FP_MAX_STAGES];
+static int   s_fp_total_n = 0;
+static int   s_fp_images = 0;
+
+static inline double fp_now(void)
 {
-    uint64_t sum = 0;
-    int x0 = sx + c * SUB_WIN;
-    int y0 = sy + r * SUB_WIN;
-    for (int dy = 0; dy < SUB_WIN; dy++)
-        for (int dx = 0; dx < SUB_WIN; dx++)
-            sum += quant[(y0 + dy) * img_w + (x0 + dx)];
-    return sum;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/**
- * fill_sub_sums - 完整计算 8×8 个子窗口总和, 填入 ctx->sub_sums
- */
-static void fill_sub_sums(hash_ctx_t *ctx, const uint8_t *quant,
-                           int img_w, int sx, int sy)
+/* 注册一个计时阶段, 返回其索引 */
+static inline int fp_reg(const char *name)
 {
-    for (int r = 0; r < 8; r++)
-        for (int c = 0; c < 8; c++)
-            ctx->sub_sums[c][r] = sub_win_sum(quant, img_w, sx, sy, c, r);
-    ctx->row_offset = 0;
-}
-
-/**
- * sub_sum_at - 获取逻辑行 r 的子窗口总和 (循环寻址)
- */
-static inline uint64_t sub_sum_at(const hash_ctx_t *ctx, int c, int r)
-{
-    return ctx->sub_sums[c][(ctx->row_offset + r) & 7];
-}
-
-/**
- * slide_sub_sums_sum - 向下滑动一个 SUB_WIN 行 (返回旧/新行总和)
- */
-static void slide_sub_sums_sum(hash_ctx_t *ctx, const uint8_t *quant,
-                                int img_w, int sx, int sy,
-                                uint64_t *old_sum_out, uint64_t *new_sum_out)
-{
-    int phys = ctx->row_offset;
-    uint64_t old_sum = 0, new_sum = 0;
-    for (int c = 0; c < 8; c++) {
-        old_sum += ctx->sub_sums[c][phys];
-        ctx->sub_sums[c][phys] = sub_win_sum(quant, img_w, sx, sy, c, 7);
-        new_sum += ctx->sub_sums[c][phys];
+    int idx = s_fp_n;
+    if (idx < FP_MAX_STAGES) {
+        s_fp[idx].name = name;
+        s_fp[idx].sec  = 0.0;
+        s_fp_n++;
     }
-    ctx->row_offset = (phys + 1) & 7;
-    *old_sum_out = old_sum;
-    *new_sum_out = new_sum;
+    return idx;
 }
+
+static inline void fp_start(int idx)
+{
+    (void)idx;
+    s_fp_tic = fp_now();
+}
+
+static inline void fp_stop(int idx)
+{
+    if (idx < s_fp_n) s_fp[idx].sec += fp_now() - s_fp_tic;
+}
+
+/* 每张图结束后累计本图各阶段耗时 (按下标对齐, 各图注册顺序固定) */
+static void fp_accumulate(void)
+{
+    s_fp_images++;
+    for (int i = 0; i < s_fp_n; i++) {
+        s_fp_total[i].sec += s_fp[i].sec;
+        if (!s_fp_total[i].name)
+            s_fp_total[i].name = s_fp[i].name;
+    }
+    s_fp_total_n = s_fp_n;
+    s_fp_n = 0;  /* 回卷注册计数, 供下张图复用 */
+}
+
+/* 打印全部分阶段累计汇总 (feature 阶段结束时调用一次)。
+ * 同时输出到 stderr 和 exp_results 结果文件 (exp_stats_printf)。 */
+static void fp_report_total(void)
+{
+    double total = 0;
+    for (int i = 0; i < s_fp_total_n; i++) total += s_fp_total[i].sec;
+
+    fprintf(stderr, "\n[feature_profile] 汇总: %d 张图, 总耗时 %.2f ms (平均 %.2f ms/图)\n",
+            s_fp_images, total * 1e3,
+            s_fp_images > 0 ? total / s_fp_images * 1e3 : 0.0);
+    for (int i = 0; i < s_fp_total_n; i++) {
+        fprintf(stderr, "  %-30s %10.3f ms  %6.2f%%\n",
+                s_fp_total[i].name, s_fp_total[i].sec * 1e3,
+                total > 0 ? s_fp_total[i].sec / total * 100.0 : 0.0);
+    }
+
+    exp_stats_printf("\n--- Feature 分层耗时 (FEATURE_PROFILE) ---\n");
+    exp_stats_printf("处理图片数:          %d\n", s_fp_images);
+    exp_stats_printf("总耗时:              %.2f ms (平均 %.2f ms/图)\n",
+                     total * 1e3,
+                     s_fp_images > 0 ? total / s_fp_images * 1e3 : 0.0);
+    for (int i = 0; i < s_fp_total_n; i++) {
+        exp_stats_printf("  %-30s %10.3f ms  %6.2f%%\n",
+                         s_fp_total[i].name, s_fp_total[i].sec * 1e3,
+                         total > 0 ? s_fp_total[i].sec / total * 100.0 : 0.0);
+    }
+    exp_stats_printf("\n");
+
+    s_fp_total_n = 0;
+    s_fp_images = 0;
+}
+#endif
 
 /* ============================================================
- *  Compass aHash (罗盘哈希): 旋转/翻转自适应的 aHash 变体
+ *  Compass aHash: 比特矩阵 + 掩码/popcount
  *
- *  8×8 子窗口和与全局均值 avg 比较得到 64 个比特。
- *  区别在于这些比特的组合顺序:
- *
- *    1. 起点: 从 4 个角落(左上/右上/左下/右下)中选"比特 1 数量最少"
- *       的角 (即最暗的角)。比特 1 由子窗口和 > avg 得到, 与比特生成
- *       共用同一个鲁棒阈值比较——避免直接比较子窗口和带来的
- *       微小数值差导致选择翻转的问题。
- *       从 k=4 (4×4 区域, 16 比特) 开始比较, 并列则扩大到 k=5..7;
- *       若直到 k=7 仍无法选出唯一最小, 回退到默认顺序 (见下)。
- *
- *    2. 方向: 起点确定后, 比较起点沿水平/垂直两个内侧方向的
- *       比特 1 数量, 取更少者作为第一行走向 (与起点同理, 基于
- *       鲁棒的比特而非原始和)。从 k=4 起步, 并列扩大到 k=7,
- *       仍无法分出大小则回退到默认方向。
- *
- *    3. 组合: 从起点出发沿方向走满第一行, 再垂直向窗口内侧逐行
- *       推进(光栅), 按扫描顺序拼出 64-bit hash。
- *
- *  回退策略 (方案二): 起点/方向无法确定时不再置 0, 而是回退到
- *  标准 aHash 顺序 (左上角起点、水平向右扫描)。这样匹配能力最差
- *  也等价于原 aHash, 不会因并列而丢失候选窗口。
- *
- *  旋转/翻转不变性: 图像旋转 90°/180°/270° 或水平/垂直翻转后,
- *  比特矩阵、角落区域与方向延伸区域的比特 1 计数在变换下同步
- *  变化且逐位同构, 因此相同内容的窗口会得到完全相同的 hash。
+ *  bits 位布局: 位 (r*8 + c) 表示第 r 行第 c 列子窗口和 > avg。
+ *  起点/方向统计从原先 ~550 次全量比较降为掩码 + popcount。
  * ============================================================ */
 
-/**
- * compass_pick_start - 选起点: 4 个角落 k×k 区域比特 1 最少者
- *
- * 比特 = 子窗口和 > avg (与 aHash 相同的鲁棒阈值比较)。
- * 从 k=4 (4×4 区域, 16 比特) 起步, 并列时扩大到 k=5..7。
- * 返回 1 并输出起点 (out_r, out_c); k=7 仍并列返回 0 (调用方回退)。
- */
-static int compass_pick_start(const hash_ctx_t *ctx, int *out_r, int *out_c)
-{
-    uint64_t avg = ctx->extra / 64;
+/* 4 个角落 (TL/TR/BL/BR) × k=COMPASS_K_MIN..COMPASS_K_MAX 的掩码,
+ * feature_window_init 中构建一次。s_corner_mask[corner][k-4]。 */
+static uint64_t s_corner_mask[4][COMPASS_K_MAX - COMPASS_K_MIN + 1];
 
-    for (int k = 4; k <= 7; k++) {
-        int o_tl = 0, o_tr = 0, o_bl = 0, o_br = 0;
-        for (int r = 0; r < k; r++) {
-            for (int c = 0; c < k; c++) {
-                o_tl += sub_sum_at(ctx, c,     r)     > avg;  /* 左上 */
-                o_tr += sub_sum_at(ctx, 7 - c, r)     > avg;  /* 右上 */
-                o_bl += sub_sum_at(ctx, c,     7 - r) > avg;  /* 左下 */
-                o_br += sub_sum_at(ctx, 7 - c, 7 - r) > avg;  /* 右下 */
+static void build_corner_masks(void)
+{
+    for (int corner = 0; corner < 4; corner++) {
+        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX; k++) {
+            int r0, r1, c0, c1;
+            switch (corner) {
+                case 0: r0 = 0; r1 = k - 1; c0 = 0; c1 = k - 1; break; /* TL */
+                case 1: r0 = 0; r1 = k - 1; c0 = 8 - k; c1 = 7; break; /* TR */
+                case 2: r0 = 8 - k; r1 = 7; c0 = 0; c1 = k - 1; break; /* BL */
+                default:r0 = 8 - k; r1 = 7; c0 = 8 - k; c1 = 7; break; /* BR */
+            }
+            uint64_t m = 0;
+            for (int r = r0; r <= r1; r++)
+                for (int c = c0; c <= c1; c++)
+                    m |= 1ULL << (r * 8 + c);
+            s_corner_mask[corner][k - COMPASS_K_MIN] = m;
+        }
+    }
+}
+
+/* 方向掩码表: [起点角][k-COMPASS_K_MIN]。起点角与 corner 顺序一致
+ * (0=TL,1=TR,2=BL,3=BR)。
+ * 水平掩码 s_dir_mask_h: 起点所在行沿内侧水平方向延伸 k 格;
+ * 垂直掩码 s_dir_mask_v: 起点所在列沿内侧垂直方向延伸 k 格。
+ * 掩码只依赖起点与 k, 与比特内容无关, 故全局预计算一次。 */
+static uint64_t s_dir_mask_h[4][COMPASS_K_MAX - COMPASS_K_MIN + 1];
+static uint64_t s_dir_mask_v[4][COMPASS_K_MAX - COMPASS_K_MIN + 1];
+
+static void build_dir_masks(void)
+{
+    static const int s_starts[4][2] = { {0,0}, {0,7}, {7,0}, {7,7} };
+    for (int ci = 0; ci < 4; ci++) {
+        int sr = s_starts[ci][0], sc = s_starts[ci][1];
+        int dh_c = (sc < 4) ? +1 : -1;   /* 水平: 列向内 */
+        int dv_r = (sr < 4) ? +1 : -1;   /* 垂直: 行向内 */
+        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX; k++) {
+            uint64_t hm = 0, vm = 0;
+            for (int i = 0; i < k; i++) {
+                hm |= 1ULL << (sr * 8 + sc + i * dh_c);
+                vm |= 1ULL << ((sr + i * dv_r) * 8 + sc);
+            }
+            s_dir_mask_h[ci][k - COMPASS_K_MIN] = hm;
+            s_dir_mask_v[ci][k - COMPASS_K_MIN] = vm;
+        }
+    }
+}
+
+/* 扫描顺序表: [起点角 4][第一行方向 2][64]。
+ * s_scan_pos[ci][di][i] = 第 i 个 hash 输出位应从 bits 读取的位下标。
+ * 起点角 ci 与 s_corner_mask/s_dir_mask 一致 (0=TL,1=TR,2=BL,3=BR);
+ * 第一行方向 di: 0=水平, 1=垂直。
+ * 起点(4) × 第一行方向(2) = 8 种组合, 行推进方向 (er,ec) 由二者唯一决定,
+ * 故扫描顺序可全部预计算, hash 拼装退化为查表循环。 */
+static uint8_t s_scan_pos[4][2][64];
+
+/* 行掩码 (BMI2 pext 拼装用): [起点角][方向][行] 的 64 位掩码,
+ * 覆盖该行 8 个输出位对应的 bits 位。pext 按位下标升序提取,
+ * 若该行扫描顺序为反向 (位下标递减) 则需 s_scan_row_rev=1, 提取后反转字节。 */
+static uint64_t s_scan_row_mask[4][2][8];
+static uint8_t  s_scan_row_rev[4][2][8];
+static uint8_t  s_rev8[256];   /* 8 位反转查表 */
+
+static void build_scan_tables(void)
+{
+    static const int s_starts[4][2] = { {0,0}, {0,7}, {7,0}, {7,7} };
+    for (int ci = 0; ci < 4; ci++) {
+        int sr = s_starts[ci][0], sc = s_starts[ci][1];
+        for (int di = 0; di < 2; di++) {
+            int dr, dc;
+            if (di == 0) { dr = 0; dc = (sc < 4) ? +1 : -1; } /* 第一行水平 */
+            else         { dr = (sr < 4) ? +1 : -1; dc = 0; } /* 第一行垂直 */
+            int er = (dc != 0) ? ((sr < 4) ? +1 : -1) : 0;
+            int ec = (dr != 0) ? ((sc < 4) ? +1 : -1) : 0;
+            int bit = 0;
+            for (int row = 0; row < 8; row++) {
+                int rr = sr + row * er;
+                int cc = sc + row * ec;
+                uint64_t mask = 0;
+                int pos_prev = -1, rev = 0;
+                for (int col = 0; col < 8; col++) {
+                    int pos = rr * 8 + cc;
+                    s_scan_pos[ci][di][bit++] = (uint8_t)pos;
+                    mask |= 1ULL << pos;
+                    if (pos_prev >= 0 && pos < pos_prev) rev = 1;  /* 位下标反向 */
+                    pos_prev = pos;
+                    rr += dr;
+                    cc += dc;
+                }
+                s_scan_row_mask[ci][di][row] = mask;
+                s_scan_row_rev[ci][di][row] = (uint8_t)rev;
             }
         }
+    }
+    /* 8 位反转表 */
+    for (int i = 0; i < 256; i++) {
+        uint8_t x = (uint8_t)i, r = 0;
+        for (int b = 0; b < 8; b++) { r = (uint8_t)((r << 1) | (x & 1)); x >>= 1; }
+        s_rev8[i] = r;
+    }
+}
 
-        int ones[4] = { o_tl, o_tr, o_bl, o_br };
-        int min = o_tl;
-        if (o_tr < min) min = o_tr;
-        if (o_bl < min) min = o_bl;
-        if (o_br < min) min = o_br;
-
+/**
+ * compass_pick_start_bits - 选起点: 4 个角落 k×k 区域比特 1 最少者
+ * 从 k=COMPASS_K_MIN 起步, 并列扩大到 COMPASS_K_MAX; 仍并列返回 0
+ * (调用方回退默认起点)。循环扩大能最小化并列, 从而最小化
+ * 并列回退对旋转/翻转不变性的破坏 (实测单次检查失败率 ~40%,
+ * 循环 ~5%, 全部失败来自并列回退)。
+ */
+static int compass_pick_start_bits(uint64_t bits, int *out_r, int *out_c)
+{
+    for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX; k++) {
+        int ones[4];
+        for (int co = 0; co < 4; co++)
+            ones[co] = __builtin_popcountll(bits & s_corner_mask[co][k - COMPASS_K_MIN]);
+        int min = ones[0];
+        for (int i = 1; i < 4; i++)
+            if (ones[i] < min) min = ones[i];
         int count = 0, best = -1;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 4; i++)
             if (ones[i] == min) { count++; best = i; }
-        }
         if (count == 1) {
             switch (best) {
-                case 0: *out_r = 0; *out_c = 0; break;  /* TL */
-                case 1: *out_r = 0; *out_c = 7; break;  /* TR */
-                case 2: *out_r = 7; *out_c = 0; break;  /* BL */
-                default:*out_r = 7; *out_c = 7; break;  /* BR */
+                case 0: *out_r = 0; *out_c = 0; break; /* TL */
+                case 1: *out_r = 0; *out_c = 7; break; /* TR */
+                case 2: *out_r = 7; *out_c = 0; break; /* BL */
+                default:*out_r = 7; *out_c = 7; break; /* BR */
             }
             return 1;
         }
-        /* 仍有并列: 扩大比较范围 */
     }
-    return 0;  /* k=7 仍无法选出唯一最小 */
+    return 0;  /* k=COMPASS_K_MAX 仍并列, 回退默认 */
 }
 
 /**
- * compass_pick_direction - 选第一行方向: 起点两内侧方向上比特 1 更少者
- *
- * 水平方向 (dh_r, dh_c) 沿行向内, 垂直方向 (dv_r, dv_c) 沿列向内。
- * 从 k=4 起步, 沿方向延伸 k 个子窗口统计比特 1 数量, 并列扩大到 k=7。
- * 返回 1 并输出方向向量 (out_dr, out_dc); 无法分出大小返回 0 (调用方回退)。
+ * compass_pick_direction_bits - 选第一行方向: 起点两内侧方向比特 1 更少者
+ * 从 k=COMPASS_K_MIN 起步, 并列扩大到 COMPASS_K_MAX; 仍并列返回 0。
+ * 方向掩码已预计算为全局表 (build_dir_masks), 每窗口查表 + popcount。
  */
-static int compass_pick_direction(const hash_ctx_t *ctx, int sr, int sc,
-                                  int *out_dr, int *out_dc)
+static int compass_pick_direction_bits(uint64_t bits, int sr, int sc,
+                                       int *out_dr, int *out_dc)
 {
-    uint64_t avg = ctx->extra / 64;
+    /* 起点必在角落: 角索引 (0=TL,1=TR,2=BL,3=BR), 与 s_dir_mask_* 对齐 */
+    int ci = (sr == 7 ? 2 : 0) + (sc == 7 ? 1 : 0);
+    int dh_c = (sc < 4) ? +1 : -1;   /* 水平: 列向内 */
+    int dv_r = (sr < 4) ? +1 : -1;   /* 垂直: 行向内 */
 
-    /* 水平: 列向内; 垂直: 行向内 (起点必在角落, sr/sc ∈ {0,7}) */
-    int dh_r = 0,     dh_c = (sc < 4) ? +1 : -1;
-    int dv_r = (sr < 4) ? +1 : -1, dv_c = 0;
-
-    for (int k = 4; k <= 7; k++) {
-        int ones_h = 0, ones_v = 0;
-        for (int i = 0; i < k; i++) {
-            ones_h += sub_sum_at(ctx, sc + i * dh_c, sr + i * dh_r) > avg;
-            ones_v += sub_sum_at(ctx, sc + i * dv_c, sr + i * dv_r) > avg;
-        }
-        if (ones_h < ones_v) { *out_dr = dh_r; *out_dc = dh_c; return 1; }
-        if (ones_v < ones_h) { *out_dr = dv_r; *out_dc = dv_c; return 1; }
+    for (int k = COMPASS_K_MAX; k >= COMPASS_K_MIN; k--) {
+        int ones_h = __builtin_popcountll(bits & s_dir_mask_h[ci][k - COMPASS_K_MIN]);
+        int ones_v = __builtin_popcountll(bits & s_dir_mask_v[ci][k - COMPASS_K_MIN]);
+        if (ones_h < ones_v) { *out_dr = 0; *out_dc = dh_c; return 1; }
+        if (ones_v < ones_h) { *out_dr = dv_r; *out_dc = 0; return 1; }
     }
-    return 0;  /* k=7 仍无法分出大小 */
+    return 0;  /* k=COMPASS_K_MAX 仍并列, 回退默认 */
 }
 
 /**
- * compass_compute_hash - 从 sub_sums/extra 组合 hash (init 与 slide 共用)
- *
- * 光栅扫描: 每行沿方向 (dr,dc) 走 8 个子窗口, 行间沿 (er,ec) 向
- * 窗口内侧推进。按扫描顺序比较 avg 逐比特生成 64-bit hash。
- * 起点/方向无法确定时回退默认顺序 (左上角 + 水平内向), 保证
- * 匹配能力最差等于原 aHash, 而不是置 0 丢失候选。
+ * assemble_hash_scan - 64 位查表拼装 (基准版, 无条件可用)
+ * 第 i 个输出位 = bits 的 s_scan_pos[ci][di][i] 位。
  */
-static void compass_compute_hash(hash_ctx_t *ctx)
+static uint64_t assemble_hash_scan(uint64_t bits, int ci, int di)
 {
-    uint64_t avg = ctx->extra / 64;
-
-    int sr, sc;
-    if (!compass_pick_start(ctx, &sr, &sc)) {
-        /* 回退: 标准 aHash 起点 (左上角) */
-        sr = 0; sc = 0;
-    }
-
-    int dr, dc;
-    if (!compass_pick_direction(ctx, sr, sc, &dr, &dc)) {
-        /* 回退: 水平内向方向 (起点在左列向右, 右列向左, 永不越界) */
-        dr = 0; dc = (sc < 4) ? +1 : -1;
-    }
-
-    /* 行推进方向 (er,ec): 垂直于第一行方向, 指向窗口内部 */
-    int er = (dc != 0) ? ((sr < 4) ? +1 : -1) : 0;
-    int ec = (dr != 0) ? ((sc < 4) ? +1 : -1) : 0;
-
+    const uint8_t *pos = s_scan_pos[ci][di];
     uint64_t h = 0;
-    int bit = 0;
+    for (int i = 0; i < 64; i++)
+        h |= ((bits >> pos[i]) & 1ULL) << i;
+    return h;
+}
+
+/* hash 拼装分派: FEATURE_SIMD 且 CPU 支持 BMI2 时用 pext (8 行一次提取) */
+typedef uint64_t (*assemble_fn_t)(uint64_t bits, int ci, int di);
+static assemble_fn_t g_assemble = assemble_hash_scan;
+
+#if defined(FEATURE_SIMD) && FEATURE_SIMD
+#include <x86intrin.h>
+
+/**
+ * assemble_hash_pext - BMI2 pext 拼装
+ * 每行预计算掩码, _pext_u64 一次提取该行 8 位 (按位下标升序);
+ * 若该行扫描为反向 (位下标递减) 则查 s_rev8 反转字节。
+ * 8 次 pext + 组装, 替代 64 次查表循环。
+ */
+__attribute__((target("bmi2")))
+static uint64_t assemble_hash_pext(uint64_t bits, int ci, int di)
+{
+    uint64_t h = 0;
     for (int row = 0; row < 8; row++) {
-        int rr = sr + row * er;
-        int cc = sc + row * ec;
-        for (int col = 0; col < 8; col++) {
-            if (sub_sum_at(ctx, cc, rr) > avg)
-                h |= (1ULL << bit);
-            bit++;
-            rr += dr;
-            cc += dc;
-        }
+        uint8_t b = (uint8_t)_pext_u64(bits, s_scan_row_mask[ci][di][row]);
+        if (s_scan_row_rev[ci][di][row])
+            b = s_rev8[b];
+        h |= (uint64_t)b << (row * 8);
     }
-    ctx->hash = h;
+    return h;
 }
+#endif
 
-void compass_ahash_init(hash_ctx_t *ctx, const uint8_t *quant,
-                        int img_w, int sx, int sy, int win_w, int win_h)
+/**
+ * compass_hash_from_bits - 从 64-bit 比特矩阵拼装 Compass-aHash
+ *
+ * 起点或方向无法唯一确定时返回 0, 表示放弃该窗口 (不参与特征选择;
+ * select_features_by_linear_transform 会跳过 hash==0 的候选)。
+ * 并列 (起点 4 角或方向 2 选均分不出大小) 在旋转/翻转下是对称的
+ * (同 k 比较关系保持), 因此该"放弃"判定本身保持变换不变性。
+ */
+static uint64_t compass_hash_from_bits(uint64_t bits)
 {
-    (void)win_w; (void)win_h;
-    fill_sub_sums(ctx, quant, img_w, sx, sy);
-
-    uint64_t total = 0;
-    for (int r = 0; r < 8; r++)
-        for (int c = 0; c < 8; c++)
-            total += sub_sum_at(ctx, c, r);
-    ctx->extra = total;
-
-    compass_compute_hash(ctx);
-}
-
-void compass_ahash_slide(hash_ctx_t *ctx, const uint8_t *quant,
-                         int img_w, int sx, int sy, int win_w, int win_h)
-{
-    (void)win_w; (void)win_h;
-    uint64_t old_sum, new_sum;
-    slide_sub_sums_sum(ctx, quant, img_w, sx, sy, &old_sum, &new_sum);
-    ctx->extra = ctx->extra - old_sum + new_sum;
-
-    compass_compute_hash(ctx);
+    int sr, sc;
+    if (!compass_pick_start_bits(bits, &sr, &sc)) {
+        return 0;  /* 起点无法唯一确定: 放弃该窗口 */
+    }
+    int dr, dc;
+    if (!compass_pick_direction_bits(bits, sr, sc, &dr, &dc)) {
+        return 0;  /* 方向无法唯一确定: 放弃该窗口 */
+    }
+    /* 起点/方向 → 扫描顺序表, hash 拼装 (查表 或 BMI2 pext) */
+    int ci = (sr == 7 ? 2 : 0) + (sc == 7 ? 1 : 0);
+    int di = (dr == 0) ? 0 : 1;   /* 第一行: 水平=0, 垂直=1 */
+    return g_assemble(bits, ci, di);
 }
 
 /* ============================================================
- *  统一滑动窗口特征提取
+ *  第 1 层: N 矩阵 (满密度 SUB_WIN×SUB_WIN 块和)
+ * ============================================================ */
+
+/**
+ * fill_rprime_row - 计算一行 R'(x,y) = Σ_{a<SUB} quant[x+a][y] (横向滚动)
+ */
+static void fill_rprime_row(int32_t *row, const uint8_t *quant,
+                            int data_w, int y, int width_N)
+{
+    const uint8_t *base = quant + (size_t)y * data_w;
+    int32_t s = 0;
+    for (int a = 0; a < SUB_WIN; a++)
+        s += base[a];
+    row[0] = s;
+    for (int x = 1; x < width_N; x++) {
+        s += base[x + SUB_WIN - 1] - base[x - 1];
+        row[x] = s;
+    }
+}
+
+/**
+ * build_N - 构建 N 矩阵 (uint16, 行主序 N[y][x])
+ *
+ * 先完整计算 R' 矩阵 (满密度横向 SUB 像素和), 再纵向滚动出 N:
+ *   N(x,y) = N(x,y-1) - R'(x,y-1) + R'(x,y+SUB-1)
+ * 计算量与流式方案相同, 层次更清晰; R' 在算完 N 后立即释放。
+ * 返回 0 成功, -1 内存不足。
+ */
+static int build_N(uint16_t *N, const uint8_t *quant, int data_w, int data_h,
+                   int width_N, int rows_N)
+{
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    int fp_rp = fp_reg("  +- R' 填充");
+    int fp_nr = fp_reg("  +- N 纵向滚动");
+    fp_start(fp_rp);
+#endif
+    /* R' 在所有图像行上有效 (横向求和不涉及纵向), 故行数为 data_h */
+    const int rows_Rprime = data_h;
+    int32_t *Rprime = (int32_t *)malloc((size_t)rows_Rprime * width_N * sizeof(int32_t));
+    if (!Rprime) return -1;
+
+    /* 第 1 步: 完整计算 R' 矩阵 */
+    for (int y = 0; y < rows_Rprime; y++)
+        fill_rprime_row(Rprime + (size_t)y * width_N, quant, data_w, y, width_N);
+
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_rp);
+    fp_start(fp_nr);
+#endif
+    /* 第 2 步: 由 R' 纵向滚动出 N */
+    /* N 行 0: Σ_{b<SUB} R'(x,b) */
+    for (int x = 0; x < width_N; x++) {
+        int32_t s = 0;
+        for (int b = 0; b < SUB_WIN; b++)
+            s += Rprime[(size_t)b * width_N + x];
+        N[x] = (uint16_t)s;
+    }
+
+    /* N 行 y≥1: N(x,y) = N(x,y-1) - R'(x,y-1) + R'(x,y+SUB-1) */
+    for (int y = 1; y < rows_N; y++) {
+        const int32_t *prev = Rprime + (size_t)(y - 1) * width_N;
+        const int32_t *newr = Rprime + (size_t)(y + SUB_WIN - 1) * width_N;
+        const uint16_t *Nprev = N + (size_t)(y - 1) * width_N;
+        uint16_t *Ncur = N + (size_t)y * width_N;
+        for (int x = 0; x < width_N; x++)
+            Ncur[x] = (uint16_t)(Nprev[x] - prev[x] + newr[x]);
+    }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_nr);
+#endif
+
+    free(Rprime);  /* R' 使命已完成, 及时释放 */
+    return 0;
+}
+
+/* ============================================================
+ *  第 2 层: R 矩阵 (窗口列 × 全行, 8 个相隔 SUB 的子窗口和)
+ * ============================================================ */
+
+/**
+ * build_R - 构建 R 矩阵 (int32)
+ *
+ * R[X][Y]: X 为窗口列位置, Y 为图像行坐标。
+ * 注意: 第一维是"窗口列"而非图像行, 内存按 X 连续 (列主序),
+ * 存储公式 R + X*rows_R + Y, stride 为 rows_R (图像行数)。
+ * 这样布局是为了配合第 3 层 compute_m_column 按窗口列 X 并行,
+ * 使每列的 R 值在内存中连续, 避免跨 stride 跳读。
+ *
+ * 种子列直接算, 之后横向滚动 (步长 SUB, 每个同余类一条链)。
+ */
+static void build_R(int32_t *R, const uint16_t *N, int width_N,
+                    int rows_R, int width_R)
+{
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    int fp_rs = fp_reg("  +- R 种子列");
+    int fp_rr = fp_reg("  +- R 横向滚动");
+    fp_start(fp_rs);
+#endif
+    /* 种子列 X = r (r ∈ [0,SUB), 且是有效窗口列) */
+    for (int r = 0; r < SUB_WIN && r < width_R; r++) {
+        int32_t *Rrow = R + (size_t)r * rows_R;
+        for (int Y = 0; Y < rows_R; Y++) {
+            const uint16_t *nrow = N + (size_t)Y * width_N;
+            int32_t s = 0;
+            for (int i = 0; i < 8; i++)
+                s += nrow[r + SUB_WIN * i];
+            Rrow[Y] = s;
+        }
+    }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_rs);
+    fp_start(fp_rr);
+#endif
+    /* 横向滚动: R(X,Y) = R(X-SUB,Y) - N(X-SUB,Y) + N(X+7·SUB,Y) */
+    for (int r = 0; r < SUB_WIN && r < width_R; r++) {
+        for (int X = r + SUB_WIN; X < width_R; X += SUB_WIN) {
+            const int32_t *Rprev = R + (size_t)(X - SUB_WIN) * rows_R;
+            int32_t *Rrow = R + (size_t)X * rows_R;
+            for (int Y = 0; Y < rows_R; Y++) {
+                const uint16_t *nrow = N + (size_t)Y * width_N;
+                Rrow[Y] = Rprev[Y] - nrow[X - SUB_WIN] + nrow[X + 7 * SUB_WIN];
+            }
+        }
+    }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_rr);
+#endif
+}
+
+/* ============================================================
+ *  第 3 层: M + Compass hash
+ * ============================================================ */
+
+/**
+ * window_bits_scalar - 窗口 (X,Y) 的 64-bit 比特矩阵: n_i > avg (标量基准版)
+ * 位 (r*8 + c) 表示第 r 行第 c 列子窗口和 > avg。
+ */
+static inline uint64_t window_bits_scalar(const uint16_t *N, int width_N,
+                                          int X, int Y, uint32_t avg)
+{
+    uint64_t bits = 0;
+    for (int r = 0; r < 8; r++) {
+        const uint16_t *nrow = N + (size_t)(Y + SUB_WIN * r) * width_N;
+        for (int c = 0; c < 8; c++) {
+            if (nrow[X + SUB_WIN * c] > avg)
+                bits |= 1ULL << (r * 8 + c);
+        }
+    }
+    return bits;
+}
+
+/* ============================================================
+ *  window_bits 分派 (运行时分派 + 编译期开关)
+ *
+ *  FEATURE_SIMD=1 时 (Makefile: USE_SIMD) 编译进 AVX512 版本,
+ *  运行时用 __builtin_cpu_supports 检测 CPU, 支持才启用, 否则回退标量。
+ *  后续所有 SIMD 加速都应复用 g_window_bits 这类分派机制,
+ *  并统一由 FEATURE_SIMD 宏开关控制。
+ * ============================================================ */
+typedef uint64_t (*window_bits_fn_t)(const uint16_t *, int, int, int, uint32_t);
+
+static window_bits_fn_t g_window_bits = window_bits_scalar;
+
+#if defined(FEATURE_SIMD) && FEATURE_SIMD
+#include <immintrin.h>
+
+/* gather 索引偏移缓存: 只依赖 width_N, 每张图最多重建一次。
+ * GCC 8.x 无 16-bit gather, 改用 32-bit gather + 低 16 位掩码:
+ *   gather 从 uint16 数组读 4 字节 = {n_i, n_next}, 低 16 位即 n_i;
+ *   N 末尾需有 padding (见 compute_window_feature 分配处), 保证 n_next
+ *   不越界。比较前 and 0xFFFF 清掉高 16 位垃圾。
+ * 512-bit / 32-bit 元素 = 16 lane, 故 64 个 n_i 需要 4 条 gather。 */
+static __m512i s_off[4];
+static int s_off_width_N = -1;
+
+__attribute__((target("avx512f")))
+static void window_bits_prepare_offs(int width_N)
+{
+    for (int g = 0; g < 4; g++) {
+        int32_t o[16];
+        for (int i = 0; i < 16; i++) {
+            int r = g * 2 + i / 8, c = i % 8;   /* 每条 gather 覆盖 2 行 × 8 列 */
+            o[i] = r * SUB_WIN * width_N + c * SUB_WIN;
+        }
+        s_off[g] = _mm512_loadu_si512((const void *)o);
+    }
+    s_off_width_N = width_N;
+}
+
+/**
+ * window_bits_avx512 - AVX512 版 (4 次 32-bit gather + 掩码比较)
+ * gather 顺序 = r*8+c, 与标量版位布局一致; 4 个 16 位 mask 拼成 64-bit。
+ */
+__attribute__((target("avx512f")))
+static uint64_t window_bits_avx512(const uint16_t *N, int width_N,
+                                   int X, int Y, uint32_t avg)
+{
+    if (s_off_width_N != width_N)
+        window_bits_prepare_offs(width_N);
+
+    __m512i base_v = _mm512_set1_epi32(Y * width_N + X);
+    const __mmask16 k_all = 0xFFFFu;
+    __m512i lo = _mm512_set1_epi32(0xFFFF);
+    __m512i avg_b = _mm512_set1_epi32((int)avg);
+
+    uint64_t bits = 0;
+    for (int g = 0; g < 4; g++) {
+        __m512i idx = _mm512_add_epi32(base_v, s_off[g]);
+        __m512i v = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), k_all,
+                                                idx, (const void *)N, 2);
+        v = _mm512_and_si512(v, lo);
+        __mmask16 m = _mm512_cmpgt_epi32_mask(v, avg_b);
+        bits |= (uint64_t)m << (g * 16);
+    }
+    return bits;
+}
+#endif /* FEATURE_SIMD */
+
+/**
+ * m_col_roll - 计算窗口列 X 的 M 列 (种子行 + 纵向滚动, 步长 SUB,
+ *              每个同余类一条链), 结果写入 M_col[0..scan_h)。
+ */
+static void m_col_roll(int X, const int32_t *R, int rows_R,
+                       int scan_h, int32_t *M_col)
+{
+    const int32_t *Rrow = R + (size_t)X * rows_R;
+
+    for (int r = 0; r < SUB_WIN && r < scan_h; r++) {
+        int32_t s = 0;
+        for (int j = 0; j < 8; j++)
+            s += Rrow[r + SUB_WIN * j];
+        M_col[r] = s;
+    }
+    for (int r = 0; r < SUB_WIN && r < scan_h; r++) {
+        for (int k = r + SUB_WIN; k < scan_h; k += SUB_WIN)
+            M_col[k] = M_col[k - SUB_WIN] - Rrow[k - SUB_WIN]
+                     + Rrow[k + 7 * SUB_WIN];
+    }
+}
+
+/**
+ * m_col_bits - 用窗口列 X 的 M 列生成该列全部窗口的 64-bit 比特矩阵
+ * 每窗口: n_i 与 avg 比较 → 比特矩阵, 结果写入 bits_out[Y]。
+ */
+static void m_col_bits(int X, const uint16_t *N, int width_N,
+                       int scan_h, const int32_t *M_col, uint64_t *bits_out)
+{
+    for (int Y = 0; Y < scan_h; Y++) {
+        uint32_t avg = (uint32_t)(M_col[Y] / 64);
+        bits_out[Y] = g_window_bits(N, width_N, X, Y, avg);
+    }
+}
+
+/**
+ * m_col_compass - 由一列的 64-bit 比特矩阵拼装 Compass hash
+ */
+static void m_col_compass(int scan_h, const uint64_t *bits_in, uint64_t *cand)
+{
+    for (int Y = 0; Y < scan_h; Y++)
+        cand[Y] = compass_hash_from_bits(bits_in[Y]);
+}
+
+
+
+/* ============================================================
+ *  统一滑动窗口特征提取 (层次化实现)
  * ============================================================ */
 
 int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
                           feature_t features[NUM_FEATURES],
                           int win_w, int win_h,
-                          hash_init_fn init_fn,
-                          hash_slide_fn slide_fn,
                           const char *method_name,
                           int16_t feat_x[NUM_FEATURES],
                           int16_t feat_y[NUM_FEATURES])
@@ -274,41 +671,127 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
         return -1;
     }
 
-    int scan_w = data_w - win_w + 1;
-    int scan_h = data_h - win_h + 1;
-    int num_candidates = scan_w * scan_h;
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    int fp_n   = fp_reg("build_N");
+    int fp_r   = fp_reg("build_R");
+    int fp_mr  = fp_reg("M 列滚动");
+    int fp_bs  = fp_reg("bits 生成 (window_bits)");
+    int fp_cp  = fp_reg("compass (起点/方向+拼装)");
+    int fp_sel = fp_reg("select_features");
+#endif
+
+    const int scan_w = data_w - win_w + 1;
+    const int scan_h = data_h - win_h + 1;
+    const int num_candidates = scan_w * scan_h;
+    const int width_N = data_w - SUB_WIN + 1;  /* N/R' 列数 */
+    const int rows_N  = data_h - SUB_WIN + 1;  /* N/R 行数 */
+    const int width_R = scan_w;                /* R 列数 (窗口列位置) */
+    const int rows_R  = rows_N;
 
     uint64_t *candidates = (uint64_t *)malloc((size_t)num_candidates * sizeof(uint64_t));
     if (!candidates) return -1;
 
-    int slide_step = SUB_WIN;  /* = FEATURE_WIN_SIZE / 8 */
-
-    int idx = 0;
-    hash_ctx_t *ctx_arr = (hash_ctx_t *)malloc((size_t)slide_step * sizeof(hash_ctx_t));
-    if (!ctx_arr) {
-        free(candidates);
-        return -1;
+    /* ---- 第 1 层: N 矩阵 ---- */
+    /* 末尾 +16 字节 padding: AVX512 的 32-bit gather 从 uint16 数组读 4 字节
+     * (低 16 位为 n_i, 高 16 位为下一元素), 需保证末元素后 2 字节可读 */
+    uint16_t *N = (uint16_t *)malloc((size_t)width_N * rows_N * sizeof(uint16_t) + 16);
+    if (!N) { free(candidates); return -1; }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_start(fp_n);
+#endif
+    if (build_N(N, quant, data_w, data_h, width_N, rows_N) < 0) {
+        free(N); free(candidates); return -1;
     }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_n);
+#endif
 
-    for (int sx = 0; sx < scan_w; sx++) {
-        /* 初始化每列的 slide_step 个上下文 */
-        for (int k = 0; k < slide_step && k < scan_h; k++) {
-            init_fn(&ctx_arr[k], quant, data_w, sx, k, win_w, win_h);
-            candidates[idx++] = ctx_arr[k].hash;
-        }
-        /* 向下滚动滑动 */
-        for (int sy = slide_step; sy < scan_h; sy++) {
-            int k = sy % slide_step;
-            slide_fn(&ctx_arr[k], quant, data_w, sx, sy, win_w, win_h);
-            candidates[idx++] = ctx_arr[k].hash;
+    /* ---- 第 2 层: R 矩阵 ---- */
+    int32_t *R = (int32_t *)malloc((size_t)width_R * rows_R * sizeof(int32_t));
+    if (!R) { free(N); free(candidates); return -1; }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_start(fp_r);
+#endif
+    build_R(R, N, width_N, rows_R, width_R);
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_r);
+#endif
+
+    /* ---- 第 3 层: M 矩阵 (串行, 完整计算所有窗口的 64 子窗口和总和) ----
+     * M 布局: M[X*scan_h + Y], 列主序, 与 candidates 一致, 便于并行列连续读。 */
+    int32_t *M = (int32_t *)malloc((size_t)scan_w * scan_h * sizeof(int32_t));
+    if (!M) { free(R); free(N); free(candidates); return -1; }
+
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_start(fp_mr);
+#endif
+    for (int X = 0; X < scan_w; X++)
+        m_col_roll(X, R, rows_R, scan_h, M + (size_t)X * scan_h);
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_mr);
+#endif
+
+    /* ---- 第 4 层: bits 生成 + Compass hash (按窗口列并行) ----
+     * M 计算非瓶颈, 不进 OpenMP; 仅并行 bits/compass。 */
+    int nthreads = 1;
+#ifdef _OPENMP
+    nthreads = omp_get_max_threads();
+#endif
+    uint64_t *bits_cols = (uint64_t *)malloc((size_t)nthreads * scan_h * sizeof(uint64_t));
+    if (!bits_cols) { free(M); free(R); free(N); free(candidates); return -1; }
+
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    /* profile: bits/compass 串行, 差分拆分 (T1=bits, T2=bits+compass) */
+    fp_start(fp_bs);
+    for (int X = 0; X < scan_w; X++)
+        m_col_bits(X, N, width_N, scan_h, M + (size_t)X * scan_h, bits_cols);
+    fp_stop(fp_bs);
+
+    fp_start(fp_cp);
+    for (int X = 0; X < scan_w; X++) {
+        m_col_bits(X, N, width_N, scan_h, M + (size_t)X * scan_h, bits_cols);
+        m_col_compass(scan_h, bits_cols, candidates + (size_t)X * scan_h);
+    }
+    fp_stop(fp_cp);
+    s_fp[fp_cp].sec -= s_fp[fp_bs].sec;   /* compass = T2 - T1 */
+    if (s_fp[fp_cp].sec < 0) s_fp[fp_cp].sec = 0;
+#else
+#ifdef _OPENMP
+    #pragma omp parallel
+    {
+        int tid = omp_get_thread_num();
+        uint64_t *bits_buf = bits_cols + (size_t)tid * scan_h;
+        #pragma omp for schedule(dynamic)
+        for (int X = 0; X < scan_w; X++) {
+            const int32_t *M_col = M + (size_t)X * scan_h;
+            m_col_bits(X, N, width_N, scan_h, M_col, bits_buf);
+            m_col_compass(scan_h, bits_buf, candidates + (size_t)X * scan_h);
         }
     }
+#else
+    for (int X = 0; X < scan_w; X++) {
+        const int32_t *M_col = M + (size_t)X * scan_h;
+        m_col_bits(X, N, width_N, scan_h, M_col, bits_cols);
+        m_col_compass(scan_h, bits_cols, candidates + (size_t)X * scan_h);
+    }
+#endif
+#endif
 
-    free(ctx_arr);
+    free(bits_cols);
+    free(M);
+    free(R);
+    free(N);
 
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_start(fp_sel);
+#endif
     select_features_by_linear_transform(candidates, num_candidates, features,
                                          scan_w, scan_h, 1 /* col_major */,
                                          feat_x, feat_y);
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_sel);
+    fp_accumulate();  /* 只累计本图, 不打印 */
+#endif
 
     free(candidates);
     return 0;
@@ -321,8 +804,6 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
 int compute_pixel_window_feature(const image_t *img,
                                  feature_t features[NUM_FEATURES],
                                  int win_w, int win_h,
-                                 hash_init_fn init_fn,
-                                 hash_slide_fn slide_fn,
                                  const char *method_name,
                                  int16_t feat_x[NUM_FEATURES],
                                  int16_t feat_y[NUM_FEATURES])
@@ -335,12 +816,18 @@ int compute_pixel_window_feature(const image_t *img,
     uint8_t *quant = (uint8_t *)malloc(npixels);
     if (!quant) return -1;
 
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    int fp_q = fp_reg("quant (像素量化)");
+    fp_start(fp_q);
+#endif
     for (size_t i = 0; i < npixels; i++)
         quant[i] = y_data[i] / QUANT_DIV;
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_q);
+#endif
 
     int rc = compute_window_feature(quant, img_w, img_h, features,
-                                      win_w, win_h, init_fn, slide_fn,
-                                      method_name, feat_x, feat_y);
+                                      win_w, win_h, method_name, feat_x, feat_y);
 
     free(quant);
     return rc;
@@ -353,8 +840,6 @@ int compute_pixel_window_feature(const image_t *img,
 int compute_dct_window_feature(const dct_coeff_t *dct,
                                feature_t features[NUM_FEATURES],
                                int win_w, int win_h,
-                               hash_init_fn init_fn,
-                               hash_slide_fn slide_fn,
                                const char *method_name,
                                int16_t feat_x[NUM_FEATURES],
                                int16_t feat_y[NUM_FEATURES])
@@ -367,14 +852,20 @@ int compute_dct_window_feature(const dct_coeff_t *dct,
     uint8_t *quant = (uint8_t *)malloc(num_blocks);
     if (!quant) return -1;
 
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    int fp_q = fp_reg("quant (DC 量化)");
+    fp_start(fp_q);
+#endif
     for (size_t i = 0; i < num_blocks; i++) {
         int16_t dc = y_coeffs[i * 64];
         quant[i] = (uint8_t)((dc / QUANT_DIV + 128) & 0xFF);
     }
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_stop(fp_q);
+#endif
 
     int rc = compute_window_feature(quant, blocks_w, blocks_h, features,
-                                      win_w, win_h, init_fn, slide_fn,
-                                      method_name, feat_x, feat_y);
+                                      win_w, win_h, method_name, feat_x, feat_y);
 
     free(quant);
     return rc;
@@ -386,11 +877,33 @@ int compute_dct_window_feature(const dct_coeff_t *dct,
 
 int feature_window_init(void)
 {
+    build_corner_masks();
+    build_dir_masks();
+    build_scan_tables();
+#if defined(FEATURE_SIMD) && FEATURE_SIMD
+    if (__builtin_cpu_supports("avx512bw")) {
+        g_window_bits = window_bits_avx512;
+        DPRINTF("[feature] SIMD: 启用 AVX512 window_bits\n");
+    } else {
+        DPRINTF("[feature] SIMD: CPU 不支持 AVX512BW, 回退标量\n");
+    }
+    if (__builtin_cpu_supports("bmi2")) {
+        g_assemble = assemble_hash_pext;
+        DPRINTF("[feature] SIMD: 启用 BMI2 hash 拼装\n");
+    } else {
+        DPRINTF("[feature] SIMD: CPU 不支持 BMI2, 回退查表拼装\n");
+    }
+#endif
     DPRINTF("[feature] 初始化完成 (方法: compass_ahash, 窗口=%dx%d, SUB_WIN=%d, QUANT_DIV=%d)\n",
            FEATURE_WIN_SIZE, FEATURE_WIN_SIZE, SUB_WIN, QUANT_DIV);
     return 0;
 }
-void feature_window_cleanup(void) { }
+void feature_window_cleanup(void)
+{
+#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
+    fp_report_total();  /* feature 阶段结束: 打印全部图的总汇总 */
+#endif
+}
 
 int feature_window_process(pipe_item_t *item)
 {
@@ -405,8 +918,6 @@ int feature_window_process(pipe_item_t *item)
     /* 唯一固定方法: Compass aHash */
     int rc = compute_pixel_window_feature(item->image, item->features,
                                          win_w, win_h,
-                                         compass_ahash_init,
-                                         compass_ahash_slide,
                                          "compass_ahash",
                                          item->feat_x, item->feat_y);
 

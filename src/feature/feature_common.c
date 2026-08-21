@@ -29,16 +29,25 @@ void select_features_by_linear_transform(const uint64_t *candidates,
     for (int f = 0; f < NUM_FEATURES; f++) {
         uint64_t k = g_lin_k[f];
         uint64_t b = g_lin_b[f];
-        uint64_t min_tf = affine_transform(candidates[0], k, b);
-        int min_idx = 0;
-        for (int i = 1; i < num_candidates; i++) {
+        uint64_t min_tf = 0;
+        int min_idx = -1;
+        for (int i = 0; i < num_candidates; i++) {
             if (candidates[i] == 0)
-                continue;
+                continue;   /* hash==0 表示无效候选 (compass 放弃窗口), 跳过 */
             uint64_t tf = affine_transform(candidates[i], k, b);
-            if (tf < min_tf) {
+            if (min_idx < 0 || tf < min_tf) {
                 min_tf = tf;
                 min_idx = i;
             }
+        }
+        if (min_idx < 0) {
+            /* 全部候选无效: 该特征置零, 坐标置 -1 */
+            memset(&features[f], 0, sizeof(feature_t));
+            if (feat_x && feat_y) {
+                feat_x[f] = -1;
+                feat_y[f] = -1;
+            }
+            continue;
         }
         uint64_to_feature(min_tf, &features[f]);
         if (feat_x && feat_y) {
