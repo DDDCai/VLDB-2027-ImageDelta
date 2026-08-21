@@ -45,12 +45,14 @@
  * 注意: 并列回退 (起点/方向无法唯一确定) 会破坏旋转/翻转不变性
  * (实测 ~5% 失败), 这是原版设计的既有残余缺陷, 单次检查会放大到
  * ~40%, 故必须保留 k 循环以最小化并列。
- * 选起点 (S3) 与选方向 (S4) 统一从完整边 k=7 递减到 k=1: k=7 时 4 条
- * 边 (上/右/下/左) 恰好 7 元素且互不重叠 (不含对角点), 打包/重排
- * 可行性好; 完整边 1 数 0..7 范围大, 并列概率低, 绝大多数窗口一次
- * 即唯一; 并列时递减 k 并减掉被移除的远端位 (位检查, 非 popcount)。 */
-#define COMPASS_K_MIN      1
-#define COMPASS_K_MAX_START 7   /* 起点/方向统一: 从完整边 (7 元素) 递减 */
+ * 选起点 (S3) 用 4 角的 k×k 方块: 翻转 (水平/垂直) 下角块互相映射
+ * (TL↔TR、BL↔BR), 满足翻转不变性; 早期"顺时针边"方案因镜像后
+ * 顺时针变逆时针、不在任何角的边集合内而破坏不变性, 已弃用。
+ * k=8 时 4 角块重叠为整个矩阵 (必全并列), 故上限 7。选起点从 k=4
+ * 递增到 k=7 (原版语义: 先最局部尺度, 并列时扩大, 加外圈 popcount);
+ * 选方向从 k=7 递减到 k=4。 */
+#define COMPASS_K_MIN      4
+#define COMPASS_K_MAX_START 7   /* k×k 角块上限 (k=8 退化), 起点递增/方向递减 */
 
 _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
 
@@ -167,43 +169,39 @@ static void fp_report_total(void)
  *  起点/方向统计从原先 ~550 次全量比较降为掩码 + popcount。
  * ============================================================ */
 
-/* 4 个角落 (TL/TR/BL/BR) × k=COMPASS_K_MIN..COMPASS_K_MAX_START 的掩码,
+/* 4 个角落 (TL/TR/BL/BR) × k=COMPASS_K_MIN..COMPASS_K_MAX_START 的 k×k 方块掩码,
  * feature_window_init 中构建一次。s_corner_mask[corner][k-K_MIN]。
- * 每个角落取"从角点沿顺时针方向走 k 个格子" (k≤7, 即对应一条边):
- *   TL → 上边向右,  TR → 右边向下,  BR → 下边向左,  BL → 左边向上。
- * 与旋转/翻转对称 (旋转后各角的边依次对应)。
- * k=7 为完整边 (不含对角点, 4 条边互不重叠), 选起点从 k=7 递减到
- * k=1, 递减时去掉远端元素, 去掉的单个位位置存于
- * s_corner_dropbit[corner][k-K_MIN] (即从 k+1 缩到 k 时移除的位)。 */
+ *   TL: (0..k-1)×(0..k-1),  TR: (0..k-1)×(8-k..7),
+ *   BL: (8-k..7)×(0..k-1),  BR: (8-k..7)×(8-k..7)。
+ * 翻转 (水平/垂直) 下角块互相映射 (TL↔TR、BL↔BR), 满足翻转不变性
+ * (早期"顺时针边"方案因镜像后顺时针变逆时针而破坏不变性, 已弃用)。
+ * k=8 时 4 角块重叠为整个矩阵 (必全并列), 故上限 7。
+ * 递减辅助 s_corner_ring[corner][k-K_MIN]: 从 k+1 缩到 k 时去掉的外圈掩码。 */
 static uint64_t s_corner_mask[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
-static uint8_t  s_corner_dropbit[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
+static uint64_t s_corner_ring[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
 
 static void build_corner_masks(void)
 {
     for (int corner = 0; corner < 4; corner++) {
         for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX_START; k++) {
-            uint64_t m = 0;
+            int r0, r1, c0, c1;
             switch (corner) {
-                case 0: /* TL: 上边向右 */
-                    for (int c = 0; c < k; c++) m |= 1ULL << c;
-                    break;
-                case 1: /* TR: 右边向下 */
-                    for (int r = 0; r < k; r++) m |= 1ULL << (r * 8 + 7);
-                    break;
-                case 2: /* BL: 左边向上 */
-                    for (int r = 0; r < k; r++) m |= 1ULL << ((7 - r) * 8);
-                    break;
-                default: /* BR: 下边向左 */
-                    for (int c = 0; c < k; c++) m |= 1ULL << (7 * 8 + (7 - c));
-                    break;
+                case 0: r0 = 0; r1 = k - 1; c0 = 0; c1 = k - 1; break; /* TL */
+                case 1: r0 = 0; r1 = k - 1; c0 = 8 - k; c1 = 7; break; /* TR */
+                case 2: r0 = 8 - k; r1 = 7; c0 = 0; c1 = k - 1; break; /* BL */
+                default:r0 = 8 - k; r1 = 7; c0 = 8 - k; c1 = 7; break; /* BR */
             }
+            uint64_t m = 0;
+            for (int r = r0; r <= r1; r++)
+                for (int c = c0; c <= c1; c++)
+                    m |= 1ULL << (r * 8 + c);
             s_corner_mask[corner][k - COMPASS_K_MIN] = m;
         }
-        /* 递减辅助: 从 k+1 缩到 k 时移除的远端位 (k=4..MAX_START-1) */
+        /* 递减辅助: 从 k+1 缩到 k 时去掉的外圈 */
         for (int k = COMPASS_K_MIN; k < COMPASS_K_MAX_START; k++) {
-            uint64_t dropped = s_corner_mask[corner][k + 1 - COMPASS_K_MIN]
-                             & ~s_corner_mask[corner][k - COMPASS_K_MIN];
-            s_corner_dropbit[corner][k - COMPASS_K_MIN] = (uint8_t)__builtin_ctzll(dropped);
+            s_corner_ring[corner][k - COMPASS_K_MIN] =
+                s_corner_mask[corner][k + 1 - COMPASS_K_MIN]
+              & ~s_corner_mask[corner][k - COMPASS_K_MIN];
         }
     }
 }
@@ -213,7 +211,8 @@ static void build_corner_masks(void)
  * 水平掩码 s_dir_mask_h: 起点所在行沿内侧水平方向延伸 k 格;
  * 垂直掩码 s_dir_mask_v: 起点所在列沿内侧垂直方向延伸 k 格。
  * 掩码只依赖起点与 k, 与比特内容无关, 故全局预计算一次。
- * k=7 为完整行/列 (与选起点同为完整边递减)。
+ * 方向只区分水平/垂直 (镜像下分类不变), 不受选起点角块方案影响;
+ * k 范围与选起点统一 (K_MIN..K_MAX_START), 递减去掉远端位 (单一位)。
  * s_dir_dropbit_h/v: 从 k+1 缩到 k 时移除的远端位位置。 */
 static uint64_t s_dir_mask_h[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
 static uint64_t s_dir_mask_v[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
@@ -302,23 +301,23 @@ static void build_scan_tables(void)
 }
 
 /**
- * compass_pick_start_bits - 选起点: 4 个角落"顺时针 k 个元素"比特 1 最少者
- * (见 build_corner_masks: 每角取从角点沿顺时针方向的一条边)。
- * 从完整边 k=COMPASS_K_MAX_START 递减到 COMPASS_K_MIN: 初始 k=7 做
- * 4 次 popcount (1 数 0..7, 并列概率最低, 绝大多数窗口一次即唯一),
- * 并列时递减 k 并减掉被移除的远端位 (位检查, 非 popcount)。仍并列返回 0
- * (调用方回退默认起点)。递减同样保持旋转/翻转不变性 (同 k 比较关系不变)。
+ * compass_pick_start_bits - 选起点: 4 个角落 k×k 方块比特 1 最少者
+ * (见 build_corner_masks: TL/TR/BL/BR 各取 k×k 块, 翻转下角块互相映射,
+ * 满足翻转不变性)。
+ * 从 k=COMPASS_K_MIN 递增到 COMPASS_K_MAX_START: 初始 k=4 做 4 次
+ * popcount (最局部尺度), 并列时扩大 k 并加上外圈 1 数
+ * (popcount(s_corner_ring))。仍并列返回 0 (调用方回退默认起点)。
  */
 static int compass_pick_start_bits(uint64_t bits, int *out_r, int *out_c)
 {
     int ones[4];
-    for (int k = COMPASS_K_MAX_START; k >= COMPASS_K_MIN; k--) {
-        if (k == COMPASS_K_MAX_START) {
+    for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX_START; k++) {
+        if (k == COMPASS_K_MIN) {
             for (int co = 0; co < 4; co++)
                 ones[co] = __builtin_popcountll(bits & s_corner_mask[co][k - COMPASS_K_MIN]);
         } else {
             for (int co = 0; co < 4; co++)
-                ones[co] -= (bits >> s_corner_dropbit[co][k - COMPASS_K_MIN]) & 1;
+                ones[co] += __builtin_popcountll(bits & s_corner_ring[co][k - 1 - COMPASS_K_MIN]);
         }
         /* 找最小 (branchless: 比较网络, 编译为 cmov) */
         int m01 = ones[0] < ones[1] ? ones[0] : ones[1];
