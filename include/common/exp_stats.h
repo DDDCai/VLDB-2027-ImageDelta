@@ -17,6 +17,7 @@ typedef struct {
 } exp_pipe_timing_t;
 
 #define EXP_PIPE_COUNT  7   /* read/decode/feature/search/diff/compress/write */
+#define EXP_SUBPIPE_COUNT 6 /* feature 图像级流水线子阶段 S1~S6 */
 
 /* 实验统计主结构 */
 typedef struct {
@@ -57,6 +58,9 @@ typedef struct {
 
     /* (7) 各pipe总耗时 */
     exp_pipe_timing_t pipe_timing[EXP_PIPE_COUNT];
+
+    /* (7b) feature 子阶段耗时 (图像级流水线 S1~S6, 并行累计 CPU 时间) */
+    exp_pipe_timing_t sub_pipe_timing[EXP_SUBPIPE_COUNT];
 
     /* 调试统计: 差量分布直方图 (DEBUG_DIFF_DISTRIBUTION) */
     uint64_t diff_hist[256];            /* 差量值直方图 */
@@ -117,6 +121,25 @@ uint64_t exp_stats_pipe_start(int pipe_index);
  * @start_us:   exp_stats_pipe_start 返回的开始时间
  */
 void exp_stats_pipe_end(int pipe_index, uint64_t start_us);
+
+/**
+ * exp_stats_pipe_record - 整体覆盖某个 pipe 阶段的耗时统计
+ * 供并行流水线阶段 (如 feature 图像级流水线) 一次性记录墙钟耗时,
+ * 避免 per-item 停留时间累加导致量纲虚高。
+ * @pipe_index:  pipe 索引
+ * @total_us:    阶段墙钟总耗时 (微秒)
+ * @item_count:  处理的 item 数
+ */
+void exp_stats_pipe_record(int pipe_index, uint64_t total_us, uint32_t item_count);
+
+/**
+ * exp_stats_subpipe_record - 整体覆盖 feature 子阶段耗时统计
+ * 供图像级流水线 join 完成后一次性写入 6 个子阶段累计 CPU 时间,
+ * 由"各Pipe耗时"表格随 feature 行缩进输出。
+ * @sub_sec:     各阶段累计 CPU 耗时 (秒), 长度 EXP_SUBPIPE_COUNT
+ * @item_count:  处理的图片数
+ */
+void exp_stats_subpipe_record(const double sub_sec[EXP_SUBPIPE_COUNT], uint32_t item_count);
 
 /**
  * exp_stats_diff_hist_add - 累加差量直方图 (替代原 debug_diff_histogram_add)

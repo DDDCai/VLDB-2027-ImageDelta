@@ -41,11 +41,8 @@ void pipe_item_destroy(pipe_item_t *item)
     free(item);
 }
 
-/* 管道线程函数 */
-typedef struct {
-    pipeline_t  *pl;
-    int          stage_idx;
-} thread_arg_t;
+/* feature 阶段专用线程函数 (图像级流水线, 定义于 feature_window.c) */
+extern gpointer fp_feature_stage_thread(gpointer arg);
 
 /* write 阶段的 wrapper: 将 (pipe_item_t*, const char*) 签名适配为 (pipe_item_t*) */
 static int write_stage_wrapper(pipe_item_t *item)
@@ -58,9 +55,8 @@ static int write_stage_wrapper(pipe_item_t *item)
 /* 全局 output_dir, 供 write wrapper 使用 */
 const char *g_pipeline_output_dir = NULL;
 
-/* NULL 哨兵: GLib 的 g_async_queue_push 不允许 NULL, 使用非 NULL 哨兵指针 */
-static const intptr_t SENTINEL_VALUE = 0;
-#define SENTINEL ((gpointer)&SENTINEL_VALUE)
+/* 结束哨兵 (定义见 image_dedup.h, 供各阶段线程/自定义线程使用) */
+const intptr_t g_pipeline_sentinel_value = 0;
 
 /* ============================================================
  *  有界异步队列 (单生产者-单消费者 + 背压)
@@ -68,15 +64,10 @@ static const intptr_t SENTINEL_VALUE = 0;
  *  每个阶段间队列只有唯一的生产者 (上一阶段的唯一线程) 和唯一的
  *  消费者 (下一阶段的唯一线程)。当队列深度达到 PIPE_QUEUE_LIMIT 时,
  *  生产者阻塞等待, 防止上游过快导致队列无限堆积、内存爆炸。
+ *  (定义在 image_dedup.h, 供自定义阶段线程复用)
  * ============================================================ */
-struct pipe_queue_s {
-    GAsyncQueue *q;
-    GMutex       mutex;
-    GCond        not_full;   /* 队列满 → 有空间时唤醒生产者 */
-    gint         size;       /* 当前队列中的元素数 (含哨兵) */
-};
 
-static pipe_queue_t *pipe_queue_new(void)
+pipe_queue_t *pipe_queue_new(void)
 {
     pipe_queue_t *pq = g_new0(pipe_queue_t, 1);
     pq->q = g_async_queue_new();
@@ -86,7 +77,7 @@ static pipe_queue_t *pipe_queue_new(void)
     return pq;
 }
 
-static void pipe_queue_push(pipe_queue_t *pq, gpointer data)
+void pipe_queue_push(pipe_queue_t *pq, gpointer data)
 {
     g_mutex_lock(&pq->mutex);
     while (pq->size >= PIPE_QUEUE_LIMIT)
@@ -96,7 +87,7 @@ static void pipe_queue_push(pipe_queue_t *pq, gpointer data)
     g_mutex_unlock(&pq->mutex);
 }
 
-static gpointer pipe_queue_pop(pipe_queue_t *pq)
+gpointer pipe_queue_pop(pipe_queue_t *pq)
 {
     gpointer data = g_async_queue_pop(pq->q);   /* 空时阻塞 */
     g_mutex_lock(&pq->mutex);
@@ -106,7 +97,7 @@ static gpointer pipe_queue_pop(pipe_queue_t *pq)
     return data;
 }
 
-static void pipe_queue_free(pipe_queue_t *pq)
+void pipe_queue_free(pipe_queue_t *pq)
 {
     if (!pq) return;
     g_async_queue_unref(pq->q);
@@ -117,7 +108,7 @@ static void pipe_queue_free(pipe_queue_t *pq)
 
 static void *stage_thread_func(void *arg)
 {
-    thread_arg_t *ta = (thread_arg_t *)arg;
+    pipe_thread_arg_t *ta = (pipe_thread_arg_t *)arg;
     pipeline_t *pl = ta->pl;
     int idx = ta->stage_idx;
     pipe_stage_t *stage = &pl->stages[idx];
@@ -147,7 +138,7 @@ static void *stage_thread_func(void *arg)
                 DPRINTF("[pipeline] 阶段 %d (%s) 输入结束\n", idx, stage->name);
                 /* 向下游发送哨兵 */
                 if (pl->queues[idx + 1])
-                    pipe_queue_push(pl->queues[idx + 1], SENTINEL);
+                    pipe_queue_push(pl->queues[idx + 1], PIPELINE_SENTINEL);
                 break;
             }
         } else {
@@ -156,12 +147,12 @@ static void *stage_thread_func(void *arg)
             pipe_queue_t *out_queue = pl->queues[idx + 1];
 
             item = (pipe_item_t *)pipe_queue_pop(in_queue);
-            if (item == SENTINEL) {
+            if (item == PIPELINE_SENTINEL) {
                 /* 收到哨兵, 上游已结束 */
                 DPRINTF("[pipeline] 阶段 %d (%s) 收到结束信号\n", idx, stage->name);
                 /* 向下游传递哨兵 */
                 if (out_queue)
-                    pipe_queue_push(out_queue, SENTINEL);
+                    pipe_queue_push(out_queue, PIPELINE_SENTINEL);
                 break;
             }
 
@@ -209,13 +200,13 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
 
     /* 注册管道阶段 */
     static pipe_stage_t stages[] = {
-        { "read",     pipe_read_process     },
-        { "decode",   pipe_decode_process   },
-        { "feature",  pipe_feature_process  },
-        { "search",   pipe_search_process   },
-        { "diff",     pipe_diff_process     },
-        { "compress", pipe_compress_process },
-        { "write",    write_stage_wrapper },
+        { "read",     pipe_read_process,     NULL },
+        { "decode",   pipe_decode_process,   NULL },
+        { "feature",  pipe_feature_process,  fp_feature_stage_thread },
+        { "search",   pipe_search_process,   NULL },
+        { "diff",     pipe_diff_process,     NULL },
+        { "compress", pipe_compress_process, NULL },
+        { "write",    write_stage_wrapper,   NULL },
     };
     int count = sizeof(stages) / sizeof(stages[0]);
 
@@ -247,7 +238,7 @@ int pipeline_run(pipeline_t *pl)
 
     /* 启动线程 */
     pl->threads = malloc(pl->count * sizeof(GThread *));
-    thread_arg_t *args = malloc(pl->count * sizeof(thread_arg_t));
+    pipe_thread_arg_t *args = malloc(pl->count * sizeof(pipe_thread_arg_t));
 
     for (int i = 0; i < pl->count; i++) {
         args[i].pl = pl;
@@ -255,7 +246,11 @@ int pipeline_run(pipeline_t *pl)
 
         char thread_name[32];
         snprintf(thread_name, sizeof(thread_name), "pipe_%s", pl->stages[i].name);
-        pl->threads[i] = g_thread_new(thread_name, stage_thread_func, &args[i]);
+        /* 自定义阶段线程 (feature 图像级流水线) 优先, 否则默认 */
+        GThreadFunc tf = pl->stages[i].thread_func
+                         ? pl->stages[i].thread_func
+                         : (GThreadFunc)stage_thread_func;
+        pl->threads[i] = g_thread_new(thread_name, tf, &args[i]);
     }
 
     /* 等待所有线程结束 */

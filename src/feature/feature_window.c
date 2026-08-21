@@ -55,9 +55,11 @@ _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍�
  *
  *  编译开关 FEATURE_PROFILE=1 开启 (Makefile: FEATURE_PROFILE)。
  *  说明:
- *   - feature 阶段在 pipeline 中为单线程, 全局累计无竞争;
+ *   - 同步路径 (compute_window_feature) 为单线程, 全局累计无竞争;
  *   - profile 模式下第 3 层强制串行, 以拆分 M 滚动与 hash 生成;
- *   - 每张图处理完打印一次 breakdown 到 stderr。
+ *   - 每张图处理完打印一次 breakdown 到 stderr;
+ *   - 图像级流水线路径 (fp_*) 子阶段计时无条件启用 (不依赖本开关),
+ *     由 exp_stats 的"各Pipe耗时"表格随 feature 行输出。
  * ============================================================ */
 #if defined(FEATURE_PROFILE) && FEATURE_PROFILE
 #include <time.h>
@@ -551,28 +553,19 @@ static window_bits_fn_t g_window_bits = window_bits_scalar;
 #if defined(FEATURE_SIMD) && FEATURE_SIMD
 #include <immintrin.h>
 
-/* gather 索引偏移缓存: 只依赖 width_N, 每张图最多重建一次。
+/* gather 索引偏移缓存: 线程局部 (多线程流水线/OpenMP 下每线程独立缓存, 无竞争)。
  * GCC 8.x 无 16-bit gather, 改用 32-bit gather + 低 16 位掩码:
  *   gather 从 uint16 数组读 4 字节 = {n_i, n_next}, 低 16 位即 n_i;
  *   N 末尾需有 padding (见 compute_window_feature 分配处), 保证 n_next
  *   不越界。比较前 and 0xFFFF 清掉高 16 位垃圾。
- * 512-bit / 32-bit 元素 = 16 lane, 故 64 个 n_i 需要 4 条 gather。 */
-static __m512i s_off[4];
-static int s_off_width_N = -1;
+ * 512-bit / 32-bit 元素 = 16 lane, 故 64 个 n_i 需要 4 条 gather。
+ * 偏移只依赖 width_N, 每线程每尺寸最多重建一次。 */
+typedef struct {
+    int     width_N;
+    int32_t off[4][16];
+} fp_off_cache_t;
 
-__attribute__((target("avx512f")))
-static void window_bits_prepare_offs(int width_N)
-{
-    for (int g = 0; g < 4; g++) {
-        int32_t o[16];
-        for (int i = 0; i < 16; i++) {
-            int r = g * 2 + i / 8, c = i % 8;   /* 每条 gather 覆盖 2 行 × 8 列 */
-            o[i] = r * SUB_WIN * width_N + c * SUB_WIN;
-        }
-        s_off[g] = _mm512_loadu_si512((const void *)o);
-    }
-    s_off_width_N = width_N;
-}
+static __thread fp_off_cache_t s_off = { .width_N = -1 };
 
 /**
  * window_bits_avx512 - AVX512 版 (4 次 32-bit gather + 掩码比较)
@@ -582,8 +575,16 @@ __attribute__((target("avx512f")))
 static uint64_t window_bits_avx512(const uint16_t *N, int width_N,
                                    int X, int Y, uint32_t avg)
 {
-    if (s_off_width_N != width_N)
-        window_bits_prepare_offs(width_N);
+    if (s_off.width_N != width_N) {
+        for (int g = 0; g < 4; g++) {
+            int32_t *o = s_off.off[g];
+            for (int i = 0; i < 16; i++) {
+                int r = g * 2 + i / 8, c = i % 8;   /* 每条 gather 覆盖 2 行 × 8 列 */
+                o[i] = r * SUB_WIN * width_N + c * SUB_WIN;
+            }
+        }
+        s_off.width_N = width_N;
+    }
 
     __m512i base_v = _mm512_set1_epi32(Y * width_N + X);
     const __mmask16 k_all = 0xFFFFu;
@@ -592,7 +593,7 @@ static uint64_t window_bits_avx512(const uint16_t *N, int width_N,
 
     uint64_t bits = 0;
     for (int g = 0; g < 4; g++) {
-        __m512i idx = _mm512_add_epi32(base_v, s_off[g]);
+        __m512i idx = _mm512_add_epi32(base_v, _mm512_loadu_si512(s_off.off[g]));
         __m512i v = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), k_all,
                                                 idx, (const void *)N, 2);
         v = _mm512_and_si512(v, lo);
@@ -934,4 +935,464 @@ int feature_window_process(pipe_item_t *item)
     #endif
 
     return rc;
+}
+
+/* ============================================================
+ *  图像级 6 阶段软件流水线 (研究原型)
+ *
+ *  将单图的特征计算拆成 6 个逻辑阶段, 每个阶段一个线程、
+ *  一个队列, 不同图片在阶段间重叠流动 (吞吐 = 1/最慢阶段):
+ *
+ *     S1: R'→N→R→M 矩阵构建   (输出 N, M)
+ *     S2: bits 组合            (输出 bits 矩阵)
+ *     S3: 选起点               (输出 start 表)
+ *     S4: 选方向               (输出 dir 表)
+ *     S5: 拼装 hash            (输出 candidates)
+ *     S6: 线性变换选择         (输出 8 特征, 释放中间数据)
+ *
+ *  队列为有界 (背压), FIFO 天然保序; SENTINEL 哨兵传播结束。
+ *  阶段内部暂为单线程 (用户可选后续加 OpenMP)。
+ *
+ *  注意: 与现有同步路径 (compute_window_feature) 结果逐位一致。
+ *  子阶段计时由各阶段线程本地累计、退出时写各自槽, 无竞争,
+ *  最终由 exp_stats 的"各Pipe耗时"表格输出 (见 exp_stats_subpipe_record)。
+ * ============================================================ */
+
+/* ---- 有界异步队列 (背压, 复用 pipeline.c 模式) ----
+ * 队列元素 fp_work_t 携带 N/M 矩阵、bits 表等大块中间数据 (每像素
+ * 数字节, 单元素可达 MB 级), 内存成本远高于 pipe_item_t, 故队列深度
+ * 取主管道 PIPE_QUEUE_LIMIT 的 1/16 以控制单条流水线在途内存。
+ * 由主宏派生: 只需维护 image_dedup.h 中一个常量, 不会漏改。 */
+#define FP_QUEUE_LIMIT  (PIPE_QUEUE_LIMIT / 16)
+
+typedef struct {
+    GAsyncQueue *q;
+    GMutex       mutex;
+    GCond        not_full;
+    gint         size;
+} fp_queue_t;
+
+static fp_queue_t *fp_queue_new(void)
+{
+    fp_queue_t *pq = g_new0(fp_queue_t, 1);
+    pq->q = g_async_queue_new();
+    g_mutex_init(&pq->mutex);
+    g_cond_init(&pq->not_full);
+    pq->size = 0;
+    return pq;
+}
+
+static void fp_queue_push(fp_queue_t *pq, gpointer data)
+{
+    g_mutex_lock(&pq->mutex);
+    while (pq->size >= FP_QUEUE_LIMIT)
+        g_cond_wait(&pq->not_full, &pq->mutex);
+    g_async_queue_push(pq->q, data);
+    pq->size++;
+    g_mutex_unlock(&pq->mutex);
+}
+
+static gpointer fp_queue_pop(fp_queue_t *pq)
+{
+    gpointer data = g_async_queue_pop(pq->q);   /* 空时阻塞 */
+    g_mutex_lock(&pq->mutex);
+    pq->size--;
+    g_cond_signal(&pq->not_full);
+    g_mutex_unlock(&pq->mutex);
+    return data;
+}
+
+/* 非阻塞 pop: 空返回 NULL; 必须维护 size 计数并 signal,
+ * 否则生产者会在 size 达到 FP_QUEUE_LIMIT 后永久阻塞 (死锁)。 */
+static gpointer fp_queue_try_pop(fp_queue_t *pq)
+{
+    gpointer data = g_async_queue_try_pop(pq->q);
+    if (!data) return NULL;
+    g_mutex_lock(&pq->mutex);
+    pq->size--;
+    g_cond_signal(&pq->not_full);
+    g_mutex_unlock(&pq->mutex);
+    return data;
+}
+
+static void fp_queue_free(fp_queue_t *pq)
+{
+    if (!pq) return;
+    g_async_queue_unref(pq->q);
+    g_mutex_clear(&pq->mutex);
+    g_cond_clear(&pq->not_full);
+    g_free(pq);
+}
+
+/* NULL 哨兵 (g_async_queue 不允许 NULL, 用非 NULL 指针) */
+static const intptr_t FP_SENTINEL_VALUE = 0;
+#define FP_SENTINEL ((gpointer)&FP_SENTINEL_VALUE)
+
+/* ---- 工作单元: 一张图 + 各阶段中间数据 ---- */
+typedef struct {
+    /* 输入: Y 平面像素 */
+    const uint8_t *y_data;
+    int img_w, img_h;
+
+    /* 关联的 pipe_item (图像级流水线接入用; batch 版为 NULL) */
+    pipe_item_t *item;
+
+    /* 尺寸 (S1 填充) */
+    int scan_w, scan_h;
+    int width_N, rows_N;
+
+    /* S1: N/M;  S2: bits;  S3: start;  S4: dir;  S5: candidates */
+    uint16_t *N;
+    int32_t  *M;
+    uint64_t *bits;
+    int8_t   *start;    /* 角索引 0-3, -1=放弃 */
+    int8_t   *dir;      /* 0=水平, 1=垂直, -1=放弃 */
+    uint64_t *candidates;
+
+    /* S6: 输出 */
+    feature_t features[NUM_FEATURES];
+    int16_t feat_x[NUM_FEATURES];
+    int16_t feat_y[NUM_FEATURES];
+} fp_work_t;
+
+/* ---- 6 个阶段 ---- */
+
+/* S1: quant → N → R → M 全矩阵 */
+static void fp_s1_matrix(fp_work_t *w)
+{
+    size_t npix = (size_t)w->img_w * w->img_h;
+    w->scan_w = w->img_w - FEATURE_WIN_SIZE + 1;
+    w->scan_h = w->img_h - FEATURE_WIN_SIZE + 1;
+    w->width_N = w->img_w - SUB_WIN + 1;
+    w->rows_N  = w->img_h - SUB_WIN + 1;
+
+    uint8_t *quant = (uint8_t *)malloc(npix);
+    for (size_t i = 0; i < npix; i++)
+        quant[i] = w->y_data[i] / QUANT_DIV;
+
+    w->N = (uint16_t *)malloc((size_t)w->width_N * w->rows_N * 2 + 16);
+    build_N(w->N, quant, w->img_w, w->img_h, w->width_N, w->rows_N);
+    free(quant);
+
+    int32_t *R = (int32_t *)malloc((size_t)w->scan_w * w->rows_N * 4);
+    build_R(R, w->N, w->width_N, w->rows_N, w->scan_w);
+
+    w->M = (int32_t *)malloc((size_t)w->scan_w * w->scan_h * 4);
+    for (int X = 0; X < w->scan_w; X++)
+        m_col_roll(X, R, w->rows_N, w->scan_h,
+                   w->M + (size_t)X * w->scan_h);
+    free(R);
+}
+
+/* S2: bits 组合 (逐列) */
+static void fp_s2_bits(fp_work_t *w)
+{
+    w->bits = (uint64_t *)malloc((size_t)w->scan_w * w->scan_h * 8);
+    uint64_t *bits_col = (uint64_t *)malloc((size_t)w->scan_h * 8);
+    for (int X = 0; X < w->scan_w; X++) {
+        m_col_bits(X, w->N, w->width_N, w->scan_h,
+                   w->M + (size_t)X * w->scan_h, bits_col);
+        memcpy(w->bits + (size_t)X * w->scan_h, bits_col,
+               (size_t)w->scan_h * 8);
+    }
+    free(bits_col);
+}
+
+/* S3: 选起点 (逐窗口) */
+static void fp_s3_start(fp_work_t *w)
+{
+    size_t n = (size_t)w->scan_w * w->scan_h;
+    w->start = (int8_t *)malloc(n);
+    for (size_t i = 0; i < n; i++) {
+        int sr, sc;
+        if (compass_pick_start_bits(w->bits[i], &sr, &sc))
+            w->start[i] = (int8_t)((sr == 7 ? 2 : 0) + (sc == 7 ? 1 : 0));
+        else
+            w->start[i] = -1;   /* 起点无法确定 → 该窗口 hash=0 */
+    }
+}
+
+/* S4: 选方向 (逐窗口, 依赖起点) */
+static void fp_s4_dir(fp_work_t *w)
+{
+    size_t n = (size_t)w->scan_w * w->scan_h;
+    w->dir = (int8_t *)malloc(n);
+    for (size_t i = 0; i < n; i++) {
+        if (w->start[i] < 0) { w->dir[i] = -1; continue; }
+        int ci = w->start[i];
+        int sr = (ci & 2) ? 7 : 0;
+        int sc = (ci & 1) ? 7 : 0;
+        int dr, dc;
+        if (compass_pick_direction_bits(w->bits[i], sr, sc, &dr, &dc))
+            w->dir[i] = (int8_t)((dr == 0) ? 0 : 1);
+        else
+            w->dir[i] = -1;   /* 方向无法确定 → 该窗口 hash=0 */
+    }
+}
+
+/* S5: 拼装 hash (逐窗口) */
+static void fp_s5_assemble(fp_work_t *w)
+{
+    size_t n = (size_t)w->scan_w * w->scan_h;
+    w->candidates = (uint64_t *)malloc(n * 8);
+    for (size_t i = 0; i < n; i++) {
+        if (w->start[i] < 0 || w->dir[i] < 0) {
+            w->candidates[i] = 0;   /* 放弃窗口 */
+            continue;
+        }
+        w->candidates[i] = g_assemble(w->bits[i], w->start[i], w->dir[i]);
+    }
+}
+
+/* S6: 线性变换选择 + 释放中间数据 */
+static void fp_s6_select(fp_work_t *w)
+{
+    select_features_by_linear_transform(w->candidates,
+                                        w->scan_w * w->scan_h,
+                                        w->features,
+                                        w->scan_w, w->scan_h, 1 /* col_major */,
+                                        w->feat_x, w->feat_y);
+    if (w->item) {
+        memcpy(w->item->features, w->features, sizeof(feature_t) * NUM_FEATURES);
+        memcpy(w->item->feat_x, w->feat_x, sizeof(int16_t) * NUM_FEATURES);
+        memcpy(w->item->feat_y, w->feat_y, sizeof(int16_t) * NUM_FEATURES);
+    }
+    free(w->N);
+    free(w->M);
+    free(w->bits);
+    free(w->start);
+    free(w->dir);
+    free(w->candidates);
+    w->N = NULL;
+    w->M = NULL;
+    w->bits = NULL;
+    w->start = NULL;
+    w->dir = NULL;
+    w->candidates = NULL;
+}
+
+/* 图像级 6 阶段流水线子阶段计时 (无条件启用):
+ * 各阶段由唯一线程处理, 线程本地累计、退出时写一次自己的槽
+ * (下标=阶段号), 无竞争; 结果由 exp_stats 的"各Pipe耗时"输出。 */
+static double s_fp_pipe_sec[6];
+
+/* ---- 阶段线程 ---- */
+typedef void (*fp_proc_fn)(fp_work_t *);
+
+typedef struct {
+    fp_queue_t *in_q;
+    fp_queue_t *out_q;
+    fp_proc_fn  proc;
+    int         stage_idx;   /* 0..5, 子阶段计时槽 */
+} fp_stage_arg_t;
+
+static gpointer fp_stage_thread(gpointer p)
+{
+    fp_stage_arg_t *arg = (fp_stage_arg_t *)p;
+    double acc = 0.0;   /* 本线程本地累计, 退出时写一次自己的槽 */
+    for (;;) {
+        gpointer data = fp_queue_pop(arg->in_q);
+        if (data == FP_SENTINEL) {
+            fp_queue_push(arg->out_q, FP_SENTINEL);
+            break;
+        }
+        double t0 = (double)g_get_monotonic_time() * 1e-6;
+        arg->proc((fp_work_t *)data);
+        acc += (double)g_get_monotonic_time() * 1e-6 - t0;
+        fp_queue_push(arg->out_q, data);
+    }
+    s_fp_pipe_sec[arg->stage_idx] = acc;
+    return NULL;
+}
+
+/**
+ * compute_window_feature_pipeline - 图像级 6 阶段流水线批量处理
+ *
+ * @imgs:    输入图像数组 (取 Y 平面)
+ * @n:       图像数量
+ * @feats_out: [n][NUM_FEATURES] 输出特征
+ * @fx_out / @fy_out: 可选 [n][NUM_FEATURES] 特征坐标 (可为 NULL)
+ *
+ * 结果与逐张调用 compute_pixel_window_feature 逐位一致 (FIFO 保序)。
+ * 吞吐 = 1/最慢阶段, 与输入图像数无关 (流水线稳态)。
+ */
+int compute_window_feature_pipeline(const image_t *const *imgs, int n,
+                                    feature_t feats_out[][NUM_FEATURES],
+                                    int16_t fx_out[][NUM_FEATURES],
+                                    int16_t fy_out[][NUM_FEATURES])
+{
+    if (!imgs || n <= 0) return -1;
+
+    /* 掩码表 + SIMD 分派 (feature_window_init 幂等) */
+    feature_window_init();
+
+    fp_queue_t *q[7];
+    for (int i = 0; i < 7; i++)
+        q[i] = fp_queue_new();
+
+    static const fp_proc_fn procs[6] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_start,
+        fp_s4_dir,    fp_s5_assemble, fp_s6_select
+    };
+    fp_stage_arg_t args[6];
+    GThread *th[6];
+    for (int s = 0; s < 6; s++) {
+        args[s].in_q  = q[s];
+        args[s].out_q = q[s + 1];
+        args[s].proc  = procs[s];
+        args[s].stage_idx = s;
+        th[s] = g_thread_new("fp_stage", fp_stage_thread, &args[s]);
+    }
+
+    /* 投递所有图 + 哨兵 */
+    for (int i = 0; i < n; i++) {
+        fp_work_t *w = g_new0(fp_work_t, 1);
+        w->y_data = imgs[i]->data;
+        w->img_w  = imgs[i]->width;
+        w->img_h  = imgs[i]->height;
+        fp_queue_push(q[0], w);
+    }
+    fp_queue_push(q[0], FP_SENTINEL);
+
+    /* 收集结果 (FIFO 保序) */
+    for (int i = 0; i < n; i++) {
+        gpointer data = fp_queue_pop(q[6]);
+        fp_work_t *w = (fp_work_t *)data;
+        memcpy(feats_out[i], w->features, sizeof(feature_t) * NUM_FEATURES);
+        if (fx_out)
+            memcpy(fx_out[i], w->feat_x, sizeof(int16_t) * NUM_FEATURES);
+        if (fy_out)
+            memcpy(fy_out[i], w->feat_y, sizeof(int16_t) * NUM_FEATURES);
+        g_free(w);
+    }
+    (void)fp_queue_pop(q[6]);   /* 哨兵 */
+
+    for (int s = 0; s < 6; s++)
+        g_thread_join(th[s]);
+    for (int i = 0; i < 7; i++)
+        fp_queue_free(q[i]);
+    return 0;
+}
+
+/* ============================================================
+ *  常驻图像级流水线 (接入 pipeline 的 feature 阶段)
+ *
+ *  feature 阶段专用线程 fp_feature_stage_thread:
+ *    - 从上游队列 pop item → 投递内部流水线 (背压);
+ *    - 结果就绪即收集并 push 下游 (保持下游流动);
+ *    - 收到哨兵 → flush 剩余 → 传哨兵 → 停流水线。
+ *  submitted 计数仅由本线程 (生产者/消费者同一线程) 访问, 无竞争。
+ * ============================================================ */
+
+static fp_queue_t *s_fp_q[7];
+static GThread *s_fp_th[6];
+static gint s_fp_submitted = 0;
+static pipe_item_t *s_fp_collected = NULL;
+
+static void fp_pipeline_start(void)
+{
+    feature_window_init();
+    /* 只统计本次常驻流水线 (清零, 避免混入 batch/上次残留) */
+    for (int i = 0; i < 6; i++) s_fp_pipe_sec[i] = 0.0;
+    for (int i = 0; i < 7; i++)
+        s_fp_q[i] = fp_queue_new();
+    static const fp_proc_fn procs[6] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_start,
+        fp_s4_dir,    fp_s5_assemble, fp_s6_select
+    };
+    fp_stage_arg_t args[6];
+    for (int s = 0; s < 6; s++) {
+        args[s].in_q  = s_fp_q[s];
+        args[s].out_q = s_fp_q[s + 1];
+        args[s].proc  = procs[s];
+        args[s].stage_idx = s;
+        s_fp_th[s] = g_thread_new("fp_stage", fp_stage_thread, &args[s]);
+    }
+}
+
+static void fp_pipeline_stop(void)
+{
+    fp_queue_push(s_fp_q[0], FP_SENTINEL);
+    for (int s = 0; s < 6; s++)
+        g_thread_join(s_fp_th[s]);
+    for (int i = 0; i < 7; i++)
+        fp_queue_free(s_fp_q[i]);
+}
+
+static void fp_pipeline_submit(pipe_item_t *item)
+{
+    fp_work_t *w = g_new0(fp_work_t, 1);
+    w->item   = item;
+    w->y_data = item->image->data;
+    w->img_w  = item->image->width;
+    w->img_h  = item->image->height;
+    fp_queue_push(s_fp_q[0], w);
+    s_fp_submitted++;
+}
+
+static pipe_item_t *fp_pipeline_collect(void)
+{
+    gpointer data = fp_queue_pop(s_fp_q[6]);
+    fp_work_t *w = (fp_work_t *)data;
+    pipe_item_t *item = w->item;
+    g_free(w);
+    s_fp_submitted--;
+    return item;
+}
+
+static gboolean fp_pipeline_try_collect(void)
+{
+    gpointer data = fp_queue_try_pop(s_fp_q[6]);
+    if (!data) return FALSE;
+    fp_work_t *w = (fp_work_t *)data;
+    s_fp_collected = w->item;
+    g_free(w);
+    s_fp_submitted--;
+    return TRUE;
+}
+
+/**
+ * fp_feature_stage_thread - feature 阶段专用线程 (图像级流水线)
+ * 由 pipeline.c 的 pipe_stage_t.thread_func 注册。
+ */
+gpointer fp_feature_stage_thread(gpointer arg)
+{
+    pipe_thread_arg_t *ta = (pipe_thread_arg_t *)arg;
+    pipeline_t *pl = ta->pl;
+    int idx = ta->stage_idx;
+    pipe_queue_t *in_q  = pl->queues[idx];
+    pipe_queue_t *out_q = pl->queues[idx + 1];
+
+    DPRINTF("[pipeline] 阶段 %d (feature-pipe) 启动\n", idx);
+    fp_pipeline_start();
+
+    /* feature 阶段墙钟: 首 item 入队 → 末 item 出队。
+     * 用墙钟而非 per-item 停留时间累加, 与其它单线程阶段的
+     * CPU 耗时同量纲 (per-item 累加会把流水线在途停留叠加虚高)。 */
+    uint32_t feat_count = 0;
+    uint64_t feat_t0 = (uint64_t)g_get_monotonic_time();
+
+    for (;;) {
+        pipe_item_t *item = (pipe_item_t *)pipe_queue_pop(in_q);
+        if (item == PIPELINE_SENTINEL)
+            break;
+        feat_count++;
+        fp_pipeline_submit(item);
+        /* 背压: 结果就绪就先收集, 保持下游流动 */
+        while (fp_pipeline_try_collect())
+            pipe_queue_push(out_q, s_fp_collected);
+    }
+
+    /* 哨兵: flush 所有已投递的 item, 保序输出 */
+    while (s_fp_submitted > 0)
+        pipe_queue_push(out_q, fp_pipeline_collect());
+    pipe_queue_push(out_q, PIPELINE_SENTINEL);
+
+    exp_stats_pipe_record(idx, (uint64_t)g_get_monotonic_time() - feat_t0, feat_count);
+
+    fp_pipeline_stop();
+    /* join 完成后 6 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
+    exp_stats_subpipe_record(s_fp_pipe_sec, feat_count);
+    DPRINTF("[pipeline] 阶段 %d (feature-pipe) 结束\n", idx);
+    return NULL;
 }

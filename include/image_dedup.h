@@ -271,9 +271,27 @@ struct pipe_item_s {
 
 typedef int (*pipe_func_t)(pipe_item_t *item);
 
+/* 有界异步队列 (背压): 队列满时生产者阻塞等待有空间 */
+struct pipe_queue_s {
+    GAsyncQueue *q;
+    GMutex       mutex;
+    GCond        not_full;
+    gint         size;
+};
+
+pipe_queue_t *pipe_queue_new(void);
+void pipe_queue_push(pipe_queue_t *pq, gpointer data);
+gpointer pipe_queue_pop(pipe_queue_t *pq);
+void pipe_queue_free(pipe_queue_t *pq);
+
+/* 流水线结束哨兵 */
+#define PIPELINE_SENTINEL  ((gpointer)(&g_pipeline_sentinel_value))
+extern const intptr_t g_pipeline_sentinel_value;
+
 typedef struct {
-    const char  *name;
-    pipe_func_t  process;
+    const char      *name;
+    pipe_func_t      process;
+    GThreadFunc      thread_func;   /* NULL = 用默认 stage_thread_func */
 } pipe_stage_t;
 
 typedef struct {
@@ -285,6 +303,12 @@ typedef struct {
     GThread      **threads;
     gboolean      error_flag;
 } pipeline_t;
+
+/* 阶段线程参数 (stage_thread_func / 自定义 thread_func 通用) */
+typedef struct {
+    pipeline_t *pl;
+    int         stage_idx;
+} pipe_thread_arg_t;
 
 pipe_item_t *pipe_item_create(void);
 void pipe_item_destroy(pipe_item_t *item);

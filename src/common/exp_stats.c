@@ -96,6 +96,15 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
         g_exp_stats.pipe_timing[i].name = pipe_names[i];
     }
 
+    /* 初始化 feature 子阶段计时 */
+    static const char *subpipe_names[EXP_SUBPIPE_COUNT] = {
+        "S1 矩阵构建", "S2 bits组合", "S3 选起点",
+        "S4 选方向", "S5 拼装hash", "S6 选择"
+    };
+    for (int i = 0; i < EXP_SUBPIPE_COUNT; i++) {
+        g_exp_stats.sub_pipe_timing[i].name = subpipe_names[i];
+    }
+
     /* 根据编译开关标记调试统计是否启用 */
     g_exp_stats.diff_dist_enabled = DEBUG_DIFF_DISTRIBUTION;
     g_exp_stats.sec_stats_enabled = DEBUG_SECTION_SIZE;
@@ -178,6 +187,19 @@ void exp_stats_finish(void)
         fprintf(fp, "%-12s %10.3f %9.1f%% %10u\n",
                 g_exp_stats.pipe_timing[i].name, sec, pct,
                 g_exp_stats.pipe_timing[i].item_count);
+        /* feature 子阶段 (图像级流水线): 随父行缩进, 有数据才输出 */
+        if (i == 2 && g_exp_stats.sub_pipe_timing[0].item_count > 0) {
+            for (int s = 0; s < EXP_SUBPIPE_COUNT; s++) {
+                double ssec = g_exp_stats.sub_pipe_timing[s].total_us / 1e6;
+                double spct = (g_exp_stats.total_elapsed_us > 0)
+                              ? 100.0 * g_exp_stats.sub_pipe_timing[s].total_us
+                                / g_exp_stats.total_elapsed_us
+                              : 0;
+                fprintf(fp, "  %-10s %10.3f %9.1f%% %10u\n",
+                        g_exp_stats.sub_pipe_timing[s].name, ssec, spct,
+                        g_exp_stats.sub_pipe_timing[s].item_count);
+            }
+        }
     }
     fprintf(fp, "\n");
 
@@ -308,6 +330,21 @@ void exp_stats_pipe_end(int pipe_index, uint64_t start_us)
     uint64_t elapsed = now_us() - start_us;
     g_exp_stats.pipe_timing[pipe_index].total_us += elapsed;
     g_exp_stats.pipe_timing[pipe_index].item_count++;
+}
+
+void exp_stats_pipe_record(int pipe_index, uint64_t total_us, uint32_t item_count)
+{
+    if (pipe_index < 0 || pipe_index >= EXP_PIPE_COUNT) return;
+    g_exp_stats.pipe_timing[pipe_index].total_us   = total_us;
+    g_exp_stats.pipe_timing[pipe_index].item_count = item_count;
+}
+
+void exp_stats_subpipe_record(const double sub_sec[EXP_SUBPIPE_COUNT], uint32_t item_count)
+{
+    for (int i = 0; i < EXP_SUBPIPE_COUNT; i++) {
+        g_exp_stats.sub_pipe_timing[i].total_us   = (uint64_t)(sub_sec[i] * 1e6);
+        g_exp_stats.sub_pipe_timing[i].item_count = item_count;
+    }
 }
 
 void exp_stats_diff_hist_add(const uint8_t *data, size_t len)
