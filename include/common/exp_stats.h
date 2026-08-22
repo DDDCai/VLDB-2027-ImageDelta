@@ -17,7 +17,7 @@ typedef struct {
 } exp_pipe_timing_t;
 
 #define EXP_PIPE_COUNT  7   /* read/decode/feature/search/diff/compress/write */
-#define EXP_SUBPIPE_COUNT 6 /* feature 图像级流水线子阶段 S1~S6 */
+#define EXP_SUBPIPE_COUNT 5 /* feature 图像级流水线子阶段 S1~S5 (选起点+方向已合并) */
 
 /* 实验统计主结构 */
 typedef struct {
@@ -59,7 +59,7 @@ typedef struct {
     /* (7) 各pipe总耗时 */
     exp_pipe_timing_t pipe_timing[EXP_PIPE_COUNT];
 
-    /* (7b) feature 子阶段耗时 (图像级流水线 S1~S6, 并行累计 CPU 时间) */
+    /* (7b) feature 子阶段耗时 (图像级流水线 S1~S5, 并行累计 CPU 时间) */
     exp_pipe_timing_t sub_pipe_timing[EXP_SUBPIPE_COUNT];
 
     /* 调试统计: 差量分布直方图 (DEBUG_DIFF_DISTRIBUTION) */
@@ -134,7 +134,7 @@ void exp_stats_pipe_record(int pipe_index, uint64_t total_us, uint32_t item_coun
 
 /**
  * exp_stats_subpipe_record - 整体覆盖 feature 子阶段耗时统计
- * 供图像级流水线 join 完成后一次性写入 6 个子阶段累计 CPU 时间,
+ * 供图像级流水线 join 完成后一次性写入 5 个子阶段累计 CPU 时间,
  * 由"各Pipe耗时"表格随 feature 行缩进输出。
  * @sub_sec:     各阶段累计 CPU 耗时 (秒), 长度 EXP_SUBPIPE_COUNT
  * @item_count:  处理的图片数

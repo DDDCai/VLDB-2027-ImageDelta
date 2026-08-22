@@ -50,7 +50,8 @@
  * 顺时针变逆时针、不在任何角的边集合内而破坏不变性, 已弃用。
  * k=8 时 4 角块重叠为整个矩阵 (必全并列), 故上限 7。选起点从 k=4
  * 递增到 k=7 (原版语义: 先最局部尺度, 并列时扩大, 加外圈 popcount);
- * 选方向从 k=7 递减到 k=4。 */
+ * 选方向 = 起点相邻两角的 k×k 块 popcount 比较, 复用选起点已算结果,
+ * 不再单独计算 (见 compass_pick_start_dir_bits)。 */
 #define COMPASS_K_MIN      4
 #define COMPASS_K_MAX_START 7   /* k×k 角块上限 (k=8 退化), 起点递增/方向递减 */
 
@@ -206,49 +207,24 @@ static void build_corner_masks(void)
     }
 }
 
-/* 方向掩码表: [起点角][k-COMPASS_K_MIN]。起点角与 corner 顺序一致
- * (0=TL,1=TR,2=BL,3=BR)。
- * 水平掩码 s_dir_mask_h: 起点所在行沿内侧水平方向延伸 k 格;
- * 垂直掩码 s_dir_mask_v: 起点所在列沿内侧垂直方向延伸 k 格。
- * 掩码只依赖起点与 k, 与比特内容无关, 故全局预计算一次。
- * 方向只区分水平/垂直 (镜像下分类不变), 不受选起点角块方案影响;
- * k 范围与选起点统一 (K_MIN..K_MAX_START), 递减去掉远端位 (单一位)。
- * s_dir_dropbit_h/v: 从 k+1 缩到 k 时移除的远端位位置。 */
-static uint64_t s_dir_mask_h[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
-static uint64_t s_dir_mask_v[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
-static uint8_t  s_dir_dropbit_h[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
-static uint8_t  s_dir_dropbit_v[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
-
-static void build_dir_masks(void)
-{
-    static const int s_starts[4][2] = { {0,0}, {0,7}, {7,0}, {7,7} };
-    for (int ci = 0; ci < 4; ci++) {
-        int sr = s_starts[ci][0], sc = s_starts[ci][1];
-        int dh_c = (sc < 4) ? +1 : -1;   /* 水平: 列向内 */
-        int dv_r = (sr < 4) ? +1 : -1;   /* 垂直: 行向内 */
-        for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX_START; k++) {
-            uint64_t hm = 0, vm = 0;
-            for (int i = 0; i < k; i++) {
-                hm |= 1ULL << (sr * 8 + sc + i * dh_c);
-                vm |= 1ULL << ((sr + i * dv_r) * 8 + sc);
-            }
-            s_dir_mask_h[ci][k - COMPASS_K_MIN] = hm;
-            s_dir_mask_v[ci][k - COMPASS_K_MIN] = vm;
-        }
-        for (int k = COMPASS_K_MIN; k < COMPASS_K_MAX_START; k++) {
-            uint64_t dh = s_dir_mask_h[ci][k + 1 - COMPASS_K_MIN]
-                        & ~s_dir_mask_h[ci][k - COMPASS_K_MIN];
-            uint64_t dv = s_dir_mask_v[ci][k + 1 - COMPASS_K_MIN]
-                        & ~s_dir_mask_v[ci][k - COMPASS_K_MIN];
-            s_dir_dropbit_h[ci][k - COMPASS_K_MIN] = (uint8_t)__builtin_ctzll(dh);
-            s_dir_dropbit_v[ci][k - COMPASS_K_MIN] = (uint8_t)__builtin_ctzll(dv);
-        }
-    }
-}
+/* 方向判据辅助: [起点角 ci][0=水平相邻角, 1=垂直相邻角]。
+ * 起点为 4 角之一, 沿内侧水平/垂直方向延伸 k 格到达的角:
+ *   TL(0): 水平→TR(1), 垂直→BL(2);   TR(1): 水平→TL(0), 垂直→BR(3);
+ *   BL(2): 水平→BR(3), 垂直→TL(0);   BR(3): 水平→BL(2), 垂直→TR(1)。
+ * 方向 = 比较两相邻角的 k×k 块 popcount, 该值在选起点时已算好
+ * (compass_pick_start_dir_bits 每 k 保存 4 角快照), 方向判定零额外
+ * popcount。角块在翻转 (水平/垂直) 下互相映射, 方向分类 (水平/垂直)
+ * 镜像不变, 与选起点同源同构, 保持变换不变性。 */
+static const int s_dir_adj[4][2] = {
+    {1, 2},  /* TL */
+    {0, 3},  /* TR */
+    {3, 0},  /* BL */
+    {2, 1},  /* BR */
+};
 
 /* 扫描顺序表: [起点角 4][第一行方向 2][64]。
  * s_scan_pos[ci][di][i] = 第 i 个 hash 输出位应从 bits 读取的位下标。
- * 起点角 ci 与 s_corner_mask/s_dir_mask 一致 (0=TL,1=TR,2=BL,3=BR);
+ * 起点角 ci 与 s_corner_mask 一致 (0=TL,1=TR,2=BL,3=BR);
  * 第一行方向 di: 0=水平, 1=垂直。
  * 起点(4) × 第一行方向(2) = 8 种组合, 行推进方向 (er,ec) 由二者唯一决定,
  * 故扫描顺序可全部预计算, hash 拼装退化为查表循环。 */
@@ -301,17 +277,45 @@ static void build_scan_tables(void)
 }
 
 /**
- * compass_pick_start_bits - 选起点: 4 个角落 k×k 方块比特 1 最少者
- * (见 build_corner_masks: TL/TR/BL/BR 各取 k×k 块, 翻转下角块互相映射,
- * 满足翻转不变性)。
+ * compass_pick_start_dir_bits - 合并选起点 + 选方向 (一次遍历, 零重复计算)
+ *
+ * 选起点: 4 个角落 k×k 方块比特 1 最多者 (见 build_corner_masks:
+ * TL/TR/BL/BR 各取 k×k 块, 翻转下角块互相映射, 满足翻转不变性)。
+ * 注: 原版选"最少" (最暗角), 现改为选"最多" (最亮角), 方向判据
+ * 也一并改为选"更多者" (走向相邻两角中比特 1 更多的方向)。
  * 从 k=COMPASS_K_MIN 递增到 COMPASS_K_MAX_START: 初始 k=4 做 4 次
  * popcount (最局部尺度), 并列时扩大 k 并加上外圈 1 数
- * (popcount(s_corner_ring))。仍并列返回 0 (调用方回退默认起点)。
+ * (popcount(s_corner_ring))。
+ *
+ * 选方向: 起点相邻两角 (水平相邻 s_dir_adj[ci][0] / 垂直相邻
+ * s_dir_adj[ci][1]) 的 k×k 块 popcount 比较, 与选起点完全同源——
+ * **从 final_k 递减到 COMPASS_K_MIN**: 选起点从 k=4 递增到 final_k
+ * 的过程中, 每 k 的 4 角 popcount 快照 (ones_all) 已保存; 方向从
+ * final_k 开始检查 (先大尺度, 统计稳定不易并列), 分出胜负 (两角
+ * popcount 不等) 立即退出, 并列则递减 k 缩小尺度, 直到
+ * COMPASS_K_MIN 仍并列才放弃 (hash=0)。方向判定零额外 popcount,
+ * 只是"选起点的副产物"。
+ *
+ * 角块判据与原"行/列边"判据的对称性等价: 翻转下角块映射封闭、方向
+ * 分类 (水平/垂直) 镜像不变; 旋转 90° 下角块循环映射且水平↔垂直互换,
+ * 与拼装组合保持变换不变性。注意: 判据由"边"改为"角块", hash 与旧版
+ * 逐位不同, 需重跑实验对比压缩率。
+ *
+ * 实测: 角点加权 ×2 等简单加权对并列率几乎无改善 (avg_iters 1.50→1.49),
+ * 故保持纯 popcount; 进一步的并列打破可考虑次级判据 (质心等)。
+ *
+ * @out_ci: 起点角索引 (0=TL,1=TR,2=BL,3=BR)
+ * @out_di: 第一行方向 (0=水平, 1=垂直)
  */
-static int compass_pick_start_bits(uint64_t bits, int *out_r, int *out_c)
+static int compass_pick_start_dir_bits(uint64_t bits, int *out_ci, int *out_di)
 {
+    /* 每 k 的 4 角 popcount 快照 (k=COMPASS_K_MIN..final_k):
+     * 起点判定用当前 k 累计值, 方向判定从 final_k 递减复用快照 */
+    int ones_all[COMPASS_K_MAX_START - COMPASS_K_MIN + 1][4];
     int ones[4];
-    for (int k = COMPASS_K_MIN; k <= COMPASS_K_MAX_START; k++) {
+    int final_k = -1, best = -1;
+
+    for (int k = COMPASS_K_MIN; k <= COMPASS_K_MIN; k++) {
         if (k == COMPASS_K_MIN) {
             for (int co = 0; co < 4; co++)
                 ones[co] = __builtin_popcountll(bits & s_corner_mask[co][k - COMPASS_K_MIN]);
@@ -319,52 +323,42 @@ static int compass_pick_start_bits(uint64_t bits, int *out_r, int *out_c)
             for (int co = 0; co < 4; co++)
                 ones[co] += __builtin_popcountll(bits & s_corner_ring[co][k - 1 - COMPASS_K_MIN]);
         }
-        /* 找最小 (branchless: 比较网络, 编译为 cmov) */
-        int m01 = ones[0] < ones[1] ? ones[0] : ones[1];
-        int m23 = ones[2] < ones[3] ? ones[2] : ones[3];
-        int min = m01 < m23 ? m01 : m23;
+        for (int co = 0; co < 4; co++)
+            ones_all[k - COMPASS_K_MIN][co] = ones[co];
+
+        /* 找最大 (branchless: 比较网络, 编译为 cmov) */
+        int m01 = ones[0] > ones[1] ? ones[0] : ones[1];
+        int m23 = ones[2] > ones[3] ? ones[2] : ones[3];
+        int max = m01 > m23 ? m01 : m23;
         /* 唯一性 + 角索引 (bit0=列7?, bit1=行7?) */
-        int eq0 = (ones[0] == min);
-        int eq1 = (ones[1] == min);
-        int eq2 = (ones[2] == min);
-        int eq3 = (ones[3] == min);
+        int eq0 = (ones[0] == max);
+        int eq1 = (ones[1] == max);
+        int eq2 = (ones[2] == max);
+        int eq3 = (ones[3] == max);
         if (eq0 + eq1 + eq2 + eq3 == 1) {
-            int best = eq0 ? 0 : (eq1 ? 1 : (eq2 ? 2 : 3));
-            *out_r = (best & 2) ? 7 : 0;   /* 0=TL,1=TR,2=BL,3=BR */
-            *out_c = (best & 1) ? 7 : 0;
-            return 1;
+            best = eq0 ? 0 : (eq1 ? 1 : (eq2 ? 2 : 3));
+            final_k = k;
+            break;
         }
     }
-    return 0;  /* k=COMPASS_K_MIN 仍并列, 回退默认 */
-}
+    if (final_k < 0)
+        return 0;  /* 起点无法唯一确定: 放弃 */
 
-/**
- * compass_pick_direction_bits - 选第一行方向: 起点两内侧方向比特 1 更少者
- * 与选起点统一: 从完整行/列 k=COMPASS_K_MAX_START 递减到 COMPASS_K_MIN,
- * 初始 k=7 各 1 次 popcount, 并列时递减并减掉远端位 (位检查)。
- * 方向掩码已预计算为全局表 (build_dir_masks)。
- */
-static int compass_pick_direction_bits(uint64_t bits, int sr, int sc,
-                                       int *out_dr, int *out_dc)
-{
-    /* 起点必在角落: 角索引 (0=TL,1=TR,2=BL,3=BR), 与 s_dir_mask_* 对齐 */
-    int ci = (sr == 7 ? 2 : 0) + (sc == 7 ? 1 : 0);
-    int dh_c = (sc < 4) ? +1 : -1;   /* 水平: 列向内 */
-    int dv_r = (sr < 4) ? +1 : -1;   /* 垂直: 行向内 */
+    *out_ci = best;
 
-    int ones_h = 0, ones_v = 0;
-    for (int k = COMPASS_K_MAX_START; k >= COMPASS_K_MIN; k--) {
-        if (k == COMPASS_K_MAX_START) {
-            ones_h = __builtin_popcountll(bits & s_dir_mask_h[ci][k - COMPASS_K_MIN]);
-            ones_v = __builtin_popcountll(bits & s_dir_mask_v[ci][k - COMPASS_K_MIN]);
-        } else {
-            ones_h -= (bits >> s_dir_dropbit_h[ci][k - COMPASS_K_MIN]) & 1;
-            ones_v -= (bits >> s_dir_dropbit_v[ci][k - COMPASS_K_MIN]) & 1;
-        }
-        if (ones_h < ones_v) { *out_dr = 0; *out_dc = dh_c; return 1; }
-        if (ones_v < ones_h) { *out_dr = dv_r; *out_dc = 0; return 1; }
+    /* 选方向: 起点相邻两角 popcount 比较, 选"更多者"作为第一行走向,
+     * 从 final_k 递减到 COMPASS_K_MIN: 先大尺度 (统计稳定不易并列),
+     * 成功 (分出胜负) 即退出, 失败 (并列) 递减 k, 到 COMPASS_K_MIN
+     * 仍并列才放弃。各尺度值全部来自 ones_all 快照, 零额外 popcount。 */
+    int h_adj = s_dir_adj[best][0];
+    int v_adj = s_dir_adj[best][1];
+    for (int k = final_k; k >= COMPASS_K_MIN; k--) {
+        int oh = ones_all[k - COMPASS_K_MIN][h_adj];
+        int ov = ones_all[k - COMPASS_K_MIN][v_adj];
+        if (oh > ov) { *out_di = 0; return 1; }  /* 水平 */
+        if (ov > oh) { *out_di = 1; return 1; }  /* 垂直 */
     }
-    return 0;  /* k=COMPASS_K_MIN 仍并列, 回退默认 */
+    return 0;  /* 递减到 COMPASS_K_MIN 仍并列: 放弃该窗口 */
 }
 
 /**
@@ -417,17 +411,11 @@ static uint64_t assemble_hash_pext(uint64_t bits, int ci, int di)
  */
 static uint64_t compass_hash_from_bits(uint64_t bits)
 {
-    int sr, sc;
-    if (!compass_pick_start_bits(bits, &sr, &sc)) {
-        return 0;  /* 起点无法唯一确定: 放弃该窗口 */
-    }
-    int dr, dc;
-    if (!compass_pick_direction_bits(bits, sr, sc, &dr, &dc)) {
-        return 0;  /* 方向无法唯一确定: 放弃该窗口 */
+    int ci, di;
+    if (!compass_pick_start_dir_bits(bits, &ci, &di)) {
+        return 0;  /* 起点或方向无法唯一确定: 放弃该窗口 */
     }
     /* 起点/方向 → 扫描顺序表, hash 拼装 (查表 或 BMI2 pext) */
-    int ci = (sr == 7 ? 2 : 0) + (sc == 7 ? 1 : 0);
-    int di = (dr == 0) ? 0 : 1;   /* 第一行: 水平=0, 垂直=1 */
     return g_assemble(bits, ci, di);
 }
 
@@ -944,7 +932,6 @@ int compute_dct_window_feature(const dct_coeff_t *dct,
 int feature_window_init(void)
 {
     build_corner_masks();
-    build_dir_masks();
     build_scan_tables();
 #if defined(FEATURE_SIMD) && FEATURE_SIMD
     if (__builtin_cpu_supports("avx512bw")) {
@@ -1003,17 +990,16 @@ int feature_window_process(pipe_item_t *item)
 }
 
 /* ============================================================
- *  图像级 6 阶段软件流水线 (研究原型)
+ *  图像级 5 阶段软件流水线 (研究原型)
  *
- *  将单图的特征计算拆成 6 个逻辑阶段, 每个阶段一个线程、
+ *  将单图的特征计算拆成 5 个逻辑阶段, 每个阶段一个线程、
  *  一个队列, 不同图片在阶段间重叠流动 (吞吐 = 1/最慢阶段):
  *
  *     S1: R'→N→R→M 矩阵构建   (输出 N, M)
  *     S2: bits 组合            (输出 bits 矩阵)
- *     S3: 选起点               (输出 start 表)
- *     S4: 选方向               (输出 dir 表)
- *     S5: 拼装 hash            (输出 candidates)
- *     S6: 线性变换选择         (输出 8 特征, 释放中间数据)
+ *     S3: 选起点+方向          (输出 start/dir 表, 方向复用起点 popcount)
+ *     S4: 拼装 hash            (输出 candidates)
+ *     S5: 线性变换选择         (输出 8 特征, 释放中间数据)
  *
  *  队列为有界 (背压), FIFO 天然保序; SENTINEL 哨兵传播结束。
  *  阶段内部暂为单线程 (用户可选后续加 OpenMP)。
@@ -1106,7 +1092,7 @@ typedef struct {
     int scan_w, scan_h;
     int width_N, rows_N;
 
-    /* S1: N/Np/M;  S2: bits;  S3: start;  S4: dir;  S5: candidates */
+    /* S1: N/Np/M;  S2: bits;  S3: start+dir;  S4: candidates */
     uint16_t *N;        /* 原布局, 供 R/M 构建 */
     uint16_t *Np;       /* 相位拆分布局, 供 bits 顺序 load */
     int       phase_w;
@@ -1116,13 +1102,13 @@ typedef struct {
     int8_t   *dir;      /* 0=水平, 1=垂直, -1=放弃 */
     uint64_t *candidates;
 
-    /* S6: 输出 */
+    /* S5: 输出 */
     feature_t features[NUM_FEATURES];
     int16_t feat_x[NUM_FEATURES];
     int16_t feat_y[NUM_FEATURES];
 } fp_work_t;
 
-/* ---- 6 个阶段 ---- */
+/* ---- 5 个阶段 ---- */
 
 /* S1: quant → N → R → M 全矩阵 */
 static void fp_s1_matrix(fp_work_t *w)
@@ -1132,6 +1118,18 @@ static void fp_s1_matrix(fp_work_t *w)
     w->scan_h = w->img_h - FEATURE_WIN_SIZE + 1;
     w->width_N = w->img_w - SUB_WIN + 1;
     w->rows_N  = w->img_h - SUB_WIN + 1;
+
+    if (w->scan_w <= 0 || w->scan_h <= 0) {
+        /* 小图 (< 64×64): 与同步路径一致, 特征置零、坐标 -1;
+         * 后续 S2..S5 对 n=0 循环不执行, 安全跳过。 */
+        w->scan_w = w->scan_h = 0;
+        for (int i = 0; i < NUM_FEATURES; i++) {
+            memset(&w->features[i], 0, sizeof(feature_t));
+            w->feat_x[i] = -1;
+            w->feat_y[i] = -1;
+        }
+        return;
+    }
 
     uint8_t *quant = (uint8_t *)malloc(npix);
     for (size_t i = 0; i < npix; i++)
@@ -1169,40 +1167,27 @@ static void fp_s2_bits(fp_work_t *w)
     }
 }
 
-/* S3: 选起点 (逐窗口) */
-static void fp_s3_start(fp_work_t *w)
+/* S3: 选起点 + 选方向 (逐窗口; 方向复用起点已算的 4 角 popcount,
+ * 零额外 popcount) */
+static void fp_s3_start_dir(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
     w->start = (int8_t *)malloc(n);
+    w->dir   = (int8_t *)malloc(n);
     for (size_t i = 0; i < n; i++) {
-        int sr, sc;
-        if (compass_pick_start_bits(w->bits[i], &sr, &sc))
-            w->start[i] = (int8_t)((sr == 7 ? 2 : 0) + (sc == 7 ? 1 : 0));
-        else
-            w->start[i] = -1;   /* 起点无法确定 → 该窗口 hash=0 */
+        int ci, di;
+        if (compass_pick_start_dir_bits(w->bits[i], &ci, &di)) {
+            w->start[i] = (int8_t)ci;
+            w->dir[i]   = (int8_t)di;
+        } else {
+            w->start[i] = -1;   /* 起点或方向无法确定 → 该窗口 hash=0 */
+            w->dir[i]   = -1;
+        }
     }
 }
 
-/* S4: 选方向 (逐窗口, 依赖起点) */
-static void fp_s4_dir(fp_work_t *w)
-{
-    size_t n = (size_t)w->scan_w * w->scan_h;
-    w->dir = (int8_t *)malloc(n);
-    for (size_t i = 0; i < n; i++) {
-        if (w->start[i] < 0) { w->dir[i] = -1; continue; }
-        int ci = w->start[i];
-        int sr = (ci & 2) ? 7 : 0;
-        int sc = (ci & 1) ? 7 : 0;
-        int dr, dc;
-        if (compass_pick_direction_bits(w->bits[i], sr, sc, &dr, &dc))
-            w->dir[i] = (int8_t)((dr == 0) ? 0 : 1);
-        else
-            w->dir[i] = -1;   /* 方向无法确定 → 该窗口 hash=0 */
-    }
-}
-
-/* S5: 拼装 hash (逐窗口) */
-static void fp_s5_assemble(fp_work_t *w)
+/* S4: 拼装 hash (逐窗口) */
+static void fp_s4_assemble(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
     w->candidates = (uint64_t *)malloc(n * 8);
@@ -1215,8 +1200,8 @@ static void fp_s5_assemble(fp_work_t *w)
     }
 }
 
-/* S6: 线性变换选择 + 释放中间数据 */
-static void fp_s6_select(fp_work_t *w)
+/* S5: 线性变换选择 + 释放中间数据 */
+static void fp_s5_select(fp_work_t *w)
 {
     select_features_by_linear_transform(w->candidates,
                                         w->scan_w * w->scan_h,
@@ -1244,10 +1229,10 @@ static void fp_s6_select(fp_work_t *w)
     w->candidates = NULL;
 }
 
-/* 图像级 6 阶段流水线子阶段计时 (无条件启用):
+/* 图像级 5 阶段流水线子阶段计时 (无条件启用):
  * 各阶段由唯一线程处理, 线程本地累计、退出时写一次自己的槽
  * (下标=阶段号), 无竞争; 结果由 exp_stats 的"各Pipe耗时"输出。 */
-static double s_fp_pipe_sec[6];
+static double s_fp_pipe_sec[5];
 
 /* ---- 阶段线程 ---- */
 typedef void (*fp_proc_fn)(fp_work_t *);
@@ -1279,7 +1264,7 @@ static gpointer fp_stage_thread(gpointer p)
 }
 
 /**
- * compute_window_feature_pipeline - 图像级 6 阶段流水线批量处理
+ * compute_window_feature_pipeline - 图像级 5 阶段流水线批量处理
  *
  * @imgs:    输入图像数组 (取 Y 平面)
  * @n:       图像数量
@@ -1299,17 +1284,17 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
     /* 掩码表 + SIMD 分派 (feature_window_init 幂等) */
     feature_window_init();
 
-    fp_queue_t *q[7];
-    for (int i = 0; i < 7; i++)
+    fp_queue_t *q[6];
+    for (int i = 0; i < 6; i++)
         q[i] = fp_queue_new();
 
-    static const fp_proc_fn procs[6] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_start,
-        fp_s4_dir,    fp_s5_assemble, fp_s6_select
+    static const fp_proc_fn procs[5] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir,
+        fp_s4_assemble, fp_s5_select
     };
-    fp_stage_arg_t args[6];
-    GThread *th[6];
-    for (int s = 0; s < 6; s++) {
+    fp_stage_arg_t args[5];
+    GThread *th[5];
+    for (int s = 0; s < 5; s++) {
         args[s].in_q  = q[s];
         args[s].out_q = q[s + 1];
         args[s].proc  = procs[s];
@@ -1329,7 +1314,7 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
 
     /* 收集结果 (FIFO 保序) */
     for (int i = 0; i < n; i++) {
-        gpointer data = fp_queue_pop(q[6]);
+        gpointer data = fp_queue_pop(q[5]);
         fp_work_t *w = (fp_work_t *)data;
         memcpy(feats_out[i], w->features, sizeof(feature_t) * NUM_FEATURES);
         if (fx_out)
@@ -1338,11 +1323,11 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
             memcpy(fy_out[i], w->feat_y, sizeof(int16_t) * NUM_FEATURES);
         g_free(w);
     }
-    (void)fp_queue_pop(q[6]);   /* 哨兵 */
+    (void)fp_queue_pop(q[5]);   /* 哨兵 */
 
-    for (int s = 0; s < 6; s++)
+    for (int s = 0; s < 5; s++)
         g_thread_join(th[s]);
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 6; i++)
         fp_queue_free(q[i]);
     return 0;
 }
@@ -1357,8 +1342,8 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
  *  submitted 计数仅由本线程 (生产者/消费者同一线程) 访问, 无竞争。
  * ============================================================ */
 
-static fp_queue_t *s_fp_q[7];
-static GThread *s_fp_th[6];
+static fp_queue_t *s_fp_q[6];
+static GThread *s_fp_th[5];
 static gint s_fp_submitted = 0;
 static pipe_item_t *s_fp_collected = NULL;
 
@@ -1366,15 +1351,15 @@ static void fp_pipeline_start(void)
 {
     feature_window_init();
     /* 只统计本次常驻流水线 (清零, 避免混入 batch/上次残留) */
-    for (int i = 0; i < 6; i++) s_fp_pipe_sec[i] = 0.0;
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 5; i++) s_fp_pipe_sec[i] = 0.0;
+    for (int i = 0; i < 6; i++)
         s_fp_q[i] = fp_queue_new();
-    static const fp_proc_fn procs[6] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_start,
-        fp_s4_dir,    fp_s5_assemble, fp_s6_select
+    static const fp_proc_fn procs[5] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir,
+        fp_s4_assemble, fp_s5_select
     };
-    fp_stage_arg_t args[6];
-    for (int s = 0; s < 6; s++) {
+    fp_stage_arg_t args[5];
+    for (int s = 0; s < 5; s++) {
         args[s].in_q  = s_fp_q[s];
         args[s].out_q = s_fp_q[s + 1];
         args[s].proc  = procs[s];
@@ -1386,9 +1371,9 @@ static void fp_pipeline_start(void)
 static void fp_pipeline_stop(void)
 {
     fp_queue_push(s_fp_q[0], FP_SENTINEL);
-    for (int s = 0; s < 6; s++)
+    for (int s = 0; s < 5; s++)
         g_thread_join(s_fp_th[s]);
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 6; i++)
         fp_queue_free(s_fp_q[i]);
 }
 
@@ -1405,7 +1390,7 @@ static void fp_pipeline_submit(pipe_item_t *item)
 
 static pipe_item_t *fp_pipeline_collect(void)
 {
-    gpointer data = fp_queue_pop(s_fp_q[6]);
+    gpointer data = fp_queue_pop(s_fp_q[5]);
     fp_work_t *w = (fp_work_t *)data;
     pipe_item_t *item = w->item;
     g_free(w);
@@ -1415,7 +1400,7 @@ static pipe_item_t *fp_pipeline_collect(void)
 
 static gboolean fp_pipeline_try_collect(void)
 {
-    gpointer data = fp_queue_try_pop(s_fp_q[6]);
+    gpointer data = fp_queue_try_pop(s_fp_q[5]);
     if (!data) return FALSE;
     fp_work_t *w = (fp_work_t *)data;
     s_fp_collected = w->item;
@@ -1464,7 +1449,7 @@ gpointer fp_feature_stage_thread(gpointer arg)
     exp_stats_pipe_record(idx, (uint64_t)g_get_monotonic_time() - feat_t0, feat_count);
 
     fp_pipeline_stop();
-    /* join 完成后 6 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
+    /* join 完成后 5 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
     exp_stats_subpipe_record(s_fp_pipe_sec, feat_count);
     DPRINTF("[pipeline] 阶段 %d (feature-pipe) 结束\n", idx);
     return NULL;

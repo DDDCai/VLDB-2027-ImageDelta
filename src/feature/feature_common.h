@@ -82,8 +82,8 @@ int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
                           int16_t feat_y[NUM_FEATURES]);
 
 /**
- * compute_window_feature_pipeline - 图像级 6 阶段软件流水线批量处理
- * (研究原型: R'→M / bits / 选起点 / 选方向 / 拼装 / 选择, 各一阶段线程)
+ * compute_window_feature_pipeline - 图像级 5 阶段软件流水线批量处理
+ * (研究原型: R'→M / bits / 选起点+方向 / 拼装 / 选择, 各一阶段线程)
  * 结果与逐张调用 compute_pixel_window_feature 逐位一致。
  */
 int compute_window_feature_pipeline(const image_t *const *imgs, int n,
