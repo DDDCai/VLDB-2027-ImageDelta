@@ -85,6 +85,12 @@ png数据集存在冗余source图
 
 多线程iqa
 
+其他子项目没有-O3
+
+瓶颈变成decode了，拆分
+
+__builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);这个查表现在是冗余的，现在可以写死，都不用循环，就直接四个语句
+
 <!-- 得到起点和方向后也可以利用掩码直接获取最终hash -->
 
 <!-- 选方向还是从8减到2好 -->
@@ -94,4 +100,5 @@ png数据集存在冗余source图
 <!-- iqa的神经网络方法也是32线程在跑的 -->
 
 limitation：滤镜；旋转非90度倍数；缩放；渐进式编码无法文件级无损，但是是像素级无损，只是文件头里的Huffman表无法复原，其他标志都还在；
+写作补丁：如果机器支持AVX-512 VPOPCNTDQ，可以用_mm512_popcnt_epi64进一步加速选起点
 

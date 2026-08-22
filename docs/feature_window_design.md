@@ -152,6 +152,8 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 
 - **选起点+方向合并** `compass_pick_start_dir_bits`：**单次检查**——只在 `k = COMPASS_CHECK_K`（当前 4）判定一次。4 角 k×k 方块（`s_corner_mask`）各 1 次 popcount（共 4 次），起点选"最多"（找最大比较网络，branchless）；**选方向 = 起点相邻两角（`s_dir_adj[ci]`）的 k×k 块 popcount 比较，选"更多者"**，与起点同 k、值已算好，零额外 popcount，只是"选起点的副产物"。起点 4 角或方向两角并列均直接放弃（hash=0），不做多尺度递增/递减。原 `compass_pick_direction_bits`、行/列掩码表 `s_dir_mask_*`、`s_dir_dropbit_*`、`build_dir_masks`、外圈掩码 `s_corner_ring` 均已删除。**注意：判据由"边"改为"角块"且选"最多"，hash 与旧版逐位不同，需重跑实验对比压缩率**。
 - **判定逻辑**：找最大用比较网络（cmov），唯一性用 `eq0+eq1+eq2+eq3==1`，角索引 → `(sr,sc)` 用位算术 `(best&2)/(best&1)`——**branchless**，S3 实测 5.94s → 5.15s（约 13%）。
+- **popcount 硬件化**：4 角 k×k 块的 4 次 popcount（`__builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN])`）在 `-mpopcnt` 下编译为单条 `popcnt` 指令（吞吐 1/时钟），替代默认的软件位计数（约 10~20 条移位/掩码指令）。
+  **可行性**：`popcnt` 指令自 2008 年（Nehalem/SSE4.2）起是所有 x86-64 CPU 的标配，因此 `-mpopcnt` 可全局开启、**无需运行时检测**；它只改变 `__builtin_popcountll` 的指令选择，不改变结果语义（与软件实现逐位一致）。编译器确认：`obj/feature/feature_window.o` 反汇编可见 8 条 `popcnt` 指令（4 角起点 + 方向判定展开）。
 - **拼装** `assemble_hash`：起点/方向 → 8 种扫描顺序之一。
   - 基准：64 次查表 `pos[i]` + 移位；
   - **BMI2 pext**：每行预计算 64 位掩码，`_pext_u64` 一次提取该行 8 位（按位下标升序），反向行（起点在右/底侧，扫描位下标递减）查 `s_rev8` 反转字节。单测比查表快 **5.9 倍**。运行时 `__builtin_cpu_supports("bmi2")` 检测回退。
@@ -184,6 +186,7 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 | 14 | **选方向并入选起点**（判据由行/列"边"改为起点相邻"角块"，同 k 单次判定） | 方向零额外 popcount；流水线 6→5 阶段；`s_dir_mask_*`/`build_dir_masks` 删除（见 §3.7） |
 | 15 | **单次检查 k=COMPASS_CHECK_K=4**（去掉多尺度递增/递减与 `s_corner_ring` 外圈掩码） | 起点/方向各 4 次 popcount 一次算完；实测速度快很多、压缩率差别不大（见 §3.7） |
 | 16 | **S3 阶段内 OpenMP 并行 + 方向判定 branchless** | S3 每窗口独立，`USE_OPENMP=1` 时并行（机器核多收益近线性，实测 input-5 S3 0.074s→0.039s，结果逐位一致）；方向判定去分支（见 §3.7/§9.1） |
+| 17 | **`-mpopcnt` 硬件 POPCNT 指令**（`__builtin_popcountll` → 单条 `popcnt`） | 起点/方向 4 次 popcount 从软件位计数（~10~20 条移位/掩码指令）→ **1 条指令/次**（吞吐 1/时钟）；2008+ x86-64 全支持，零兼容风险（见 §3.7/§7） |
 
 ---
 
@@ -267,6 +270,8 @@ feature           5.169     99.7%     2222   ← 阶段墙钟 (首 item 入队 �
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
+| CFLAGS 优化级 | `-O3` | 全局优化等级（Makefile CFLAGS） |
+| `-mpopcnt` | 开 | 全局 CFLAGS 附加；`__builtin_popcountll` 编译为单条 `popcnt` 指令（SSE4.2/POPCNT，2008+ CPU 标配，无需运行时检测） |
 | `USE_OPENMP` | 1 | `-fopenmp`，第 4 层按窗口列并行 |
 | `USE_SIMD` | 1 | `-DFEATURE_SIMD=1`，编译 AVX512 `window_bits`（相位版）+ BMI2 pext 拼装（运行时检测 CPU，不支持回退） |
 | `FEATURE_PROFILE` | 1 | `-DFEATURE_PROFILE=1`，同步路径各层耗时汇总；**图像级流水线子阶段计时无条件启用**（不依赖本开关，进 exp_stats"各Pipe耗时"） |
@@ -277,11 +282,22 @@ feature           5.169     99.7%     2222   ← 阶段墙钟 (首 item 入队 �
 
 ## 8. 已知限制
 
-1. **S3（选起点+方向）曾是流水线瓶颈**：每窗口 k=4 角块起点 4 次 popcount + 判定（单次检查）；方向已并入（零额外 popcount）。位运算已是硬件最优（`popcnt` 1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测 S3 明显提速且结果逐位一致，后续瓶颈视数据规模可能转移至 S4/S5。
+1. **S3（选起点+方向）曾是流水线瓶颈**：每窗口 k=4 角块起点 4 次 popcount + 判定（单次检查）；方向已并入（零额外 popcount）。位运算已是硬件最优——`-mpopcnt` 下 `__builtin_popcountll` 为单条 `popcnt` 指令（1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测 S3 明显提速且结果逐位一致，后续瓶颈视数据规模可能转移至 S4/S5。
 2. **并列放弃**：起点或方向全程并列的窗口被放弃（hash=0）。这是"可靠性优先"的设计取舍——放弃不可靠窗口后变换不变性 0% 失败，且真实数据匹配质量略升。
 3. **AVX512/BMI2 依赖运行时检测**：`FEATURE_SIMD=1` 编译的二进制在无这些指令集的 CPU 上自动回退，但代码体积略增。
 4. **M 全矩阵内存**：`scan_w×scan_h×4` 字节（1024² 图约 3.7 MB），超大图（8K）约 264 MB；Np 额外 ≈ N（2 MB/1024²），可接受。
 5. **bits/compass 仍是每窗口常数级**：无法像子窗口和那样摊销到 O(1) 以下，是大图上的下一优化点。
+6. **指令集优化与可移植性审计**：全项目（image_dedup / pxdedup / recompress / iqa）存在移植性风险的指令集使用点如下，**仅两处需要运行时检测**：
+
+   | 位置 | 指令集 | intrinsic / 指令 | 运行时检测 | 回退 | 风险 |
+   |---|---|---|---|---|---|
+   | `feature_window.c` `window_bits_phase_avx512` | AVX512F+BW | `_mm512_inserti32x4` / `_mm512_cmp_epu16_mask` | `__builtin_cpu_supports("avx512bw")` | 标量 `window_bits_phase_scalar` | 有（已隔离） |
+   | `feature_window.c` `assemble_hash_pext` | BMI2 | `_pext_u64` | `__builtin_cpu_supports("bmi2")` | 查表拼装 | 有（已隔离） |
+   | `feature_window.c` L364 `__builtin_popcountll`（`-mpopcnt`→`popcnt`） | POPCNT（SSE4.2） | `popcnt` 指令 | **无**（2008+ x86-64 标配，风险可忽略） | — | 极低 |
+   | `feature_window.c` L637-644 `_mm_loadu_si128` | SSE2 | 顺序 16B load | — | — | 无（x86-64 基线） |
+   | pxdedup / recompress / iqa | — | 无任何 intrinsic / CPU 检测 | — | — | 无 |
+
+   **隔离机制**：AVX512/BMI2 两函数均用 `__attribute__((target(...)))` **函数级**编译，因此无需全局 `-mavx512f/-mbmi2`，二进制主体为 x86-64 基线指令；分派集中在 `feature_window_init()`（`__builtin_cpu_supports`），不支持时自动回退标量、结果逐位一致、不会非法指令崩溃（SIGILL）。
 
 ---
 
