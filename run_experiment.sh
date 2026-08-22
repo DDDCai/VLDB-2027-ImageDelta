@@ -141,7 +141,7 @@ run_single() {
     rm -rf "${out_dir}" "${restore_dir}"
     mkdir -p "${out_dir}"
 
-    # 压缩
+    # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 Makefile)
     echo "[2/4] 压缩..."
     local compress_log="${out_dir}/compress.log"
     time "${BIN}" -c "${INPUT_DIR}" "${out_dir}" > "${compress_log}" 2>&1

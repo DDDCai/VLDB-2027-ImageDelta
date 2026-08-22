@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include "pxdedup.h"
 #include "exp_stats.h"
+#include "../include/omp_threads.h"
 
 static void print_usage(const char *prog)
 {
@@ -19,6 +20,9 @@ static void print_usage(const char *prog)
 
 int main(int argc, char *argv[])
 {
+    /* 统一设置 OpenMP 线程数 (编译期宏 COMPASS_NTHREADS, 见 omp_threads.h) */
+    setup_omp_threads();
+
     if (argc < 4) {
         print_usage(argv[0]);
         return 1;

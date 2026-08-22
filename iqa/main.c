@@ -15,6 +15,7 @@
 #include <jpeglib.h>
 
 #include "iqa.h"
+#include "../include/omp_threads.h"
 
 /* ============================================================
  *  方法注册 (各方法定义在独立 .c 中, extern 声明在此)
@@ -164,6 +165,9 @@ static void dir_cleanup(void)
 
 int main(int argc, char **argv)
 {
+    /* 统一设置 OpenMP 线程数 (编译期宏 COMPASS_NTHREADS, 见 omp_threads.h) */
+    setup_omp_threads();
+
     if (argc != 4) {
         fprintf(stderr, "用法: %s <original_dir> <restore_dir> <method>\n", argv[0]);
         fprintf(stderr, "  method: psnr | ssim\n");

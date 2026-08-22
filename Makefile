@@ -1,6 +1,6 @@
 CC = gcc
 JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install
-CFLAGS = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
+CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
 LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0)
 
 PROJECT_ROOT ?= $(shell pwd)
@@ -35,8 +35,11 @@ DELTA_QUANT_DIV ?= 10
 # 像素布局优化
 OPTIMIZE_PIXEL_LAYOUT ?= 0
 
-# 特征窗口计算并行化 (OpenMP, 按窗口列并行)
+# 特征窗口计算并行化 (OpenMP, 按窗口列并行; 0=关闭, 1=开启)
 USE_OPENMP ?= 0
+
+# OpenMP 线程数 (编译期宏, 经 -DCOMPASS_NTHREADS 传入; 0=不干预, 用 OpenMP 默认)
+COMPASS_NTHREADS ?= 16
 
 # 特征提取分层耗时统计 (调试, 0=关 1=开; 开启后每张图打印 breakdown)
 FEATURE_PROFILE ?= 1
@@ -67,7 +70,7 @@ CFLAGS += -DMETHOD=$(METHOD) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
 
 ifeq ($(USE_OPENMP),1)
-CFLAGS += -fopenmp
+CFLAGS += -fopenmp -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)
 LDFLAGS += -fopenmp
 endif
 
@@ -204,6 +207,7 @@ clangd:
 	  echo "    - -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE)"; \
 	  echo "    - -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD)"; \
 	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \
+	  echo "    - -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)"; \
 	} > .clangd
 
 clean:
