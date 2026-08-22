@@ -38,22 +38,27 @@
 #define SUB_WIN  (FEATURE_WIN_SIZE / 8)
 
 /* Compass 角落/方向检查区域边长范围 (网格格数, 8×8 网格上有效范围 [1,8])。
- * 起点/方向选择: 从 k=4 起步, 并列时扩大到 k=7 (原版循环逻辑)。
  * k=4 为 8×8 网格的四分之一, 对应 4 个角落 (各 4×4 = 16 格)。
  * 只依赖 8×8 网格本身, 与 SUB_WIN (子窗口像素边长) 无关。
  *
- * 注意: 并列回退 (起点/方向无法唯一确定) 会破坏旋转/翻转不变性
- * (实测 ~5% 失败), 这是原版设计的既有残余缺陷, 单次检查会放大到
- * ~40%, 故必须保留 k 循环以最小化并列。
- * 选起点 (S3) 用 4 角的 k×k 方块: 翻转 (水平/垂直) 下角块互相映射
- * (TL↔TR、BL↔BR), 满足翻转不变性; 早期"顺时针边"方案因镜像后
+ * 单次检查: 起点/方向都只在 k=COMPASS_CHECK_K 检查一次 (当前 4),
+ * 并列 (起点 4 角或方向相邻两角分不出大小) 即放弃该窗口 (hash=0)。
+ * 实测: 单次检查相比多尺度递增/递减速度快很多, 压缩率差别不大;
+ * COMPASS_CHECK_K 可调, 需落在 [COMPASS_K_MIN, COMPASS_K_MAX_START]。
+ *
+ * 并列放弃在旋转/翻转下是对称的 (同 k 比较关系保持), 变换不变性严格
+ * 成立; 选起点 (S3) 用 4 角的 k×k 方块: 翻转 (水平/垂直) 下角块互相
+ * 映射 (TL↔TR、BL↔BR), 满足翻转不变性; 早期"顺时针边"方案因镜像后
  * 顺时针变逆时针、不在任何角的边集合内而破坏不变性, 已弃用。
- * k=8 时 4 角块重叠为整个矩阵 (必全并列), 故上限 7。选起点从 k=4
- * 递增到 k=7 (原版语义: 先最局部尺度, 并列时扩大, 加外圈 popcount);
- * 选方向 = 起点相邻两角的 k×k 块 popcount 比较, 复用选起点已算结果,
- * 不再单独计算 (见 compass_pick_start_dir_bits)。 */
-#define COMPASS_K_MIN      4
-#define COMPASS_K_MAX_START 7   /* k×k 角块上限 (k=8 退化), 起点递增/方向递减 */
+ * k=8 时 4 角块重叠为整个矩阵 (必全并列), 故上限 7。
+ * 选方向 = 起点相邻两角的 k×k 块 popcount 比较 (选起点同 k 已算好,
+ * 零额外 popcount), 见 compass_pick_start_dir_bits。 */
+#define COMPASS_K_MIN      4    /* 掩码表构建范围下限 */
+#define COMPASS_K_MAX_START 7   /* k×k 角块上限 (k=8 退化) */
+#define COMPASS_CHECK_K    4    /* 单次检查的角块边长: 起点/方向只在此 k 判定 */
+
+_Static_assert(COMPASS_K_MIN <= COMPASS_CHECK_K && COMPASS_CHECK_K <= COMPASS_K_MAX_START,
+               "COMPASS_CHECK_K 必须在 [COMPASS_K_MIN, COMPASS_K_MAX_START] 内");
 
 _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
 
@@ -177,9 +182,8 @@ static void fp_report_total(void)
  * 翻转 (水平/垂直) 下角块互相映射 (TL↔TR、BL↔BR), 满足翻转不变性
  * (早期"顺时针边"方案因镜像后顺时针变逆时针而破坏不变性, 已弃用)。
  * k=8 时 4 角块重叠为整个矩阵 (必全并列), 故上限 7。
- * 递减辅助 s_corner_ring[corner][k-K_MIN]: 从 k+1 缩到 k 时去掉的外圈掩码。 */
+ * 单次检查只需 k=COMPASS_CHECK_K 的掩码, 但构建全范围以便调整宏。 */
 static uint64_t s_corner_mask[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
-static uint64_t s_corner_ring[4][COMPASS_K_MAX_START - COMPASS_K_MIN + 1];
 
 static void build_corner_masks(void)
 {
@@ -198,12 +202,6 @@ static void build_corner_masks(void)
                     m |= 1ULL << (r * 8 + c);
             s_corner_mask[corner][k - COMPASS_K_MIN] = m;
         }
-        /* 递减辅助: 从 k+1 缩到 k 时去掉的外圈 */
-        for (int k = COMPASS_K_MIN; k < COMPASS_K_MAX_START; k++) {
-            s_corner_ring[corner][k - COMPASS_K_MIN] =
-                s_corner_mask[corner][k + 1 - COMPASS_K_MIN]
-              & ~s_corner_mask[corner][k - COMPASS_K_MIN];
-        }
     }
 }
 
@@ -212,9 +210,9 @@ static void build_corner_masks(void)
  *   TL(0): 水平→TR(1), 垂直→BL(2);   TR(1): 水平→TL(0), 垂直→BR(3);
  *   BL(2): 水平→BR(3), 垂直→TL(0);   BR(3): 水平→BL(2), 垂直→TR(1)。
  * 方向 = 比较两相邻角的 k×k 块 popcount, 该值在选起点时已算好
- * (compass_pick_start_dir_bits 每 k 保存 4 角快照), 方向判定零额外
- * popcount。角块在翻转 (水平/垂直) 下互相映射, 方向分类 (水平/垂直)
- * 镜像不变, 与选起点同源同构, 保持变换不变性。 */
+ * (compass_pick_start_dir_bits 单次检查 k=COMPASS_CHECK_K 下), 方向
+ * 判定零额外 popcount。角块在翻转 (水平/垂直) 下互相映射, 方向分类
+ * (水平/垂直) 镜像不变, 与选起点同源同构, 保持变换不变性。 */
 static const int s_dir_adj[4][2] = {
     {1, 2},  /* TL */
     {0, 3},  /* TR */
@@ -283,82 +281,89 @@ static void build_scan_tables(void)
  * TL/TR/BL/BR 各取 k×k 块, 翻转下角块互相映射, 满足翻转不变性)。
  * 注: 原版选"最少" (最暗角), 现改为选"最多" (最亮角), 方向判据
  * 也一并改为选"更多者" (走向相邻两角中比特 1 更多的方向)。
- * 从 k=COMPASS_K_MIN 递增到 COMPASS_K_MAX_START: 初始 k=4 做 4 次
- * popcount (最局部尺度), 并列时扩大 k 并加上外圈 1 数
- * (popcount(s_corner_ring))。
  *
- * 选方向: 起点相邻两角 (水平相邻 s_dir_adj[ci][0] / 垂直相邻
- * s_dir_adj[ci][1]) 的 k×k 块 popcount 比较, 与选起点完全同源——
- * **从 final_k 递减到 COMPASS_K_MIN**: 选起点从 k=4 递增到 final_k
- * 的过程中, 每 k 的 4 角 popcount 快照 (ones_all) 已保存; 方向从
- * final_k 开始检查 (先大尺度, 统计稳定不易并列), 分出胜负 (两角
- * popcount 不等) 立即退出, 并列则递减 k 缩小尺度, 直到
- * COMPASS_K_MIN 仍并列才放弃 (hash=0)。方向判定零额外 popcount,
- * 只是"选起点的副产物"。
+ * 单次检查: 只在 k=COMPASS_CHECK_K (当前 4) 判定一次——4 角 k×k 块
+ * popcount 一次算完 (4 次 popcount), 起点 (最多者) 与方向 (相邻两角
+ * 更多者) 基于同一批值, 方向零额外 popcount。并列 (起点 4 角或方向
+ * 两角分不出大小) 直接放弃 (hash=0), 不做多尺度递增/递减。
+ *
+ * 实测: 单次检查相比多尺度循环速度快很多, 压缩率差别不大;
+ * COMPASS_CHECK_K 可调 (需在 [COMPASS_K_MIN, COMPASS_K_MAX_START])。
  *
  * 角块判据与原"行/列边"判据的对称性等价: 翻转下角块映射封闭、方向
  * 分类 (水平/垂直) 镜像不变; 旋转 90° 下角块循环映射且水平↔垂直互换,
- * 与拼装组合保持变换不变性。注意: 判据由"边"改为"角块", hash 与旧版
- * 逐位不同, 需重跑实验对比压缩率。
+ * 与拼装组合保持变换不变性。注意: 判据由"边"改为"角块"且选"最多",
+ * hash 与旧版逐位不同, 需重跑实验对比压缩率。
  *
- * 实测: 角点加权 ×2 等简单加权对并列率几乎无改善 (avg_iters 1.50→1.49),
- * 故保持纯 popcount; 进一步的并列打破可考虑次级判据 (质心等)。
+ * @out_ci: 起点角索引 (0=TL,1=TR,2=BL,3=BR)
+ * @out_di: 第一行方向 (0=水平, 1=垂直)
+ */
+/**
+ * pick_start_dir_from_ones - 由 k=COMPASS_CHECK_K 下 4 角 popcount 判定起点+方向
+ * 全部 branchless (比较网络 + cmov + setcc):
+ *   选起点 = 4 角中最多者;  选方向 = 起点相邻两角中更多者。
+ * 起点 4 角或方向两角并列均返回 0 (放弃该窗口, hash=0)。
+ * @ones: 4 角 popcount (TL/TR/BL/BR), 由调用方算好 (单次检查共用, 零额外计算)。
+ */
+static inline int pick_start_dir_from_ones(const int ones[4], int *out_ci, int *out_di)
+{
+    /* 选起点: 找最多 (branchless: 比较网络, 编译为 cmov) */
+    int m01 = ones[0] > ones[1] ? ones[0] : ones[1];
+    int m23 = ones[2] > ones[3] ? ones[2] : ones[3];
+    int max = m01 > m23 ? m01 : m23;
+    /* 唯一性 + 角索引 (bit0=列7?, bit1=行7?) */
+    int eq0 = (ones[0] == max);
+    int eq1 = (ones[1] == max);
+    int eq2 = (ones[2] == max);
+    int eq3 = (ones[3] == max);
+    if (eq0 + eq1 + eq2 + eq3 != 1)
+        return 0;  /* 起点并列: 放弃 */
+
+    int best = eq0 ? 0 : (eq1 ? 1 : (eq2 ? 2 : 3));
+    *out_ci = best;
+
+    /* 选方向: 起点相邻两角 popcount 比较, 选"更多者"作为第一行走向。
+     * branchless: di 由 oh>ov 决定, 返回 (oh!=ov) 表示是否并列。 */
+    int h_adj = s_dir_adj[best][0];
+    int v_adj = s_dir_adj[best][1];
+    int oh = ones[h_adj];
+    int ov = ones[v_adj];
+    *out_di = (oh > ov) ? 0 : 1;  /* 0=水平, 1=垂直 */
+    return (oh != ov);            /* 0=方向并列: 放弃 */
+}
+
+/**
+ * compass_pick_start_dir_bits - 合并选起点 + 选方向 (单次检查)
+ *
+ * 选起点: 4 个角落 k×k 方块比特 1 最多者 (见 build_corner_masks:
+ * TL/TR/BL/BR 各取 k×k 块, 翻转下角块互相映射, 满足翻转不变性)。
+ * 注: 原版选"最少" (最暗角), 现改为选"最多" (最亮角), 方向判据
+ * 也一并改为选"更多者" (走向相邻两角中比特 1 更多的方向)。
+ *
+ * 单次检查: 只在 k=COMPASS_CHECK_K (当前 4) 判定一次——4 角 k×k 块
+ * popcount 一次算完 (4 次 popcount), 起点 (最多者) 与方向 (相邻两角
+ * 更多者) 基于同一批值, 方向零额外 popcount。并列 (起点 4 角或方向
+ * 两角分不出大小) 直接放弃 (hash=0), 不做多尺度递增/递减。
+ *
+ * 实测: 单次检查相比多尺度循环速度快很多, 压缩率差别不大;
+ * COMPASS_CHECK_K 可调 (需在 [COMPASS_K_MIN, COMPASS_K_MAX_START])。
+ *
+ * 角块判据与原"行/列边"判据的对称性等价: 翻转下角块映射封闭、方向
+ * 分类 (水平/垂直) 镜像不变; 旋转 90° 下角块循环映射且水平↔垂直互换,
+ * 与拼装组合保持变换不变性。注意: 判据由"边"改为"角块"且选"最多",
+ * hash 与旧版逐位不同, 需重跑实验对比压缩率。
  *
  * @out_ci: 起点角索引 (0=TL,1=TR,2=BL,3=BR)
  * @out_di: 第一行方向 (0=水平, 1=垂直)
  */
 static int compass_pick_start_dir_bits(uint64_t bits, int *out_ci, int *out_di)
 {
-    /* 每 k 的 4 角 popcount 快照 (k=COMPASS_K_MIN..final_k):
-     * 起点判定用当前 k 累计值, 方向判定从 final_k 递减复用快照 */
-    int ones_all[COMPASS_K_MAX_START - COMPASS_K_MIN + 1][4];
+    /* 单次检查: k=COMPASS_CHECK_K 下 4 角的 k×k 块 popcount */
     int ones[4];
-    int final_k = -1, best = -1;
+    for (int co = 0; co < 4; co++)
+        ones[co] = __builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);
 
-    for (int k = COMPASS_K_MIN; k <= COMPASS_K_MIN; k++) {
-        if (k == COMPASS_K_MIN) {
-            for (int co = 0; co < 4; co++)
-                ones[co] = __builtin_popcountll(bits & s_corner_mask[co][k - COMPASS_K_MIN]);
-        } else {
-            for (int co = 0; co < 4; co++)
-                ones[co] += __builtin_popcountll(bits & s_corner_ring[co][k - 1 - COMPASS_K_MIN]);
-        }
-        for (int co = 0; co < 4; co++)
-            ones_all[k - COMPASS_K_MIN][co] = ones[co];
-
-        /* 找最大 (branchless: 比较网络, 编译为 cmov) */
-        int m01 = ones[0] > ones[1] ? ones[0] : ones[1];
-        int m23 = ones[2] > ones[3] ? ones[2] : ones[3];
-        int max = m01 > m23 ? m01 : m23;
-        /* 唯一性 + 角索引 (bit0=列7?, bit1=行7?) */
-        int eq0 = (ones[0] == max);
-        int eq1 = (ones[1] == max);
-        int eq2 = (ones[2] == max);
-        int eq3 = (ones[3] == max);
-        if (eq0 + eq1 + eq2 + eq3 == 1) {
-            best = eq0 ? 0 : (eq1 ? 1 : (eq2 ? 2 : 3));
-            final_k = k;
-            break;
-        }
-    }
-    if (final_k < 0)
-        return 0;  /* 起点无法唯一确定: 放弃 */
-
-    *out_ci = best;
-
-    /* 选方向: 起点相邻两角 popcount 比较, 选"更多者"作为第一行走向,
-     * 从 final_k 递减到 COMPASS_K_MIN: 先大尺度 (统计稳定不易并列),
-     * 成功 (分出胜负) 即退出, 失败 (并列) 递减 k, 到 COMPASS_K_MIN
-     * 仍并列才放弃。各尺度值全部来自 ones_all 快照, 零额外 popcount。 */
-    int h_adj = s_dir_adj[best][0];
-    int v_adj = s_dir_adj[best][1];
-    for (int k = final_k; k >= COMPASS_K_MIN; k--) {
-        int oh = ones_all[k - COMPASS_K_MIN][h_adj];
-        int ov = ones_all[k - COMPASS_K_MIN][v_adj];
-        if (oh > ov) { *out_di = 0; return 1; }  /* 水平 */
-        if (ov > oh) { *out_di = 1; return 1; }  /* 垂直 */
-    }
-    return 0;  /* 递减到 COMPASS_K_MIN 仍并列: 放弃该窗口 */
+    return pick_start_dir_from_ones(ones, out_ci, out_di);
 }
 
 /**
@@ -1169,11 +1174,18 @@ static void fp_s2_bits(fp_work_t *w)
 
 /* S3: 选起点 + 选方向 (逐窗口; 方向复用起点已算的 4 角 popcount,
  * 零额外 popcount) */
+/* S3: 选起点 + 选方向 (逐窗口; 方向复用起点已算的 4 角 popcount,
+ * 零额外 popcount)。每窗口完全独立, USE_OPENMP=1 时 OpenMP 并行
+ * (S3 是流水线瓶颈, 机器核多时收益近线性; 同步路径已有外层 OpenMP,
+ * 此处仅流水线内部并行)。 */
 static void fp_s3_start_dir(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
     w->start = (int8_t *)malloc(n);
     w->dir   = (int8_t *)malloc(n);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (size_t i = 0; i < n; i++) {
         int ci, di;
         if (compass_pick_start_dir_bits(w->bits[i], &ci, &di)) {
