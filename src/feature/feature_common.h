@@ -49,42 +49,15 @@ void select_features_by_linear_transform(const uint64_t *candidates,
  *  计算在 feature_window.c 中实现为三层整数滚动:
  *    N (满密度子窗口和) → R (行子窗口和) → M (窗口总和),
  *   Compass-aHash 由 64-bit 比特矩阵 + 掩码/popcount 拼装。
+ *  执行模型: 仅图像级 4 阶段软件流水线 (fp_*), 无单线程同步路径。
+ *  feature 阶段只产出候选集, 线性变换选择由外部 select pipe 统一完成。
  * ============================================================ */
 
 /**
- * compute_pixel_window_feature - 像素量化 + 滑动窗口哈希 + 线性变换
- */
-int compute_pixel_window_feature(const image_t *img,
-                                 feature_t features[NUM_FEATURES],
-                                 int win_w, int win_h,
-                                 const char *method_name,
-                                 int16_t feat_x[NUM_FEATURES],
-                                 int16_t feat_y[NUM_FEATURES]);
-
-/**
- * compute_dct_window_feature - DCT DC量化 + 滑动窗口哈希 + 线性变换
- */
-int compute_dct_window_feature(const dct_coeff_t *dct,
-                               feature_t features[NUM_FEATURES],
-                               int win_w, int win_h,
-                               const char *method_name,
-                               int16_t feat_x[NUM_FEATURES],
-                               int16_t feat_y[NUM_FEATURES]);
-
-/**
- * compute_window_feature - 统一滑动窗口哈希 + 线性变换框架
- */
-int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
-                          feature_t features[NUM_FEATURES],
-                          int win_w, int win_h,
-                          const char *method_name,
-                          int16_t feat_x[NUM_FEATURES],
-                          int16_t feat_y[NUM_FEATURES]);
-
-/**
- * compute_window_feature_pipeline - 图像级 5 阶段软件流水线批量处理
- * (研究原型: R'→M / bits / 选起点+方向 / 拼装 / 选择, 各一阶段线程)
- * 结果与逐张调用 compute_pixel_window_feature 逐位一致。
+ * compute_window_feature_pipeline - 图像级 4 阶段软件流水线批量处理
+ * (研究原型: R'→M / bits / 选起点+方向 / 拼装, 各一阶段线程;
+ *  线性变换在收集时就地完成, 与外部 select pipe 逻辑逐位一致)
+ * 结果与常驻流水线 fp_feature_stage_thread 逐位一致。
  */
 int compute_window_feature_pipeline(const image_t *const *imgs, int n,
                                     feature_t feats_out[][NUM_FEATURES],
@@ -96,8 +69,11 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
  * ============================================================ */
 
 /**
- * compute_imdedup_feature - 实现 IMDEDUP 特征提取
+ * compute_imdedup_candidates - 构建 IMDEDUP 候选集 (DC奇偶位图 + 8x8 滑动窗口)
+ * 只产出 candidates (行主序) 与网格尺寸, 线性变换由外部 select pipe 完成。
+ * 小图/失败返回 -1, *out_cand 置 NULL。
  */
-int compute_imdedup_feature(const dct_coeff_t *dct, feature_t features[NUM_FEATURES]);
+int compute_imdedup_candidates(const dct_coeff_t *dct,
+                               uint64_t **out_cand, int *out_scan_w, int *out_scan_h);
 
 #endif /* FEATURE_COMMON_H */

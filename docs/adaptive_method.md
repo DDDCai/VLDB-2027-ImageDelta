@@ -49,7 +49,7 @@ flowchart TD
 
 ## 1. Feature 模块（复用 `feature_window`）
 
-方法注册表中：`feat_init=feature_window_init`，`feat_process=feature_window_process`，`need_pixel_decode=1`（需要像素，feature 阶段输入 Y 平面）。
+方法注册表中：`feat_init=feature_window_init`，`need_pixel_decode=1`（需要像素，feature 阶段输入 Y 平面）。feature 阶段由图像级流水线 `fp_feature_stage_thread` 处理（单线程同步路径 `feature_window_process` 已移除）。
 
 ### 1.1 像素量化
 - 只取 **Y 平面**（色度不参与特征）。

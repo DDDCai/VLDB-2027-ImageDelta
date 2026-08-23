@@ -42,9 +42,6 @@ USE_OPENMP ?= 0
 # OpenMP 线程数 (编译期宏, 经 -DCOMPASS_NTHREADS 传入; 0=不干预, 用 OpenMP 默认)
 COMPASS_NTHREADS ?= 16
 
-# 特征提取分层耗时统计 (调试, 0=关 1=开; 开启后每张图打印 breakdown)
-FEATURE_PROFILE ?= 1
-
 # 特征计算 SIMD 加速 (统一开关: 0=全部标量 1=启用 SIMD 路径)
 # 编译进 AVX512 版本, 运行时检测 CPU, 不支持自动回退标量
 USE_SIMD ?= 1
@@ -75,10 +72,6 @@ CFLAGS += -fopenmp -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)
 LDFLAGS += -fopenmp
 endif
 
-ifeq ($(FEATURE_PROFILE),1)
-CFLAGS += -DFEATURE_PROFILE=1
-endif
-
 # USE_SIMD 仅控制项目自身特征计算的 SIMD 路径 (libjpeg 恒使用 SIMD 版)
 ifeq ($(USE_SIMD),1)
 CFLAGS += -DFEATURE_SIMD=1
@@ -94,6 +87,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/pipe_read.c \
        $(SRC_DIR)/pipe_decode.c \
        $(SRC_DIR)/pipe_feature.c \
+       $(SRC_DIR)/pipe_select.c \
        $(SRC_DIR)/pipe_search.c \
        $(SRC_DIR)/pipe_diff.c \
        $(SRC_DIR)/pipe_compress.c \

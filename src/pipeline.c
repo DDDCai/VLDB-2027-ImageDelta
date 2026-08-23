@@ -24,6 +24,9 @@ void pipe_item_destroy(pipe_item_t *item)
     if (item->dct)   dct_coeff_destroy(item->dct);
     g_free(item->jpeg_head);
 
+    /* 释放线性变换候选集 (select 阶段消费后置 NULL; 未消费时兜底释放) */
+    g_free(item->candidates);
+
     /* 释放 diff 数据 */
     g_free(item->diff.y_diff);
     g_free(item->diff.cb_diff);
@@ -43,8 +46,8 @@ void pipe_item_destroy(pipe_item_t *item)
 
 /* feature 阶段专用线程函数 (图像级流水线, 定义于 feature_window.c) */
 extern gpointer fp_feature_stage_thread(gpointer arg);
-/* 像素窗口特征处理 (判据: 仅当方法 feat_process 是它时才走 fp 流水线) */
-extern int feature_window_process(pipe_item_t *item);
+/* 像素窗口特征 init (判据: 仅当方法 feat_init 是它时才走 fp 流水线) */
+extern int feature_window_init(void);
 
 /* write 阶段的 wrapper: 将 (pipe_item_t*, const char*) 签名适配为 (pipe_item_t*) */
 static int write_stage_wrapper(pipe_item_t *item)
@@ -205,18 +208,19 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
         { "read",     pipe_read_process,     NULL },
         { "decode",   pipe_decode_process,   NULL },
         { "feature",  pipe_feature_process,  NULL },   /* thread_func 按方法设置 ↓ */
+        { "select",   pipe_select_process,   NULL },   /* 统一线性变换选择 */
         { "search",   pipe_search_process,   NULL },
         { "diff",     pipe_diff_process,     NULL },
         { "compress", pipe_compress_process, NULL },
         { "write",    write_stage_wrapper,   NULL },
     };
     /* feature 阶段: 图像级像素流水线 (fp_feature_stage_thread) 硬编码 window 计算
-     * 且不调用 feat_process, 故仅当当前方法的 feat_process 就是 feature_window_process
+     * 且不调用 feat_process, 故仅当当前方法的 feat_init 就是 feature_window_init
      * (且需要像素解码以保证 image 存在) 时才启用; 其他方法 (如 IMDEDUP 的
-     * feature_imdedup_process) 走默认线程, 由 pipe_feature_process 按方法注册表分派。 */
+     * feature_imdedup_init) 走默认线程, 由 pipe_feature_process 按方法注册表分派。 */
     const method_desc_t *cur = method_get_current();
     stages[2].thread_func = (cur && cur->need_pixel_decode
-                             && cur->feat_process == feature_window_process)
+                             && cur->feat_init == feature_window_init)
                             ? fp_feature_stage_thread : NULL;
     int count = sizeof(stages) / sizeof(stages[0]);
 
@@ -241,6 +245,7 @@ int pipeline_run(pipeline_t *pl)
     pipe_read_init(pl->input_dir);
     pipe_decode_init();
     pipe_feature_init();
+    pipe_select_init();
     pipe_search_init();
     pipe_diff_init();
     pipe_compress_init();
@@ -272,6 +277,7 @@ int pipeline_run(pipeline_t *pl)
     pipe_read_cleanup();
     pipe_decode_cleanup();
     pipe_feature_cleanup();
+    pipe_select_cleanup();
     pipe_search_cleanup();
     pipe_diff_cleanup();
     pipe_compress_cleanup();

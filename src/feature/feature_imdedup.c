@@ -1,12 +1,22 @@
 /**
  * feature_imdedup.c - IMDEDUP 特征提取实现
+ *
+ * 与 window 系列一致: feature 阶段只产出候选集 (candidates),
+ * 线性变换 + 特征选择由外部 select pipe 统一完成。
  */
 #include "feature_common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-int compute_imdedup_feature(const dct_coeff_t *dct, feature_t features[NUM_FEATURES])
+/**
+ * compute_imdedup_candidates - 构建 IMDEDUP 候选集 (DC奇偶位图 + 8x8 滑动窗口)
+ *
+ * 输出 candidates (行主序) 及其网格尺寸, 不做线性变换。
+ * 小图/失败时返回 -1, *out_cand 置 NULL (由调用方置零 features)。
+ */
+int compute_imdedup_candidates(const dct_coeff_t *dct,
+                               uint64_t **out_cand, int *out_scan_w, int *out_scan_h)
 {
     const int16_t *y_coeffs = dct->coeffs[0];
     int blocks_w = dct->blocks_w[0];
@@ -15,8 +25,8 @@ int compute_imdedup_feature(const dct_coeff_t *dct, feature_t features[NUM_FEATU
     if (blocks_w < 8 || blocks_h < 8) {
         fprintf(stderr, "[pipe_feature] IMDEDUP: bitmap 太小 (%dx%d < 8x8), 跳过\n",
                 blocks_w, blocks_h);
-        for (int i = 0; i < NUM_FEATURES; i++)
-            memset(&features[i], 0, sizeof(feature_t));
+        *out_cand = NULL;
+        *out_scan_w = *out_scan_h = 0;
         return -1;
     }
 
@@ -67,12 +77,9 @@ int compute_imdedup_feature(const dct_coeff_t *dct, feature_t features[NUM_FEATU
 
     free(bitmap);
 
-    /* 线性变换选特征 */
-    select_features_by_linear_transform(candidates, num_candidates, features,
-                                         scan_w, scan_h, 0 /* row_major */,
-                                         NULL, NULL);
-
-    free(candidates);
+    *out_cand = candidates;
+    *out_scan_w = scan_w;
+    *out_scan_h = scan_h;
     return 0;
 }
 
@@ -82,7 +89,7 @@ int compute_imdedup_feature(const dct_coeff_t *dct, feature_t features[NUM_FEATU
 
 int feature_imdedup_init(void)
 {
-    DPRINTF("[feature] 初始化完成 (方法: IMDEDUP, DC奇偶位图+滑动窗口+线性变换, NUM_FEATURES=%d)\n",
+    DPRINTF("[feature] 初始化完成 (方法: IMDEDUP, DC奇偶位图+滑动窗口, NUM_FEATURES=%d)\n",
            NUM_FEATURES);
     return 0;
 }
@@ -91,5 +98,20 @@ void feature_imdedup_cleanup(void) { }
 int feature_imdedup_process(pipe_item_t *item)
 {
     if (!item || !item->dct) return -1;
-    return compute_imdedup_feature(item->dct, item->features);
+
+    if (compute_imdedup_candidates(item->dct, &item->candidates,
+                                   &item->cand_scan_w, &item->cand_scan_h) < 0) {
+        /* 小图/失败: features 置零, 坐标 -1 (select pipe 会跳过) */
+        item->candidates = NULL;
+        item->cand_count = 0;
+        for (int i = 0; i < NUM_FEATURES; i++) {
+            memset(&item->features[i], 0, sizeof(feature_t));
+            item->feat_x[i] = -1;
+            item->feat_y[i] = -1;
+        }
+        return -1;
+    }
+    item->cand_count     = item->cand_scan_w * item->cand_scan_h;
+    item->cand_col_major = 0;   /* IMDEDUP: 行主序 */
+    return 0;
 }

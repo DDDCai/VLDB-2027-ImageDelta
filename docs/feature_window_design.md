@@ -44,8 +44,8 @@ flowchart TD
         B1 --> C1 --> C2 --> C3
     end
 
-    subgraph L5["第 5 层: 特征选择"]
-        S["8 组线性变换 y=k·x+b, 各取最小; hash=0 的窗口跳过"]
+    subgraph L5["外部 select pipe (独立管道阶段)"]
+        S["消费 feature 产出的 candidates<br/>8 组线性变换 y=k·x+b, 各取最小; hash=0 跳过"]
     end
 
     Q --> L1 --> L1b --> L2 --> L3 --> L4 --> L5
@@ -77,11 +77,11 @@ flowchart TD
 
 ```
 quant (量化) → N (子窗口和) → [Np (相位拆分, bits 专用)] → R (行子窗口和) → M (窗口总和)
-    → bits (64-bit 比特矩阵) → compass (起点/方向/拼装)
-    → select_features (8 组线性变换)
+    → bits (64-bit 比特矩阵) → compass (起点/方向/拼装) = candidates
+    → [select pipe] → 8 组线性变换选特征
 ```
 
-`N`、`R`、`M` 三个矩阵均为**整数滚动**构建，每像素/每窗口摊销 O(1)；`Np` 是 N 的**列模 8 相位拆分**（总大小 ≈ N），让 bits 阶段的 8 列变连续；`bits`/`compass` 是每窗口常数级位运算。同步路径 OpenMP 只并行 `bits`+`compass` 阶段；**图像级流水线路径**（见 §9）把整条计算拆成 6 个阶段线程重叠执行。
+`N`、`R`、`M` 三个矩阵均为**整数滚动**构建，每像素/每窗口摊销 O(1)；`Np` 是 N 的**列模 8 相位拆分**（总大小 ≈ N），让 bits 阶段的 8 列变连续；`bits`/`compass` 是每窗口常数级位运算。**图像级流水线路径**（见 §9）把整条计算拆成 **4 个阶段线程**重叠执行（S1~S4，输出候选集），线性变换选择已剥离为**独立外部 `select` pipe**（与 read/decode/feature/diff 等并列），单线程同步路径已移除。
 
 ---
 
@@ -160,9 +160,11 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 
 所有掩码（角落、方向、扫描行）都在 `feature_window_init` 预计算一次。
 
-### 3.8 第 5 层：特征选择
+### 3.8 第 5 层：特征选择（独立 `select` pipe）
 
 `select_features_by_linear_transform`：对候选集做 8 组仿射变换 `y = k·x + b (mod 2^64)`，各取最小值作为 8 个特征，记录位置 `(x,y)`。**hash==0 的候选（被放弃的窗口）全部跳过**，绝不被选中；全部无效时特征置零、坐标 -1。
+
+**流水线归属**：该步骤已从 feature 内部流水线（原 S5）**剥离为独立外部 `select` pipe 阶段**（在 `feature` 与 `search` 之间）。feature 阶段只产出候选集 `item->candidates`（并标注 `cand_col_major`：window=1 列主序 / IMDEDUP=0 行主序），由 `pipe_select_process` 统一消费并完成线性变换。**IMDEDUP 也走此 pipe**——`feature_imdedup_process` 同样只产出候选集，消除各方法的重复实现。
 
 ---
 
@@ -187,6 +189,7 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 | 15 | **单次检查 k=COMPASS_CHECK_K=4**（去掉多尺度递增/递减与 `s_corner_ring` 外圈掩码） | 起点/方向各 4 次 popcount 一次算完；实测速度快很多、压缩率差别不大（见 §3.7） |
 | 16 | **S3 阶段内 OpenMP 并行 + 方向判定 branchless** | S3 每窗口独立，`USE_OPENMP=1` 时并行（机器核多收益近线性，实测 input-5 S3 0.074s→0.039s，结果逐位一致）；方向判定去分支（见 §3.7/§9.1） |
 | 17 | **`-mpopcnt` 硬件 POPCNT 指令**（`__builtin_popcountll` → 单条 `popcnt`） | 起点/方向 4 次 popcount 从软件位计数（~10~20 条移位/掩码指令）→ **1 条指令/次**（吞吐 1/时钟）；2008+ x86-64 全支持，零兼容风险（见 §3.7/§7） |
+| 18 | **S5 剥离为独立外部 `select` pipe**（线性变换统一） | feature 内部流水线 5→4 阶段（S1~S4 只产候选集）；window/IMDEDUP 的线性变换全部进 `select` pipe 统一处理（见 §3.8/§9.4） |
 
 ---
 
@@ -233,36 +236,25 @@ $$ C_{naive} = \underbrace{64}_{\text{子窗口数}} \times \underbrace{SUB^2}_{
 
 ## 6. 实测性能
 
-### 6.1 同步路径（FEATURE_PROFILE，7 张真实图，1024×1024 量级）
-
-```
-[feature_profile] 汇总: 7 张图, 总耗时 69.26 ms (平均 9.89 ms/图)
-  quant (像素量化)      0.437 ms    0.63%
-  build_N               1.026 ms    1.48%
-  build_R               1.148 ms    1.66%
-  M 列滚动              1.766 ms    2.55%
-  bits 生成            21.497 ms   31.04%
-  compass              30.668 ms   44.28%
-  select_features       9.183 ms   13.26%
-```
-
-### 6.2 图像级流水线路径（compass 方法，2222 张真实图，exp_stats 各Pipe耗时）
+### 6.1 图像级流水线路径（compass 方法，103220 张真实图，exp_stats 各Pipe耗时）
 
 ```
 Pipe         耗时(秒)     占比    Item数
-decode            2.669     51.5%     2222
-feature           5.169     99.7%     2222   ← 阶段墙钟 (首 item 入队 → 末 item 出队)
-  S1 矩阵构建      1.697     32.7%     2222   ← 子阶段为各阶段线程并行累计 CPU 时间
-  S2 bits组合      1.380     26.6%     2222
-  S3 选起点      5.150     99.3%     2222   ← 最慢子阶段 = 流水线吞吐瓶颈
-  S4 选方向      2.444     47.1%     2222   ← 合并后 S4 消除 (方向并入 S3, 零额外 popcount)
-  S5 拼装hash      1.984     38.3%     2222   ← 合并后编号前移为 S4
-  S6 选择       2.211     42.6%     2222   ← 合并后编号前移为 S5
+read              1.537      1.7%     103221
+decode           82.769     92.7%     103220
+feature          88.617     99.3%     103220   ← 阶段墙钟 (首 item 入队 → 末 item 出队)
+  S1 矩阵构建     57.552     64.5%     103220   ← 子阶段为各阶段线程并行累计 CPU 时间
+  S2 bits组合     61.540     69.0%     103220
+  S3 选起点+方向     77.037     86.3%     103220
+  S4 拼装hash     84.899     95.1%     103220
+select           60.801     68.1%     103220   ← 独立 select pipe (消费 candidates 做线性变换)
+search           19.585     21.9%     103220
+diff             52.080     58.4%     103220
+compress         22.657     25.4%     103220
+write             1.384      1.6%     103220
 ```
 
-（上表为合并前 6 阶段结构的实测。合并后 5 阶段：S3 选起点+方向 ≈ 原 S3 耗时，S4/S5 前移，总子阶段 CPU 减少原 S4 的方向 popcount 部分；**需重跑实验更新数据**。）
-
-当前瓶颈：**S3（选起点+方向，~99% 子阶段占比）**——流水线稳态吞吐 = 1/最慢阶段，S3 已卡住整条流水线（feature 墙钟 ≈ S3）。S2（bits）经相位拆分优化后已不再是瓶颈。
+当前瓶颈：**S4（拼装 hash，~95% 子阶段占比）**——流水线稳态吞吐 = 1/最慢阶段，S4 已卡住整条流水线（feature 墙钟 ≈ S4）。S2（bits）经相位拆分优化后已不是主要瓶颈；select 为独立单线程阶段（60.8s 纯 CPU），其开销正比于候选集规模（对比：IMDEDUP 候选为 DCT 块级、select 仅 1.14s；Compass 为像素级、select 达 60.8s）。
 
 ---
 
@@ -274,7 +266,6 @@ feature           5.169     99.7%     2222   ← 阶段墙钟 (首 item 入队 �
 | `-mpopcnt` | 开 | 全局 CFLAGS 附加；`__builtin_popcountll` 编译为单条 `popcnt` 指令（SSE4.2/POPCNT，2008+ CPU 标配，无需运行时检测） |
 | `USE_OPENMP` | 1 | `-fopenmp`，第 4 层按窗口列并行 |
 | `USE_SIMD` | 1 | `-DFEATURE_SIMD=1`，编译 AVX512 `window_bits`（相位版）+ BMI2 pext 拼装（运行时检测 CPU，不支持回退） |
-| `FEATURE_PROFILE` | 1 | `-DFEATURE_PROFILE=1`，同步路径各层耗时汇总；**图像级流水线子阶段计时无条件启用**（不依赖本开关，进 exp_stats"各Pipe耗时"） |
 | `FEATURE_WIN_SIZE` | 64 | 窗口边长（须为 8 的倍数） |
 | `QUANT_DIV` | 2 | 量化除数 |
 
@@ -282,7 +273,7 @@ feature           5.169     99.7%     2222   ← 阶段墙钟 (首 item 入队 �
 
 ## 8. 已知限制
 
-1. **S3（选起点+方向）曾是流水线瓶颈**：每窗口 k=4 角块起点 4 次 popcount + 判定（单次检查）；方向已并入（零额外 popcount）。位运算已是硬件最优——`-mpopcnt` 下 `__builtin_popcountll` 为单条 `popcnt` 指令（1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测 S3 明显提速且结果逐位一致，后续瓶颈视数据规模可能转移至 S4/S5。
+1. **流水线瓶颈在 feature 内部 S4（拼装 hash）**：每窗口 k=4 角块起点 4 次 popcount + 判定（单次检查）；方向已并入（零额外 popcount）。位运算已是硬件最优——`-mpopcnt` 下 `__builtin_popcountll` 为单条 `popcnt` 指令（1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测明显提速且结果逐位一致。线性变换选择已剥离为独立 `select` pipe（单线程），其耗时正比于候选集规模（像素级候选，如 compass 60.8s/103220 图），后续可考虑 SIMD 多路变换或候选预筛。
 2. **并列放弃**：起点或方向全程并列的窗口被放弃（hash=0）。这是"可靠性优先"的设计取舍——放弃不可靠窗口后变换不变性 0% 失败，且真实数据匹配质量略升。
 3. **AVX512/BMI2 依赖运行时检测**：`FEATURE_SIMD=1` 编译的二进制在无这些指令集的 CPU 上自动回退，但代码体积略增。
 4. **M 全矩阵内存**：`scan_w×scan_h×4` 字节（1024² 图约 3.7 MB），超大图（8K）约 264 MB；Np 额外 ≈ N（2 MB/1024²），可接受。
@@ -301,18 +292,19 @@ feature           5.169     99.7%     2222   ← 阶段墙钟 (首 item 入队 �
 
 ---
 
-## 9. 图像级 5 阶段软件流水线（研究原型）
+## 9. 图像级 4 阶段软件流水线 + 独立 select pipe
 
 ### 9.1 结构
 
-单张图的特征计算拆成 5 个逻辑阶段，每个阶段一个线程 + 一个**有界队列**（FIFO 保序，背压），不同图片在阶段间重叠流动，稳态吞吐 = 1/最慢阶段：
+单张图的特征计算拆成 **4 个逻辑阶段**，每个阶段一个线程 + 一个**有界队列**（FIFO 保序，背压），不同图片在阶段间重叠流动，稳态吞吐 = 1/最慢阶段：
 
 ```
 S1: R'→N→R→M 矩阵构建 (输出 N, Np, M)
 S2: bits 组合
 S3: 选起点 + 选方向 (单次检查 k=4, 方向零额外计算; USE_OPENMP=1 时 OpenMP 并行)
-S4: 拼装 hash
-S5: 线性变换选择 (释放中间数据)
+S4: 拼装 hash (输出 candidates)
+    ↓ 转移给 pipe_item_t (fp_work_finish: candidates 挂 item, 释放其余中间数据)
+select pipe: 线性变换选择 (消费 item->candidates, 统一处理 window/IMDEDUP)
 ```
 
 队列上限 `FP_QUEUE_LIMIT = PIPE_QUEUE_LIMIT / 16`（=16）。**不直接复用主管道的 256**：`fp_work_t` 单元素携带 N/M/bits 等大块中间数据（每像素数字节，可达 MB 级），内存成本远高于 `pipe_item_t`，深度取 1/16 控制单条流水线在途内存；由主宏派生，只需维护 `image_dedup.h` 一个常量。
@@ -321,13 +313,20 @@ S5: 线性变换选择 (释放中间数据)
 
 `feature` 阶段在 `pipeline_create` 注册自定义线程 `fp_feature_stage_thread`（`pipe_stage_t.thread_func`）：
 - 从上游队列 pop item → 投递内部流水线（背压）；
-- 结果就绪即收集并 push 下游（保持下游流动）；
+- 结果就绪即收集（`fp_work_finish` 把 candidates 转移给 item）并 push **下游 `select` 队列**；
 - 收到哨兵 → flush 剩余 → 传哨兵 → 停流水线。
 
-结果与同步路径（`compute_window_feature`）**逐位一致**（已验证：2222 图压缩率 87.46%/33.80% 与优化前完全相同）。batch 版 `compute_window_feature_pipeline` 为一次性批量入口，共用同一阶段线程。
+### 9.4 独立 select pipe
+
+线性变换选择从 feature 内部剥离为**与 read/decode/feature/diff 并列的外部 pipe 阶段**（`pipe_select_process`，注册在 `feature` 与 `search` 之间）：
+- feature 阶段（window 或 IMDEDUP）只产出候选集 `item->candidates`，并标注 `cand_count/cand_scan_w/cand_scan_h/cand_col_major`；
+- select pipe 统一调用 `select_features_by_linear_transform`，写回 `item->features/feat_x/feat_y` 后释放 candidates；
+- 小图/失败时 feature 直接置零 features 且 candidates 为空，select pipe 跳过；
+- 好处：所有需要线性变换的方法（window 系列 / IMDEDUP）共用同一实现，消除重复扫描。
 
 ### 9.3 子阶段计时
 
 - **feature 主行 = 阶段墙钟**（首 item 入队 → 末 item 出队），与其它单线程阶段（read/decode/…）同量纲。不用 per-item"投递→收集"累加——并行流水线里每 item 停留时间之和 = 平均在途数 × 墙钟，会虚高数倍。
 - **子阶段行 = 各阶段线程 CPU 累计**（每阶段唯一线程本地累计、退出时写自己的槽，无锁无竞争），用于定位瓶颈阶段。子阶段合计 > feature 墙钟是并行特性（各阶段并行执行）。
-- 输出到 exp_stats"各Pipe耗时"表，随 feature 行缩进（`exp_stats_subpipe_record`）。
+- **select 行 = 独立 pipe 墙钟**（单线程，逐 item 消费 candidates 做线性变换），正比于候选集规模。
+- 输出到 exp_stats"各Pipe耗时"表，feature 子阶段随 feature 行缩进（`exp_stats_subpipe_record`）。

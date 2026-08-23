@@ -85,10 +85,9 @@ png数据集存在冗余source图
 
 多线程iqa
 
-其他子项目没有-O3
+<!-- 其他子项目没有-O3 -->
 
-<!-- 瓶颈变成decode了，拆分 -->
-imdedup的feature也得把线性变换提出来
+<!-- imdedup的feature也得把线性变换提出来 -->
 
 __builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);这个查表现在是冗余的，现在可以写死，都不用循环，就直接四个语句
 

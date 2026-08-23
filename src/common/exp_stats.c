@@ -90,7 +90,7 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
 
     /* 初始化 pipe 计时 */
     static const char *pipe_names[EXP_PIPE_COUNT] = {
-        "read", "decode", "feature", "search", "diff", "compress", "write"
+        "read", "decode", "feature", "select", "search", "diff", "compress", "write"
     };
     for (int i = 0; i < EXP_PIPE_COUNT; i++) {
         g_exp_stats.pipe_timing[i].name = pipe_names[i];
@@ -98,8 +98,7 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
 
     /* 初始化 feature 子阶段计时 */
     static const char *subpipe_names[EXP_SUBPIPE_COUNT] = {
-        "S1 矩阵构建", "S2 bits组合", "S3 选起点+方向",
-        "S4 拼装hash", "S5 选择"
+        "S1 矩阵构建", "S2 bits组合", "S3 选起点+方向", "S4 拼装hash"
     };
     for (int i = 0; i < EXP_SUBPIPE_COUNT; i++) {
         g_exp_stats.sub_pipe_timing[i].name = subpipe_names[i];

@@ -24,7 +24,8 @@
  *   比特矩阵, Compass-aHash 用位掩码 + popcount 完成旋转/翻转自适应的
  *   起点/方向选择与哈希拼装 (生成顺序与旧实现逐位一致)。
  *
- * 并行: 第 3 层按窗口列 X 并行 (各列无数据依赖, OpenMP 条件编译)。
+ * 执行模型: 仅保留图像级 5 阶段软件流水线 (fp_*) 与常驻流水线
+ * (fp_feature_stage_thread), 单线程同步路径已移除。
  */
 #include "feature_common.h"
 #include <stdint.h>
@@ -61,112 +62,6 @@ _Static_assert(COMPASS_K_MIN <= COMPASS_CHECK_K && COMPASS_CHECK_K <= COMPASS_K_
                "COMPASS_CHECK_K 必须在 [COMPASS_K_MIN, COMPASS_K_MAX_START] 内");
 
 _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
-
-/* ============================================================
- *  分层耗时统计 (调试用)
- *
- *  编译开关 FEATURE_PROFILE=1 开启 (Makefile: FEATURE_PROFILE)。
- *  说明:
- *   - 同步路径 (compute_window_feature) 为单线程, 全局累计无竞争;
- *   - profile 模式下第 3 层强制串行, 以拆分 M 滚动与 hash 生成;
- *   - 每张图处理完打印一次 breakdown 到 stderr;
- *   - 图像级流水线路径 (fp_*) 子阶段计时无条件启用 (不依赖本开关),
- *     由 exp_stats 的"各Pipe耗时"表格随 feature 行输出。
- * ============================================================ */
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-#include <time.h>
-
-#define FP_MAX_STAGES 16
-
-typedef struct {
-    const char *name;
-    double sec;
-} fp_stage_t;
-
-static fp_stage_t s_fp[FP_MAX_STAGES];
-static int   s_fp_n = 0;
-static double s_fp_tic = 0.0;
-
-/* 跨图片累计 (feature 阶段结束时打印一次汇总) */
-static fp_stage_t s_fp_total[FP_MAX_STAGES];
-static int   s_fp_total_n = 0;
-static int   s_fp_images = 0;
-
-static inline double fp_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-/* 注册一个计时阶段, 返回其索引 */
-static inline int fp_reg(const char *name)
-{
-    int idx = s_fp_n;
-    if (idx < FP_MAX_STAGES) {
-        s_fp[idx].name = name;
-        s_fp[idx].sec  = 0.0;
-        s_fp_n++;
-    }
-    return idx;
-}
-
-static inline void fp_start(int idx)
-{
-    (void)idx;
-    s_fp_tic = fp_now();
-}
-
-static inline void fp_stop(int idx)
-{
-    if (idx < s_fp_n) s_fp[idx].sec += fp_now() - s_fp_tic;
-}
-
-/* 每张图结束后累计本图各阶段耗时 (按下标对齐, 各图注册顺序固定) */
-static void fp_accumulate(void)
-{
-    s_fp_images++;
-    for (int i = 0; i < s_fp_n; i++) {
-        s_fp_total[i].sec += s_fp[i].sec;
-        if (!s_fp_total[i].name)
-            s_fp_total[i].name = s_fp[i].name;
-    }
-    s_fp_total_n = s_fp_n;
-    s_fp_n = 0;  /* 回卷注册计数, 供下张图复用 */
-}
-
-/* 打印全部分阶段累计汇总 (feature 阶段结束时调用一次)。
- * 同时输出到 stderr 和 exp_results 结果文件 (exp_stats_printf)。 */
-static void fp_report_total(void)
-{
-    double total = 0;
-    for (int i = 0; i < s_fp_total_n; i++) total += s_fp_total[i].sec;
-
-    fprintf(stderr, "\n[feature_profile] 汇总: %d 张图, 总耗时 %.2f ms (平均 %.2f ms/图)\n",
-            s_fp_images, total * 1e3,
-            s_fp_images > 0 ? total / s_fp_images * 1e3 : 0.0);
-    for (int i = 0; i < s_fp_total_n; i++) {
-        fprintf(stderr, "  %-30s %10.3f ms  %6.2f%%\n",
-                s_fp_total[i].name, s_fp_total[i].sec * 1e3,
-                total > 0 ? s_fp_total[i].sec / total * 100.0 : 0.0);
-    }
-
-    exp_stats_printf("\n--- Feature 分层耗时 (FEATURE_PROFILE) ---\n");
-    exp_stats_printf("处理图片数:          %d\n", s_fp_images);
-    exp_stats_printf("总耗时:              %.2f ms (平均 %.2f ms/图)\n",
-                     total * 1e3,
-                     s_fp_images > 0 ? total / s_fp_images * 1e3 : 0.0);
-    for (int i = 0; i < s_fp_total_n; i++) {
-        exp_stats_printf("  %-30s %10.3f ms  %6.2f%%\n",
-                         s_fp_total[i].name, s_fp_total[i].sec * 1e3,
-                         total > 0 ? s_fp_total[i].sec / total * 100.0 : 0.0);
-    }
-    exp_stats_printf("\n");
-
-    s_fp_total_n = 0;
-    s_fp_images = 0;
-}
-#endif
 
 /* ============================================================
  *  Compass aHash: 比特矩阵 + 掩码/popcount
@@ -406,24 +301,6 @@ static uint64_t assemble_hash_pext(uint64_t bits, int ci, int di)
 }
 #endif
 
-/**
- * compass_hash_from_bits - 从 64-bit 比特矩阵拼装 Compass-aHash
- *
- * 起点或方向无法唯一确定时返回 0, 表示放弃该窗口 (不参与特征选择;
- * select_features_by_linear_transform 会跳过 hash==0 的候选)。
- * 并列 (起点 4 角或方向 2 选均分不出大小) 在旋转/翻转下是对称的
- * (同 k 比较关系保持), 因此该"放弃"判定本身保持变换不变性。
- */
-static uint64_t compass_hash_from_bits(uint64_t bits)
-{
-    int ci, di;
-    if (!compass_pick_start_dir_bits(bits, &ci, &di)) {
-        return 0;  /* 起点或方向无法唯一确定: 放弃该窗口 */
-    }
-    /* 起点/方向 → 扫描顺序表, hash 拼装 (查表 或 BMI2 pext) */
-    return g_assemble(bits, ci, di);
-}
-
 /* ============================================================
  *  第 1 层: N 矩阵 (满密度 SUB_WIN×SUB_WIN 块和)
  * ============================================================ */
@@ -456,11 +333,6 @@ static void fill_rprime_row(int32_t *row, const uint8_t *quant,
 static int build_N(uint16_t *N, const uint8_t *quant, int data_w, int data_h,
                    int width_N, int rows_N)
 {
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    int fp_rp = fp_reg("  +- R' 填充");
-    int fp_nr = fp_reg("  +- N 纵向滚动");
-    fp_start(fp_rp);
-#endif
     /* R' 在所有图像行上有效 (横向求和不涉及纵向), 故行数为 data_h */
     const int rows_Rprime = data_h;
     int32_t *Rprime = (int32_t *)malloc((size_t)rows_Rprime * width_N * sizeof(int32_t));
@@ -470,10 +342,6 @@ static int build_N(uint16_t *N, const uint8_t *quant, int data_w, int data_h,
     for (int y = 0; y < rows_Rprime; y++)
         fill_rprime_row(Rprime + (size_t)y * width_N, quant, data_w, y, width_N);
 
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_rp);
-    fp_start(fp_nr);
-#endif
     /* 第 2 步: 由 R' 纵向滚动出 N */
     /* N 行 0: Σ_{b<SUB} R'(x,b) */
     for (int x = 0; x < width_N; x++) {
@@ -492,9 +360,6 @@ static int build_N(uint16_t *N, const uint8_t *quant, int data_w, int data_h,
         for (int x = 0; x < width_N; x++)
             Ncur[x] = (uint16_t)(Nprev[x] - prev[x] + newr[x]);
     }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_nr);
-#endif
 
     free(Rprime);  /* R' 使命已完成, 及时释放 */
     return 0;
@@ -540,11 +405,6 @@ static void build_N_phase(uint16_t *Np, int phase_w, int rows_N,
 static void build_R(int32_t *R, const uint16_t *N, int width_N,
                     int rows_R, int width_R)
 {
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    int fp_rs = fp_reg("  +- R 种子列");
-    int fp_rr = fp_reg("  +- R 横向滚动");
-    fp_start(fp_rs);
-#endif
     /* 种子列 X = r (r ∈ [0,SUB), 且是有效窗口列) */
     for (int r = 0; r < SUB_WIN && r < width_R; r++) {
         int32_t *Rrow = R + (size_t)r * rows_R;
@@ -556,10 +416,6 @@ static void build_R(int32_t *R, const uint16_t *N, int width_N,
             Rrow[Y] = s;
         }
     }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_rs);
-    fp_start(fp_rr);
-#endif
     /* 横向滚动: R(X,Y) = R(X-SUB,Y) - N(X-SUB,Y) + N(X+7·SUB,Y) */
     for (int r = 0; r < SUB_WIN && r < width_R; r++) {
         for (int X = r + SUB_WIN; X < width_R; X += SUB_WIN) {
@@ -571,9 +427,6 @@ static void build_R(int32_t *R, const uint16_t *N, int width_N,
             }
         }
     }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_rr);
-#endif
 }
 
 /* ============================================================
@@ -690,248 +543,8 @@ static void m_col_bits(int X, const uint16_t *Np, int phase_w, int rows_N,
     }
 }
 
-/**
- * m_col_compass - 由一列的 64-bit 比特矩阵拼装 Compass hash
- */
-static void m_col_compass(int scan_h, const uint64_t *bits_in, uint64_t *cand)
-{
-    for (int Y = 0; Y < scan_h; Y++)
-        cand[Y] = compass_hash_from_bits(bits_in[Y]);
-}
-
-
-
 /* ============================================================
- *  统一滑动窗口特征提取 (层次化实现)
- * ============================================================ */
-
-int compute_window_feature(const uint8_t *quant, int data_w, int data_h,
-                          feature_t features[NUM_FEATURES],
-                          int win_w, int win_h,
-                          const char *method_name,
-                          int16_t feat_x[NUM_FEATURES],
-                          int16_t feat_y[NUM_FEATURES])
-{
-    if (data_w < win_w || data_h < win_h) {
-        fprintf(stderr, "[pipe_feature] %s: 数据太小 (%dx%d < %dx%d), 跳过\n",
-                method_name, data_w, data_h, win_w, win_h);
-        for (int i = 0; i < NUM_FEATURES; i++) {
-            memset(&features[i], 0, sizeof(feature_t));
-            feat_x[i] = -1;
-            feat_y[i] = -1;
-        }
-        return -1;
-    }
-
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    int fp_n   = fp_reg("build_N");
-    int fp_r   = fp_reg("build_R");
-    int fp_mr  = fp_reg("M 列滚动");
-    int fp_bs  = fp_reg("bits 生成 (window_bits)");
-    int fp_cp  = fp_reg("compass (起点/方向+拼装)");
-    int fp_sel = fp_reg("select_features");
-#endif
-
-    const int scan_w = data_w - win_w + 1;
-    const int scan_h = data_h - win_h + 1;
-    const int num_candidates = scan_w * scan_h;
-    const int width_N = data_w - SUB_WIN + 1;  /* N/R' 列数 */
-    const int rows_N  = data_h - SUB_WIN + 1;  /* N/R 行数 */
-    const int width_R = scan_w;                /* R 列数 (窗口列位置) */
-    const int rows_R  = rows_N;
-
-    uint64_t *candidates = (uint64_t *)malloc((size_t)num_candidates * sizeof(uint64_t));
-    if (!candidates) return -1;
-
-    /* ---- 第 1 层: N 矩阵 ---- */
-    /* 末尾 +16 字节 padding: AVX512 的 32-bit gather 从 uint16 数组读 4 字节
-     * (低 16 位为 n_i, 高 16 位为下一元素), 需保证末元素后 2 字节可读 */
-    uint16_t *N = (uint16_t *)malloc((size_t)width_N * rows_N * sizeof(uint16_t) + 16);
-    if (!N) { free(candidates); return -1; }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_start(fp_n);
-#endif
-    if (build_N(N, quant, data_w, data_h, width_N, rows_N) < 0) {
-        free(N); free(candidates); return -1;
-    }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_n);
-#endif
-
-    /* ---- 第 2 层: R 矩阵 ---- */
-    int32_t *R = (int32_t *)malloc((size_t)width_R * rows_R * sizeof(int32_t));
-    if (!R) { free(N); free(candidates); return -1; }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_start(fp_r);
-#endif
-    build_R(R, N, width_N, rows_R, width_R);
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_r);
-#endif
-
-    /* ---- 第 3 层: M 矩阵 (串行, 完整计算所有窗口的 64 子窗口和总和) ----
-     * M 布局: M[X*scan_h + Y], 列主序, 与 candidates 一致, 便于并行列连续读。 */
-    int32_t *M = (int32_t *)malloc((size_t)scan_w * scan_h * sizeof(int32_t));
-    if (!M) { free(R); free(N); free(candidates); return -1; }
-
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_start(fp_mr);
-#endif
-    for (int X = 0; X < scan_w; X++)
-        m_col_roll(X, R, rows_R, scan_h, M + (size_t)X * scan_h);
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_mr);
-#endif
-
-    /* ---- 第 4 层: bits 生成 + Compass hash (按窗口列并行) ----
-     * M 计算非瓶颈, 不进 OpenMP; 仅并行 bits/compass。 */
-    int nthreads = 1;
-#ifdef _OPENMP
-    nthreads = omp_get_max_threads();
-#endif
-    uint64_t *bits_cols = (uint64_t *)malloc((size_t)nthreads * scan_h * sizeof(uint64_t));
-    if (!bits_cols) { free(M); free(R); free(N); free(candidates); return -1; }
-
-    /* 相位拆分布局: 供 bits 顺序 load (总大小 ≈ N) */
-    const int phase_w = (width_N + 7) / 8;
-    uint16_t *Np = (uint16_t *)malloc((size_t)8 * rows_N * phase_w * 2 + 16);
-    if (!Np) { free(bits_cols); free(M); free(R); free(N); free(candidates); return -1; }
-    build_N_phase(Np, phase_w, rows_N, N, width_N);
-
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    /* profile: bits/compass 串行, 差分拆分 (T1=bits, T2=bits+compass) */
-    fp_start(fp_bs);
-    for (int X = 0; X < scan_w; X++)
-        m_col_bits(X, Np, phase_w, rows_N, scan_h, M + (size_t)X * scan_h, bits_cols);
-    fp_stop(fp_bs);
-
-    fp_start(fp_cp);
-    for (int X = 0; X < scan_w; X++) {
-        m_col_bits(X, Np, phase_w, rows_N, scan_h, M + (size_t)X * scan_h, bits_cols);
-        m_col_compass(scan_h, bits_cols, candidates + (size_t)X * scan_h);
-    }
-    fp_stop(fp_cp);
-    s_fp[fp_cp].sec -= s_fp[fp_bs].sec;   /* compass = T2 - T1 */
-    if (s_fp[fp_cp].sec < 0) s_fp[fp_cp].sec = 0;
-#else
-#ifdef _OPENMP
-    #pragma omp parallel
-    {
-        int tid = omp_get_thread_num();
-        uint64_t *bits_buf = bits_cols + (size_t)tid * scan_h;
-        #pragma omp for schedule(dynamic)
-        for (int X = 0; X < scan_w; X++) {
-            const int32_t *M_col = M + (size_t)X * scan_h;
-            m_col_bits(X, Np, phase_w, rows_N, scan_h, M_col, bits_buf);
-            m_col_compass(scan_h, bits_buf, candidates + (size_t)X * scan_h);
-        }
-    }
-#else
-    for (int X = 0; X < scan_w; X++) {
-        const int32_t *M_col = M + (size_t)X * scan_h;
-        m_col_bits(X, Np, phase_w, rows_N, scan_h, M_col, bits_cols);
-        m_col_compass(scan_h, bits_cols, candidates + (size_t)X * scan_h);
-    }
-#endif
-#endif
-
-    free(Np);
-    free(bits_cols);
-    free(M);
-    free(R);
-    free(N);
-
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_start(fp_sel);
-#endif
-    select_features_by_linear_transform(candidates, num_candidates, features,
-                                         scan_w, scan_h, 1 /* col_major */,
-                                         feat_x, feat_y);
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_sel);
-    fp_accumulate();  /* 只累计本图, 不打印 */
-#endif
-
-    free(candidates);
-    return 0;
-}
-
-/* ============================================================
- *  PIXEL_WINDOW 特定包装函数
- * ============================================================ */
-
-int compute_pixel_window_feature(const image_t *img,
-                                 feature_t features[NUM_FEATURES],
-                                 int win_w, int win_h,
-                                 const char *method_name,
-                                 int16_t feat_x[NUM_FEATURES],
-                                 int16_t feat_y[NUM_FEATURES])
-{
-    int img_w = img->width;
-    int img_h = img->height;
-    const uint8_t *y_data = img->data;
-
-    size_t npixels = (size_t)img_w * img_h;
-    uint8_t *quant = (uint8_t *)malloc(npixels);
-    if (!quant) return -1;
-
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    int fp_q = fp_reg("quant (像素量化)");
-    fp_start(fp_q);
-#endif
-    for (size_t i = 0; i < npixels; i++)
-        quant[i] = y_data[i] / QUANT_DIV;
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_q);
-#endif
-
-    int rc = compute_window_feature(quant, img_w, img_h, features,
-                                      win_w, win_h, method_name, feat_x, feat_y);
-
-    free(quant);
-    return rc;
-}
-
-/* ============================================================
- *  DCT_WINDOW 特定包装函数
- * ============================================================ */
-
-int compute_dct_window_feature(const dct_coeff_t *dct,
-                               feature_t features[NUM_FEATURES],
-                               int win_w, int win_h,
-                               const char *method_name,
-                               int16_t feat_x[NUM_FEATURES],
-                               int16_t feat_y[NUM_FEATURES])
-{
-    const int16_t *y_coeffs = dct->coeffs[0];
-    int blocks_w = dct->blocks_w[0];
-    int blocks_h = dct->blocks_h[0];
-
-    size_t num_blocks = (size_t)blocks_w * blocks_h;
-    uint8_t *quant = (uint8_t *)malloc(num_blocks);
-    if (!quant) return -1;
-
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    int fp_q = fp_reg("quant (DC 量化)");
-    fp_start(fp_q);
-#endif
-    for (size_t i = 0; i < num_blocks; i++) {
-        int16_t dc = y_coeffs[i * 64];
-        quant[i] = (uint8_t)((dc / QUANT_DIV + 128) & 0xFF);
-    }
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_stop(fp_q);
-#endif
-
-    int rc = compute_window_feature(quant, blocks_w, blocks_h, features,
-                                      win_w, win_h, method_name, feat_x, feat_y);
-
-    free(quant);
-    return rc;
-}
-
-/* ============================================================
- *  Feature init/cleanup/process (注册到方法表)
+ *  Feature init/cleanup (注册到方法表; 含 SIMD 分派)
  * ============================================================ */
 
 int feature_window_init(void)
@@ -956,42 +569,9 @@ int feature_window_init(void)
            FEATURE_WIN_SIZE, FEATURE_WIN_SIZE, SUB_WIN, QUANT_DIV);
     return 0;
 }
+
 void feature_window_cleanup(void)
 {
-#if defined(FEATURE_PROFILE) && FEATURE_PROFILE
-    fp_report_total();  /* feature 阶段结束: 打印全部图的总汇总 */
-#endif
-}
-
-int feature_window_process(pipe_item_t *item)
-{
-    if (!item || !item->image) {
-        fprintf(stderr, "[feature_window] item=%p, image=%p\n", (void*)item, item ? (void*)item->image : NULL);
-        return -1;
-    }
-
-    int win_w = FEATURE_WIN_SIZE;
-    int win_h = FEATURE_WIN_SIZE;
-
-    /* 唯一固定方法: Compass aHash */
-    int rc = compute_pixel_window_feature(item->image, item->features,
-                                         win_w, win_h,
-                                         "compass_ahash",
-                                         item->feat_x, item->feat_y);
-
-    #if DEBUG_PRINTF
-    {
-        /* feature_t.vector 为 8 字节小端存储 (vector[0] 是最低字节),
-         * 按与 feature_hash 一致的方式拼回完整 64-bit 特征值再打印 */
-        uint64_t f0 = 0;
-        for (int i = 0; i < FEATURE_DIM; i++)
-            f0 |= ((uint64_t)item->features[0].vector[i]) << (i * 8);
-        fprintf(stderr, "[feature_window] 提取完成: %s, rc=%d, feats[0]=%016llx\n",
-                item->filepath, rc, (unsigned long long)f0);
-    }
-    #endif
-
-    return rc;
 }
 
 /* ============================================================
@@ -1009,7 +589,6 @@ int feature_window_process(pipe_item_t *item)
  *  队列为有界 (背压), FIFO 天然保序; SENTINEL 哨兵传播结束。
  *  阶段内部暂为单线程 (用户可选后续加 OpenMP)。
  *
- *  注意: 与现有同步路径 (compute_window_feature) 结果逐位一致。
  *  子阶段计时由各阶段线程本地累计、退出时写各自槽, 无竞争,
  *  最终由 exp_stats 的"各Pipe耗时"表格输出 (见 exp_stats_subpipe_record)。
  * ============================================================ */
@@ -1125,13 +704,18 @@ static void fp_s1_matrix(fp_work_t *w)
     w->rows_N  = w->img_h - SUB_WIN + 1;
 
     if (w->scan_w <= 0 || w->scan_h <= 0) {
-        /* 小图 (< 64×64): 与同步路径一致, 特征置零、坐标 -1;
-         * 后续 S2..S5 对 n=0 循环不执行, 安全跳过。 */
+        /* 小图 (< 64×64): 特征置零、坐标 -1, 直接写回 item
+         * (无 candidates, select pipe 会跳过, 不覆盖此处结果)。 */
         w->scan_w = w->scan_h = 0;
         for (int i = 0; i < NUM_FEATURES; i++) {
             memset(&w->features[i], 0, sizeof(feature_t));
             w->feat_x[i] = -1;
             w->feat_y[i] = -1;
+        }
+        if (w->item) {
+            memcpy(w->item->features, w->features, sizeof(feature_t) * NUM_FEATURES);
+            memcpy(w->item->feat_x, w->feat_x, sizeof(int16_t) * NUM_FEATURES);
+            memcpy(w->item->feat_y, w->feat_y, sizeof(int16_t) * NUM_FEATURES);
         }
         return;
     }
@@ -1212,39 +796,38 @@ static void fp_s4_assemble(fp_work_t *w)
     }
 }
 
-/* S5: 线性变换选择 + 释放中间数据 */
-static void fp_s5_select(fp_work_t *w)
+/* 中间数据释放 + candidates 所有权转移:
+ * 内部流水线结束 (S4) 后, 把 candidates 转移给 item (由外部 select
+ * pipe 统一做线性变换选择), 并释放其余中间数据。 */
+static void fp_work_finish(fp_work_t *w)
 {
-    select_features_by_linear_transform(w->candidates,
-                                        w->scan_w * w->scan_h,
-                                        w->features,
-                                        w->scan_w, w->scan_h, 1 /* col_major */,
-                                        w->feat_x, w->feat_y);
     if (w->item) {
-        memcpy(w->item->features, w->features, sizeof(feature_t) * NUM_FEATURES);
-        memcpy(w->item->feat_x, w->feat_x, sizeof(int16_t) * NUM_FEATURES);
-        memcpy(w->item->feat_y, w->feat_y, sizeof(int16_t) * NUM_FEATURES);
+        w->item->candidates     = w->candidates;
+        w->item->cand_count     = w->scan_w * w->scan_h;
+        w->item->cand_scan_w    = w->scan_w;
+        w->item->cand_scan_h    = w->scan_h;
+        w->item->cand_col_major = 1;   /* window: 列主序 */
+        w->candidates = NULL;          /* 所有权转移, 不在此释放 */
     }
+    free(w->candidates);               /* batch 版 (item==NULL): 就地选择后释放 */
     free(w->N);
     free(w->Np);
     free(w->M);
     free(w->bits);
     free(w->start);
     free(w->dir);
-    free(w->candidates);
     w->N = NULL;
     w->Np = NULL;
     w->M = NULL;
     w->bits = NULL;
     w->start = NULL;
     w->dir = NULL;
-    w->candidates = NULL;
 }
 
-/* 图像级 5 阶段流水线子阶段计时 (无条件启用):
+/* 图像级 4 阶段流水线子阶段计时 (无条件启用):
  * 各阶段由唯一线程处理, 线程本地累计、退出时写一次自己的槽
  * (下标=阶段号), 无竞争; 结果由 exp_stats 的"各Pipe耗时"输出。 */
-static double s_fp_pipe_sec[5];
+static double s_fp_pipe_sec[4];
 
 /* ---- 阶段线程 ---- */
 typedef void (*fp_proc_fn)(fp_work_t *);
@@ -1276,14 +859,15 @@ static gpointer fp_stage_thread(gpointer p)
 }
 
 /**
- * compute_window_feature_pipeline - 图像级 5 阶段流水线批量处理
+ * compute_window_feature_pipeline - 图像级 4 阶段流水线批量处理
  *
  * @imgs:    输入图像数组 (取 Y 平面)
  * @n:       图像数量
  * @feats_out: [n][NUM_FEATURES] 输出特征
  * @fx_out / @fy_out: 可选 [n][NUM_FEATURES] 特征坐标 (可为 NULL)
  *
- * 结果与逐张调用 compute_pixel_window_feature 逐位一致 (FIFO 保序)。
+ * 内部流水线只到 S4 (candidates), 线性变换选择在收集时就地完成
+ * (batch 入口不经过外部 select pipe, 逻辑与之逐位一致)。
  * 吞吐 = 1/最慢阶段, 与输入图像数无关 (流水线稳态)。
  */
 int compute_window_feature_pipeline(const image_t *const *imgs, int n,
@@ -1296,17 +880,16 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
     /* 掩码表 + SIMD 分派 (feature_window_init 幂等) */
     feature_window_init();
 
-    fp_queue_t *q[6];
-    for (int i = 0; i < 6; i++)
+    fp_queue_t *q[5];
+    for (int i = 0; i < 5; i++)
         q[i] = fp_queue_new();
 
-    static const fp_proc_fn procs[5] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir,
-        fp_s4_assemble, fp_s5_select
+    static const fp_proc_fn procs[4] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir, fp_s4_assemble
     };
-    fp_stage_arg_t args[5];
-    GThread *th[5];
-    for (int s = 0; s < 5; s++) {
+    fp_stage_arg_t args[4];
+    GThread *th[4];
+    for (int s = 0; s < 4; s++) {
         args[s].in_q  = q[s];
         args[s].out_q = q[s + 1];
         args[s].proc  = procs[s];
@@ -1324,22 +907,28 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
     }
     fp_queue_push(q[0], FP_SENTINEL);
 
-    /* 收集结果 (FIFO 保序) */
+    /* 收集结果 (FIFO 保序): 就地做线性变换选择 + 释放中间数据 */
     for (int i = 0; i < n; i++) {
-        gpointer data = fp_queue_pop(q[5]);
+        gpointer data = fp_queue_pop(q[4]);
         fp_work_t *w = (fp_work_t *)data;
+        select_features_by_linear_transform(w->candidates,
+                                            w->scan_w * w->scan_h,
+                                            w->features,
+                                            w->scan_w, w->scan_h, 1 /* col_major */,
+                                            w->feat_x, w->feat_y);
         memcpy(feats_out[i], w->features, sizeof(feature_t) * NUM_FEATURES);
         if (fx_out)
             memcpy(fx_out[i], w->feat_x, sizeof(int16_t) * NUM_FEATURES);
         if (fy_out)
             memcpy(fy_out[i], w->feat_y, sizeof(int16_t) * NUM_FEATURES);
+        fp_work_finish(w);
         g_free(w);
     }
-    (void)fp_queue_pop(q[5]);   /* 哨兵 */
+    (void)fp_queue_pop(q[4]);   /* 哨兵 */
 
-    for (int s = 0; s < 5; s++)
+    for (int s = 0; s < 4; s++)
         g_thread_join(th[s]);
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 5; i++)
         fp_queue_free(q[i]);
     return 0;
 }
@@ -1354,8 +943,8 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
  *  submitted 计数仅由本线程 (生产者/消费者同一线程) 访问, 无竞争。
  * ============================================================ */
 
-static fp_queue_t *s_fp_q[6];
-static GThread *s_fp_th[5];
+static fp_queue_t *s_fp_q[5];
+static GThread *s_fp_th[4];
 static gint s_fp_submitted = 0;
 static pipe_item_t *s_fp_collected = NULL;
 
@@ -1363,15 +952,14 @@ static void fp_pipeline_start(void)
 {
     feature_window_init();
     /* 只统计本次常驻流水线 (清零, 避免混入 batch/上次残留) */
-    for (int i = 0; i < 5; i++) s_fp_pipe_sec[i] = 0.0;
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 4; i++) s_fp_pipe_sec[i] = 0.0;
+    for (int i = 0; i < 5; i++)
         s_fp_q[i] = fp_queue_new();
-    static const fp_proc_fn procs[5] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir,
-        fp_s4_assemble, fp_s5_select
+    static const fp_proc_fn procs[4] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir, fp_s4_assemble
     };
-    fp_stage_arg_t args[5];
-    for (int s = 0; s < 5; s++) {
+    fp_stage_arg_t args[4];
+    for (int s = 0; s < 4; s++) {
         args[s].in_q  = s_fp_q[s];
         args[s].out_q = s_fp_q[s + 1];
         args[s].proc  = procs[s];
@@ -1383,9 +971,9 @@ static void fp_pipeline_start(void)
 static void fp_pipeline_stop(void)
 {
     fp_queue_push(s_fp_q[0], FP_SENTINEL);
-    for (int s = 0; s < 5; s++)
+    for (int s = 0; s < 4; s++)
         g_thread_join(s_fp_th[s]);
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 5; i++)
         fp_queue_free(s_fp_q[i]);
 }
 
@@ -1402,9 +990,10 @@ static void fp_pipeline_submit(pipe_item_t *item)
 
 static pipe_item_t *fp_pipeline_collect(void)
 {
-    gpointer data = fp_queue_pop(s_fp_q[5]);
+    gpointer data = fp_queue_pop(s_fp_q[4]);
     fp_work_t *w = (fp_work_t *)data;
     pipe_item_t *item = w->item;
+    fp_work_finish(w);   /* candidates 转移给 item, 释放其余中间数据 */
     g_free(w);
     s_fp_submitted--;
     return item;
@@ -1412,9 +1001,10 @@ static pipe_item_t *fp_pipeline_collect(void)
 
 static gboolean fp_pipeline_try_collect(void)
 {
-    gpointer data = fp_queue_try_pop(s_fp_q[5]);
+    gpointer data = fp_queue_try_pop(s_fp_q[4]);
     if (!data) return FALSE;
     fp_work_t *w = (fp_work_t *)data;
+    fp_work_finish(w);   /* candidates 转移给 item, 释放其余中间数据 */
     s_fp_collected = w->item;
     g_free(w);
     s_fp_submitted--;
@@ -1461,7 +1051,7 @@ gpointer fp_feature_stage_thread(gpointer arg)
     exp_stats_pipe_record(idx, (uint64_t)g_get_monotonic_time() - feat_t0, feat_count);
 
     fp_pipeline_stop();
-    /* join 完成后 5 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
+    /* join 完成后 4 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
     exp_stats_subpipe_record(s_fp_pipe_sec, feat_count);
     DPRINTF("[pipeline] 阶段 %d (feature-pipe) 结束\n", idx);
     return NULL;

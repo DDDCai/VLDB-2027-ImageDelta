@@ -251,6 +251,14 @@ struct pipe_item_s {
     size_t    raw_size;
     image_t  *image;
     dct_coeff_t *dct;
+
+    /* 线性变换选择候选集 (feature 阶段产出, select 阶段消费后释放并置 NULL) */
+    uint64_t *candidates;
+    int       cand_count;      /* 候选数量 (小图/失败时 0) */
+    int       cand_scan_w;     /* 候选网格宽 (坐标换算用) */
+    int       cand_scan_h;     /* 候选网格高 */
+    int       cand_col_major;  /* 1=列主序 (window), 0=行主序 (imdedup) */
+
     feature_t features[NUM_FEATURES];
     int16_t   feat_x[NUM_FEATURES];
     int16_t   feat_y[NUM_FEATURES];
@@ -330,29 +338,34 @@ int pipe_decode_process(pipe_item_t *item);
 int pipe_decode_init(void);
 void pipe_decode_cleanup(void);
 
-/* Pipe 3: feature (通过方法注册表分发) */
+/* Pipe 3: feature (通过方法注册表分发; 只产出 candidates, 不做线性变换) */
 int pipe_feature_process(pipe_item_t *item);
 int pipe_feature_init(void);
 void pipe_feature_cleanup(void);
 
-/* Pipe 4: search */
+/* Pipe 4: select (统一线性变换 + 特征选择, 消费 item->candidates) */
+int pipe_select_process(pipe_item_t *item);
+int pipe_select_init(void);
+void pipe_select_cleanup(void);
+
+/* Pipe 6: search */
 int pipe_search_process(pipe_item_t *item);
 int pipe_search_init(void);
 void pipe_search_cleanup(void);
 pipe_item_t *pipe_search_get_item(const char *filepath);
 void pipe_search_put_item(pipe_item_t *item);
 
-/* Pipe 5: diff (通过方法注册表分发) */
+/* Pipe 7: diff (通过方法注册表分发) */
 int pipe_diff_process(pipe_item_t *item);
 int pipe_diff_init(void);
 void pipe_diff_cleanup(void);
 
-/* Pipe 6: compress (通过方法注册表分发) */
+/* Pipe 8: compress (通过方法注册表分发) */
 int pipe_compress_process(pipe_item_t *item);
 int pipe_compress_init(void);
 void pipe_compress_cleanup(void);
 
-/* Pipe 7: write */
+/* Pipe 9: write */
 int pipe_write_process(pipe_item_t *item, const char *output_dir);
 int pipe_write_init(void);
 void pipe_write_cleanup(void);
