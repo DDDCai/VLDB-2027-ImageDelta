@@ -1,5 +1,6 @@
 CC = gcc
-JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install
+# libjpeg-turbo 统一固定使用 SIMD 版 (不受 USE_SIMD 控制, 恒为加速版)
+JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install-simd
 CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
 LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0)
 
@@ -78,6 +79,7 @@ ifeq ($(FEATURE_PROFILE),1)
 CFLAGS += -DFEATURE_PROFILE=1
 endif
 
+# USE_SIMD 仅控制项目自身特征计算的 SIMD 路径 (libjpeg 恒使用 SIMD 版)
 ifeq ($(USE_SIMD),1)
 CFLAGS += -DFEATURE_SIMD=1
 endif
@@ -141,31 +143,18 @@ SRCS = $(SRC_DIR)/main.c \
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup
 
-# ============================================================
-#  IQA (Image Quality Assessment) 工具
-# ============================================================
-IQA_SRC_DIR  = iqa
-IQA_OBJ_DIR  = obj/iqa
-IQA_SRCS = $(IQA_SRC_DIR)/main.c \
-           $(IQA_SRC_DIR)/iqa_psnr.c \
-           $(IQA_SRC_DIR)/iqa_ssim.c
-IQA_OBJS = $(patsubst $(IQA_SRC_DIR)/%.c, $(IQA_OBJ_DIR)/%.o, $(IQA_SRCS))
-IQA_TARGET = $(BIN_DIR)/iqa
-IQA_CFLAGS = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE \
-             -I$(IQA_SRC_DIR) -I$(JPEG_TURBO_DIR)/include
-IQA_LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lm
+# 注: IQA 工具由 iqa/iqa.sh 负责编译, 不在此 Makefile 构建
 
 .PHONY: all clean clangd iqa
 all: dirs $(TARGET)
 
+# 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
+iqa:
+	@echo "IQA 工具请使用 iqa/iqa.sh 编译 (例如: bash iqa.sh -i <dir> -o <dir> -m psnr)"
+	@exit 1
+
 dirs:
-	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common $(IQA_OBJ_DIR)
-
-$(IQA_OBJ_DIR)/%.o: $(IQA_SRC_DIR)/%.c
-	$(CC) $(IQA_CFLAGS) -c -o $@ $<
-
-$(IQA_TARGET): $(IQA_OBJS)
-	$(CC) $(IQA_CFLAGS) -o $@ $^ $(IQA_LDFLAGS)
+	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -186,7 +175,7 @@ clangd:
 	  echo "    - -Wall"; \
 	  echo "    - -Wextra"; \
 	  echo "    - -std=c11"; \
-	  echo "    - -O2"; \
+	  echo "    - -O3"; \
 	  echo "    - -D_DEFAULT_SOURCE"; \
 	  echo "    - -I$(PROJECT_ROOT)/include"; \
 	  echo "    - -I$(PROJECT_ROOT)/$(JPEG_TURBO_DIR)/include"; \

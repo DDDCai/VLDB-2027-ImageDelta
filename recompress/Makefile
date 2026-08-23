@@ -1,12 +1,12 @@
 # recompress - JPEG 重压缩框架 Makefile
 
 CC       = gcc
-JPEG_TURBO_DIR = ../libjpeg-turbo-1.5.2/install
+JPEG_TURBO_DIR = ../libjpeg-turbo-1.5.2/install-simd
 PROJECT_ROOT = $(abspath ..)
 
 DEBUG_PRINTF ?= 0
 
-CFLAGS   = -Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE \
+CFLAGS   = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
            -DCHENG_SCRIPT=\"$(CURDIR)/pants_helper.py\" \
            -DMLIC_SCRIPT=\"$(CURDIR)/mlic_helper.py\" \
            -DMLIC_MODELS_DIR=\"$(CURDIR)/models\" \

@@ -14,6 +14,9 @@
 #include <stddef.h>
 #include "image_dedup.h"
 
+/* 前置声明 (避免 -Wvisibility 警告) */
+struct jpeg_decompress_struct;
+
 /* ============================================================
  *  平面下采样/上采样
  * ============================================================ */
@@ -102,6 +105,24 @@ int jpeg_extract_head(const uint8_t *data, size_t data_len,
 /* ============================================================
  *  JPEG DCT 系数读取
  * ============================================================ */
+
+/**
+ * jpeg_decode_dct_and_pixels - 单次熵解码, 同时提取 DCT 系数与 YCbCr 像素
+ *
+ * 原理: 先 jpeg_read_coefficients() 一次性读出量化 DCT 系数 (熵解码一次),
+ *       再从同一份系数手动做逆量化+IDCT 重建不上采样平面 (与 raw_data_out
+ *       输出位级一致), 避免"DCT 解码"与"像素解码"两次独立熵解码的冗余。
+ *
+ * @cinfo:       JPEG 解码器 (已调用 jpeg_read_header)
+ * @dct_out:     [输出] DCT 系数 (可传 NULL 跳过)
+ * @image_out:   [输出] YCbCr 像素 (可传 NULL 跳过)
+ * 返回:         0 成功, -1 失败
+ *
+ * 注意: 调用后 cinfo 仍需由调用者 jpeg_finish_decompress + jpeg_destroy_decompress。
+ */
+int jpeg_decode_dct_and_pixels(struct jpeg_decompress_struct *cinfo,
+                               dct_coeff_t **dct_out,
+                               image_t **image_out);
 
 /**
  * jpeg_read_dct_coefficients - 从 JPEG 解码器读取量化后 DCT 系数

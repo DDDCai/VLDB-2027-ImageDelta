@@ -469,59 +469,247 @@ int jpeg_extract_head(const uint8_t *data, size_t data_len,
 }
 
 /* ============================================================
- *  JPEG DCT 系数读取
+ *  单次熵解码: 同时提取 DCT 系数与 YCbCr 像素
+ *
+ *  libjpeg 常规流程中, 读取 DCT 系数 (jpeg_read_coefficients) 与像素解码
+ *  (jpeg_read_raw_data/scanlines) 是两次独立的熵解码, 而熵解码是整个解码
+ *  过程中最耗时的一步。本实现把两次合并为一次:
+ *    1. jpeg_read_coefficients() 把量化 DCT 系数读入虚拟数组 (熵解码一次)
+ *    2. 手动初始化 libjpeg 的 IDCT 引擎 (jinit_inverse_dct, 已从 libjpeg 导出),
+ *       逐块做逆量化+IDCT, 直接得到与 raw_data_out 模式位级一致的不上采样平面
  * ============================================================ */
 
-/**
- * jpeg_read_dct_coefficients - 从 JPEG 解码器读取量化后 DCT 系数
- *
- * 使用 jpeg_read_coefficients() 读取 DCT 系数, 并通过 jpeg_access_virt_barray()
- * 逐块复制到 dct_coeff_t 结构
- *
- * @cinfo:    JPEG 解码器结构体 (已调用 jpeg_read_header)
- * @dct_out:  [输出] 解码后的 DCT 系数 (需用 dct_coeff_destroy 释放)
- * 返回:       0 成功, -1 失败
- *
- * 注意: 调用此函数后, cinfo 仍需由调用者销毁。
+/*
+ * 复刻 libjpeg-turbo 1.5.2 jpegint.h 中 struct jpeg_inverse_dct 的布局,
+ * 用于访问 jinit_inverse_dct() 初始化的 IDCT 控制器。
+ * (cinfo->idct 在 jpeglib.h 中仅是不完整类型指针, 这里按同一内存布局访问)
  */
-int jpeg_read_dct_coefficients(struct jpeg_decompress_struct *cinfo,
-                                dct_coeff_t **dct_out)
+
+/* jinit_inverse_dct 是 libjpeg 导出的符号, jpeglib.h 未声明, 这里补声明 */
+void jinit_inverse_dct(struct jpeg_decompress_struct *cinfo);
+
+typedef void (*libjpeg_inverse_DCT_method_ptr)(struct jpeg_decompress_struct *cinfo,
+                                               jpeg_component_info *compptr,
+                                               JCOEFPTR coef_block,
+                                               JSAMPARRAY output_buf,
+                                               JDIMENSION output_col);
+
+struct jpeg_inverse_dct_replica {
+    void (*start_pass)(struct jpeg_decompress_struct *cinfo);
+    libjpeg_inverse_DCT_method_ptr inverse_DCT[MAX_COMPONENTS];
+};
+
+/**
+ * jpeg_init_range_limit - 初始化 sample_range_limit 表 (IDCT 输出范围限制用)
+ * 对应 libjpeg jdmaster.c prepare_range_limit_table() 的逻辑。
+ */
+static void jpeg_init_range_limit(struct jpeg_decompress_struct *cinfo)
 {
-    if (!cinfo || !dct_out)
+    JSAMPLE *table;
+    int i;
+
+    if (cinfo->sample_range_limit != NULL)
+        return;
+
+    table = (JSAMPLE *)(*cinfo->mem->alloc_small)(
+        (j_common_ptr)cinfo, JPOOL_IMAGE,
+        (5 * (MAXJSAMPLE + 1) + CENTERJSAMPLE) * sizeof(JSAMPLE));
+    table += (MAXJSAMPLE + 1);      /* 允许负数下标 */
+    cinfo->sample_range_limit = table;
+
+    /* 简单表: x < 0 -> 0 */
+    memset(table - (MAXJSAMPLE + 1), 0, (MAXJSAMPLE + 1) * sizeof(JSAMPLE));
+    /* 简单表: 0 <= x <= MAXJSAMPLE -> x */
+    for (i = 0; i <= MAXJSAMPLE; i++)
+        table[i] = (JSAMPLE)i;
+    table += CENTERJSAMPLE;         /* 指向 IDCT 后表起始 */
+    /* IDCT 后表前半: CENTERJSAMPLE..2*(MAXJSAMPLE+1) -> MAXJSAMPLE */
+    for (i = CENTERJSAMPLE; i < 2 * (MAXJSAMPLE + 1); i++)
+        table[i] = MAXJSAMPLE;
+    /* IDCT 后表后半: 前半段 -> 0 */
+    memset(table + (2 * (MAXJSAMPLE + 1)), 0,
+           (2 * (MAXJSAMPLE + 1) - CENTERJSAMPLE) * sizeof(JSAMPLE));
+    /* 后半段: 负值映射回 [0, CENTERJSAMPLE] */
+    memcpy(table + (4 * (MAXJSAMPLE + 1) - CENTERJSAMPLE),
+           cinfo->sample_range_limit, CENTERJSAMPLE * sizeof(JSAMPLE));
+}
+
+/**
+ * jpeg_decode_pixels_from_dct - 从已解码的 DCT 虚拟数组重建不上采样 YCbCr 平面
+ *
+ * @cinfo:        JPEG 解码器 (须已调用 jpeg_read_coefficients)
+ * @coef_arrays:  jpeg_read_coefficients 返回的虚拟数组
+ * @image_out:    [输出] YCbCr 像素 (需用 image_destroy 释放)
+ * 返回:          0 成功, -1 失败
+ */
+static int jpeg_decode_pixels_from_dct(struct jpeg_decompress_struct *cinfo,
+                                       jvirt_barray_ptr *coef_arrays,
+                                       image_t **image_out)
+{
+    if (!cinfo || !coef_arrays || !image_out)
         return -1;
 
+    /* 1. IDCT 输出范围限制表 (transcode 模式不会自动初始化) */
+    jpeg_init_range_limit(cinfo);
+
+    /* 2. IDCT 引擎: jinit_inverse_dct 是 libjpeg 导出的符号 */
+    if (cinfo->idct == NULL) {
+        jinit_inverse_dct(cinfo);
+        ((struct jpeg_inverse_dct_replica *)cinfo->idct)->start_pass(cinfo);
+    }
+
+    /* 3. 分配输出图像
+     * transcode 模式 (JPEG_LIB_VERSION < 80) 不计算 output_width/height,
+     * 此时回退到 image 原始尺寸 (本项目不做 IDCT 缩放) */
+    int width  = (int)cinfo->output_width;
+    int height = (int)cinfo->output_height;
+    if (width == 0)  width  = (int)cinfo->image_width;
+    if (height == 0) height = (int)cinfo->image_height;
+    int chroma_width  = (int)cinfo->comp_info[1].downsampled_width;
+    int chroma_height = (int)cinfo->comp_info[1].downsampled_height;
+
+    image_t *img = image_create(width, height, chroma_width, chroma_height);
+    if (!img)
+        return -1;
+
+    size_t y_size  = (size_t)width * height;
+    size_t cb_size = (size_t)chroma_width * chroma_height;
+
+    uint8_t *planes[3];
+    planes[0] = img->data;
+    planes[1] = img->data + y_size;
+    planes[2] = img->data + y_size + cb_size;
+
+    const int plane_w[3] = { width, chroma_width, chroma_width };
+    const int plane_h[3] = { height, chroma_height, chroma_height };
+
+    /* 4. 逐块逆量化+IDCT */
+    JSAMPLE tmp_block[DCTSIZE][DCTSIZE];
+    JSAMPROW tmp_rows[DCTSIZE];
+    for (int i = 0; i < DCTSIZE; i++)
+        tmp_rows[i] = tmp_block[i];
+
+    const struct jpeg_inverse_dct_replica *idct =
+        (const struct jpeg_inverse_dct_replica *)cinfo->idct;
+
+    for (int c = 0; c < 3; c++) {
+        jpeg_component_info *compptr = &cinfo->comp_info[c];
+        JDIMENSION blocks_per_row = compptr->width_in_blocks;
+        JDIMENSION blocks_per_col = compptr->height_in_blocks;
+        uint8_t *plane = planes[c];
+        int pw = plane_w[c];
+        int ph = plane_h[c];
+
+        for (JDIMENSION blk_row = 0; blk_row < blocks_per_col; blk_row++) {
+            JBLOCKARRAY row_buf = (*cinfo->mem->access_virt_barray)(
+                (j_common_ptr)cinfo, coef_arrays[c], blk_row, 1, FALSE);
+            for (JDIMENSION blk_col = 0; blk_col < blocks_per_row; blk_col++) {
+                idct->inverse_DCT[c](cinfo, compptr,
+                                     (JCOEFPTR)row_buf[0][blk_col],
+                                     tmp_rows, 0);
+
+                int px = (int)blk_col * DCTSIZE;
+                int py = (int)blk_row * DCTSIZE;
+                int copy_w = DCTSIZE, copy_h = DCTSIZE;
+                if (px + copy_w > pw) copy_w = pw - px;
+                if (py + copy_h > ph) copy_h = ph - py;
+                if (copy_w <= 0 || copy_h <= 0)
+                    continue;
+
+                for (int r = 0; r < copy_h; r++) {
+                    memcpy(plane + (size_t)(py + r) * pw + px,
+                           tmp_block[r], (size_t)copy_w);
+                }
+            }
+        }
+    }
+
+    *image_out = img;
+    return 0;
+}
+
+/**
+ * jpeg_decode_dct_and_pixels - 单次熵解码, 同时提取 DCT 系数与 YCbCr 像素
+ *
+ * 相比分开调用 jpeg_read_dct_coefficients() + 像素解码, 熵解码只执行一次。
+ *
+ * @cinfo:       JPEG 解码器 (已调用 jpeg_read_header)
+ * @dct_out:     [输出] DCT 系数 (可传 NULL 跳过)
+ * @image_out:   [输出] YCbCr 像素, 不上采样色度 (可传 NULL 跳过)
+ * 返回:         0 成功, -1 失败
+ *
+ * 注意: 调用后 cinfo 仍需由调用者 jpeg_finish_decompress + jpeg_destroy_decompress。
+ */
+int jpeg_decode_dct_and_pixels(struct jpeg_decompress_struct *cinfo,
+                               dct_coeff_t **dct_out,
+                               image_t **image_out)
+{
+    if (!cinfo)
+        return -1;
+
+    /* 熵解码一次, 量化 DCT 系数进入虚拟数组 */
     jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(cinfo);
     if (!coef_arrays) {
         fprintf(stderr, "[image_utils] jpeg_read_coefficients 失败\n");
         return -1;
     }
 
-    int blocks_w[3], blocks_h[3];
-    for (int c = 0; c < 3; c++) {
-        blocks_w[c] = cinfo->comp_info[c].width_in_blocks;
-        blocks_h[c] = cinfo->comp_info[c].height_in_blocks;
-    }
+    /* 从虚拟数组复制系数到 dct_coeff_t */
+    if (dct_out) {
+        int blocks_w[3], blocks_h[3];
+        for (int c = 0; c < 3; c++) {
+            blocks_w[c] = cinfo->comp_info[c].width_in_blocks;
+            blocks_h[c] = cinfo->comp_info[c].height_in_blocks;
+        }
 
-    dct_coeff_t *dct = dct_coeff_create(blocks_w, blocks_h);
-    if (!dct) {
-        fprintf(stderr, "[image_utils] dct_coeff_create 失败\n");
-        return -1;
-    }
+        dct_coeff_t *dct = dct_coeff_create(blocks_w, blocks_h);
+        if (!dct) {
+            fprintf(stderr, "[image_utils] dct_coeff_create 失败\n");
+            return -1;
+        }
 
-    for (int c = 0; c < 3; c++) {
-        JDIMENSION blocks_per_row = cinfo->comp_info[c].width_in_blocks;
-        for (JDIMENSION blk_row = 0; blk_row < cinfo->comp_info[c].height_in_blocks; blk_row++) {
-            JBLOCKARRAY row_buf = cinfo->mem->access_virt_barray(
-                (j_common_ptr)cinfo, coef_arrays[c], blk_row, 1, FALSE);
-            for (JDIMENSION blk_col = 0; blk_col < blocks_per_row; blk_col++) {
-                int16_t *dst = &dct->coeffs[c][((size_t)blk_row * blocks_per_row + blk_col) * 64];
-                memcpy(dst, row_buf[0][blk_col], 64 * sizeof(JCOEF));
+        for (int c = 0; c < 3; c++) {
+            JDIMENSION blocks_per_row = cinfo->comp_info[c].width_in_blocks;
+            for (JDIMENSION blk_row = 0;
+                 blk_row < cinfo->comp_info[c].height_in_blocks; blk_row++) {
+                JBLOCKARRAY row_buf = (*cinfo->mem->access_virt_barray)(
+                    (j_common_ptr)cinfo, coef_arrays[c], blk_row, 1, FALSE);
+                for (JDIMENSION blk_col = 0; blk_col < blocks_per_row; blk_col++) {
+                    int16_t *dst = &dct->coeffs[c][((size_t)blk_row * blocks_per_row + blk_col) * 64];
+                    memcpy(dst, row_buf[0][blk_col], 64 * sizeof(JCOEF));
+                }
             }
         }
+        *dct_out = dct;
     }
 
-    *dct_out = dct;
+    /* 从同一份系数重建像素 (不上采样色度, 与 raw_data_out 输出一致) */
+    if (image_out) {
+        if (jpeg_decode_pixels_from_dct(cinfo, coef_arrays, image_out) != 0)
+            return -1;
+    }
+
     return 0;
+}
+
+/* ============================================================
+ *  JPEG DCT 系数读取
+ * ============================================================ */
+
+/**
+ * jpeg_read_dct_coefficients - 从 JPEG 解码器读取量化后 DCT 系数
+ *
+ * @cinfo:    JPEG 解码器结构体 (已调用 jpeg_read_header)
+ * @dct_out:  [输出] 解码后的 DCT 系数 (需用 dct_coeff_destroy 释放)
+ * 返回:       0 成功, -1 失败
+ *
+ * 注意: 调用此函数后, cinfo 仍需由调用者销毁。
+ *       内部通过 jpeg_decode_dct_and_pixels() 完成 (单次熵解码)。
+ */
+int jpeg_read_dct_coefficients(struct jpeg_decompress_struct *cinfo,
+                                dct_coeff_t **dct_out)
+{
+    return jpeg_decode_dct_and_pixels(cinfo, dct_out, NULL);
 }
 
 /**

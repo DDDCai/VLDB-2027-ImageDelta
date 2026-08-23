@@ -237,9 +237,10 @@ static pipe_item_t *reload_item_from_file(const char *filepath)
         /* 提取 JPEG 头部 */
         jpeg_extract_head(data, nread, &item->jpeg_head, &item->jpeg_head_len);
 
-        /* 读取 DCT 系数 */
-        if (jpeg_read_dct_coefficients(&cinfo, &item->dct) != 0) {
-            fprintf(stderr, "[pipe_search] 重新加载: DCT 读取失败: %s\n", filepath);
+        /* 3+4. 单次熵解码: 同时得到 DCT 系数与像素 (如需要) */
+        if (jpeg_decode_dct_and_pixels(&cinfo, &item->dct,
+                                       need_pixel ? &item->image : NULL) != 0) {
+            fprintf(stderr, "[pipe_search] 重新加载: 解码失败: %s\n", filepath);
             jpeg_destroy_decompress(&cinfo);
             pipe_item_destroy(item);
             return NULL;
@@ -247,15 +248,6 @@ static pipe_item_t *reload_item_from_file(const char *filepath)
 
         jpeg_finish_decompress(&cinfo);
         jpeg_destroy_decompress(&cinfo);
-    }
-
-    /* 4. 解码像素 (如需要) */
-    if (need_pixel) {
-        if (jpeg_decode_to_pixels(data, nread, &item->image) != 0) {
-            fprintf(stderr, "[pipe_search] 重新加载: 像素解码失败: %s\n", filepath);
-            pipe_item_destroy(item);
-            return NULL;
-        }
     }
 
     /* 5. 释放原始文件数据 */

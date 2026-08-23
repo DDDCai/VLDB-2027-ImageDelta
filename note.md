@@ -87,9 +87,12 @@ png数据集存在冗余source图
 
 其他子项目没有-O3
 
-瓶颈变成decode了，拆分
+<!-- 瓶颈变成decode了，拆分 -->
+imdedup的feature也得把线性变换提出来
 
 __builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);这个查表现在是冗余的，现在可以写死，都不用循环，就直接四个语句
+
+assemble_hash_pext是不是可以不查表，而是直接把4x2=8种情况全部铺开
 
 <!-- 得到起点和方向后也可以利用掩码直接获取最终hash -->
 
@@ -101,4 +104,4 @@ __builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);
 
 limitation：滤镜；旋转非90度倍数；缩放；渐进式编码无法文件级无损，但是是像素级无损，只是文件头里的Huffman表无法复原，其他标志都还在；
 写作补丁：如果机器支持AVX-512 VPOPCNTDQ，可以用_mm512_popcnt_epi64进一步加速选起点
-
+libjpeg使用了SIMD。开源代码的时候，怎么编译是否需要写一下？

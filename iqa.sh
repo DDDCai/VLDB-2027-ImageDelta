@@ -24,7 +24,7 @@ IQA_SRC_DIR="${SCRIPT_DIR}/iqa"
 IQA_BIN_DIR="${SCRIPT_DIR}/iqa/bin"
 IQA_BIN="${IQA_BIN_DIR}/iqa"
 IQA_VERBOSE_MARKER="${IQA_BIN_DIR}/.verbose"
-JPEG_TURBO_DIR="${SCRIPT_DIR}/libjpeg-turbo-1.5.2/install"
+JPEG_TURBO_DIR="${SCRIPT_DIR}/libjpeg-turbo-1.5.2/install-simd"
 
 INPUT_DIR=""
 ORIG_DIR=""
@@ -73,7 +73,7 @@ compile_iqa() {
     echo "[build] 编译 iqa ..."
     mkdir -p "${IQA_BIN_DIR}"
 
-    local cflags="-Wall -Wextra -std=c11 -O2 -D_DEFAULT_SOURCE -I${IQA_SRC_DIR} -I${JPEG_TURBO_DIR}/include"
+    local cflags="-Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -I${IQA_SRC_DIR} -I${JPEG_TURBO_DIR}/include"
     if [ "${verbose_flag}" = "1" ]; then
         cflags="${cflags} -DIQA_DEBUG_PER_IMAGE"
         touch "${IQA_VERBOSE_MARKER}"
@@ -81,7 +81,7 @@ compile_iqa() {
         rm -f "${IQA_VERBOSE_MARKER}"
     fi
 
-    local ldflags="-L${JPEG_TURBO_DIR}/lib -Wl,-rpath,'\$ORIGIN/../../libjpeg-turbo-1.5.2/install/lib' -ljpeg -lm"
+    local ldflags="-L${JPEG_TURBO_DIR}/lib -Wl,-rpath,\$ORIGIN/../../${JPEG_TURBO_DIR#${SCRIPT_DIR}/}/lib -ljpeg -lm"
 
     gcc ${cflags} -o "${IQA_BIN}" \
         "${IQA_SRC_DIR}/main.c" \
