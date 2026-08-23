@@ -93,6 +93,8 @@ __builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);
 
 assemble_hash_pext是不是可以不查表，而是直接把4x2=8种情况全部铺开
 
+imdedup可以把dchash用上
+
 <!-- 得到起点和方向后也可以利用掩码直接获取最终hash -->
 
 <!-- 选方向还是从8减到2好 -->
