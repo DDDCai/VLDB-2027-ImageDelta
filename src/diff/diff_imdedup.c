@@ -1,5 +1,4 @@
 #include "diff_common.h"
-#include <zlib.h>  /* for adler32 */
 
 /* ============================================================
  *  DCT块去重 (DIFF_METHOD_IMDEDUP)
@@ -31,18 +30,25 @@ static void imdedup_glist_destroy(gpointer list)
 #define CMD_HDR_UNIQUE_LEN 3  /* type(1) + length(2) */
 
 /**
- * block_adler32 - 计算单个8x8 DCT块的Adler32哈希
+ * block_dc_hash - 计算单个8x8 DCT块的DCHash
+ *
+ * 选取块的前4个DCT系数(DC及低频), 抽取每个系数的后8比特
+ * 拼成32比特哈希。DCT系数用不满16比特, 高8比特为无用0,
+ * 故只取后8比特 (int16_t 符号扩展后需 & 0xFF 取低字节)。
  */
-static uint32_t block_adler32(const int16_t *block)
+static uint32_t block_dc_hash(const int16_t *block)
 {
-    return adler32(0, (const Bytef *)block, 64 * sizeof(int16_t));
+    uint32_t h = 0;
+    for (int i = 0; i < 4; i++)
+        h |= ((uint32_t)(block[i] & 0xFF)) << (8 * i);
+    return h;
 }
 
 /**
  * build_block_index - 为base的DCT块建立哈希索引
  *
  * 对每个分量: 连续相同块只索引第一个, 跳过相邻重复
- * hash_table: adler32 → GList of linear_block_indices (uint32_t*)
+ * hash_table: DCHash → GList of linear_block_indices (uint32_t*)
  */
 static GHashTable *build_block_index(const dct_coeff_t *dct)
 {
@@ -68,7 +74,7 @@ static GHashTable *build_block_index(const dct_coeff_t *dct)
             for (int bx = 0; bx < bw; bx++) {
                 int linear = comp_offsets[c] + by * bw + bx;
                 const int16_t *block = &coeffs[((size_t)by * bw + bx) * 64];
-                uint32_t hash = block_adler32(block);
+                uint32_t hash = block_dc_hash(block);
 
                 /* 检查是否与相邻前一个块相同 (只比较哈希即可) */
                 int is_same_as_prev = (bx > 0 || by > 0) && (hash == prev_hash);
@@ -140,7 +146,7 @@ static void find_best_match(const dct_coeff_t *cur_dct,
     int block_col = in_comp_offset % bw;
     const int16_t *cur_block = &cur_dct->coeffs[comp][((size_t)block_row * bw + block_col) * 64];
 
-    uint32_t hash = block_adler32(cur_block);
+    uint32_t hash = block_dc_hash(cur_block);
     GList *candidates = g_hash_table_lookup(base_idx, &hash);
     if (!candidates) { *match_offset = 0; *match_len = 0; return; }
 
@@ -240,6 +246,105 @@ static void emit_unique(GByteArray *cmds, int length)
     g_byte_array_append(cmds, hdr, CMD_HDR_UNIQUE_LEN);
 }
 
+/**
+ * imdedup_has_same_coord_feature - 检查 cur 与 base 是否存在坐标相同的特征
+ *
+ * 特征一一对应: 每个特征由一种固定线性变换选出 (第 k 个特征 = 第 k 种
+ * 线性变换的最小候选), 因此 cur 的第 k 个特征只与 base 的第 k 个特征比较,
+ * 与 compass / detect_crop_offset 一致。若某对特征值相等且坐标相同,
+ * 说明两图块对齐且内容高度相似, 可跳过建索引/搜索最佳匹配,
+ * 直接从头逐块比较生成指令。
+ * 被 LRU 逐出后重载的 base 未做特征选择 (特征全零), feature_equal 自然排除。
+ */
+static int imdedup_has_same_coord_feature(const pipe_item_t *cur,
+                                          const pipe_item_t *base)
+{
+    for (int i = 0; i < NUM_FEATURES; i++) {
+        if (cur->feat_x[i] < 0 || cur->feat_y[i] < 0)
+            continue;
+        if (base->feat_x[i] < 0 || base->feat_y[i] < 0)
+            continue;
+        /* 第 i 种线性变换选出的特征值必须相等 */
+        if (!feature_equal(&cur->features[i], &base->features[i]))
+            continue;
+        /* 一一对应: 第 i 个特征只与 base 的第 i 个特征比较坐标 */
+        if (cur->feat_x[i] == base->feat_x[i] &&
+            cur->feat_y[i] == base->feat_y[i])
+            return 1;
+    }
+    return 0;
+}
+
+/**
+ * imdedup_direct_diff - 直接从头逐块比较, 生成指令流与 unique_bitmap
+ *
+ * 前提: cur 与 base 的块网格完全一致 (线性布局相同, COPY 的 base_offset
+ * 与 cur 线性位置一一对应)。逐块 memcmp: 相同 → COPY (同行尽量延伸),
+ * 不同 → UNIQUE。指令格式与 find_best_match 路径一致,
+ * 供 compress/restore 原样消费, 输出可无损恢复。
+ */
+static void imdedup_direct_diff(const dct_coeff_t *cur_dct,
+                                const dct_coeff_t *base_dct,
+                                int total_blocks,
+                                GByteArray *cmds,
+                                uint8_t *unique_bitmap,
+                                int *copy_count,
+                                int *unique_count)
+{
+    int comp_offsets[3];
+    comp_offsets[0] = 0;
+    comp_offsets[1] = cur_dct->blocks_w[0] * cur_dct->blocks_h[0];
+    comp_offsets[2] = comp_offsets[1] + cur_dct->blocks_w[1] * cur_dct->blocks_h[1];
+
+    int pos = 0;
+    while (pos < total_blocks) {
+        /* 线性 pos → 分量内偏移 */
+        int c = 0, in_comp = pos;
+        if (pos >= comp_offsets[2])      { c = 2; in_comp = pos - comp_offsets[2]; }
+        else if (pos >= comp_offsets[1]) { c = 1; in_comp = pos - comp_offsets[1]; }
+        int bw = cur_dct->blocks_w[c];
+        int col = in_comp % bw;
+
+        const int16_t *cb = &cur_dct->coeffs[c][(size_t)in_comp * 64];
+        const int16_t *bb = &base_dct->coeffs[c][(size_t)in_comp * 64];
+
+        if (memcmp(cb, bb, 64 * sizeof(int16_t)) == 0) {
+            /* COPY 运行: 同行向后延伸 */
+            int len = 1;
+            int max_run = bw - col;
+            int remaining = total_blocks - pos;
+            if (max_run > remaining) max_run = remaining;
+            for (int i = 1; i < max_run; i++) {
+                const int16_t *ccb = &cur_dct->coeffs[c][(size_t)(in_comp + i) * 64];
+                const int16_t *bbb = &base_dct->coeffs[c][(size_t)(in_comp + i) * 64];
+                if (memcmp(ccb, bbb, 64 * sizeof(int16_t)) != 0)
+                    break;
+                len++;
+            }
+            emit_copy(cmds, (uint32_t)pos, len);
+            *copy_count += len;
+            pos += len;
+        } else {
+            /* UNIQUE 运行: 收集连续不同块 (上限 65535) */
+            int run_len = 0;
+            while (pos < total_blocks && run_len < 65535) {
+                int cc = 0, ci = pos;
+                if (pos >= comp_offsets[2])      { cc = 2; ci = pos - comp_offsets[2]; }
+                else if (pos >= comp_offsets[1]) { cc = 1; ci = pos - comp_offsets[1]; }
+                const int16_t *cblk = &cur_dct->coeffs[cc][(size_t)ci * 64];
+                const int16_t *bblk = &base_dct->coeffs[cc][(size_t)ci * 64];
+                if (memcmp(cblk, bblk, 64 * sizeof(int16_t)) == 0)
+                    break;
+                unique_bitmap[pos / 8] |= (1U << (pos % 8));
+                run_len++;
+                pos++;
+            }
+            emit_unique(cmds, run_len);
+            *unique_count += run_len;
+        }
+    }
+}
+
 int diff_imdedup_process(pipe_item_t *item)
 {
     if (!item) return -1;
@@ -278,8 +383,19 @@ int diff_imdedup_process(pipe_item_t *item)
                      + cur_dct->blocks_w[1] * cur_dct->blocks_h[1]
                      + cur_dct->blocks_w[2] * cur_dct->blocks_h[2];
 
-    /* 构建 base 块哈希索引 */
-    GHashTable *base_idx = build_block_index(base_dct);
+    /* 快速路径判定: base 与 cur 块网格一致, 且存在坐标相同、值相等的特征。
+     * 说明两图块对齐且内容高度相似, 无需建块索引/搜索最佳匹配,
+     * 直接从头逐块比较生成指令即可 (大幅加速)。 */
+    int same_grid = 1;
+    for (int c = 0; c < 3; c++) {
+        if (cur_dct->blocks_w[c] != base_dct->blocks_w[c] ||
+            cur_dct->blocks_h[c] != base_dct->blocks_h[c]) {
+            same_grid = 0;
+            break;
+        }
+    }
+    int feat_coord_match = imdedup_has_same_coord_feature(item, base_item);
+    int use_direct = same_grid && feat_coord_match;
 
     /* 生成指令流和 unique_bitmap */
     GByteArray *cmds = g_byte_array_new();
@@ -289,57 +405,65 @@ int diff_imdedup_process(pipe_item_t *item)
     uint8_t *unique_bitmap = (uint8_t *)calloc(bitmap_len, 1);
     if (!unique_bitmap) {
         g_byte_array_free(cmds, TRUE);
-        g_hash_table_destroy(base_idx);
         pipe_search_put_item(base_item);
         return -1;
     }
 
-    int pos = 0;
-    uint32_t next_match_offset = 0;
-    int next_match_len = 0;
-    int has_pending_match = 0;
-    while (pos < total_blocks) {
-        uint32_t match_offset = 0;
-        int match_len = 0;
-        if (has_pending_match) {
-            match_offset = next_match_offset;
-            match_len = next_match_len;
-            has_pending_match = 0;
-        } else {
-            find_best_match(cur_dct, (uint32_t)pos, base_idx, base_dct,
-                             total_blocks, &match_offset, &match_len);
-        }
+    if (use_direct) {
+        /* 直接逐块比较: 不建索引, 不搜索最佳匹配 */
+        imdedup_direct_diff(cur_dct, base_dct, total_blocks,
+                            cmds, unique_bitmap, &copy_count, &unique_count);
+    } else {
+        /* 构建 base 块哈希索引 */
+        GHashTable *base_idx = build_block_index(base_dct);
 
-        if (match_len > 0) {
-            /* 复制指令 */
-            emit_copy(cmds, match_offset, match_len);
-            copy_count += match_len;
-            pos += match_len;
-        } else {
-            /* 原始块: 向后收集连续的非匹配块 */
-            int run_len = 0;
-            while (pos < total_blocks && run_len < 65535) {
-                uint32_t mo = 0;
-                int ml = 0;
+        int pos = 0;
+        uint32_t next_match_offset = 0;
+        int next_match_len = 0;
+        int has_pending_match = 0;
+        while (pos < total_blocks) {
+            uint32_t match_offset = 0;
+            int match_len = 0;
+            if (has_pending_match) {
+                match_offset = next_match_offset;
+                match_len = next_match_len;
+                has_pending_match = 0;
+            } else {
                 find_best_match(cur_dct, (uint32_t)pos, base_idx, base_dct,
-                                 total_blocks, &mo, &ml);
-                if (ml > 0) {
-                    next_match_offset = mo;
-                    next_match_len = ml;
-                    has_pending_match = 1;
-                    break;
-                }
-                /* 标记 unique_bitmap */
-                unique_bitmap[pos / 8] |= (1 << (pos % 8));
-                run_len++;
-                pos++;
+                                 total_blocks, &match_offset, &match_len);
             }
-            emit_unique(cmds, run_len);
-            unique_count += run_len;
-        }
-    }
 
-    g_hash_table_destroy(base_idx);
+            if (match_len > 0) {
+                /* 复制指令 */
+                emit_copy(cmds, match_offset, match_len);
+                copy_count += match_len;
+                pos += match_len;
+            } else {
+                /* 原始块: 向后收集连续的非匹配块 */
+                int run_len = 0;
+                while (pos < total_blocks && run_len < 65535) {
+                    uint32_t mo = 0;
+                    int ml = 0;
+                    find_best_match(cur_dct, (uint32_t)pos, base_idx, base_dct,
+                                     total_blocks, &mo, &ml);
+                    if (ml > 0) {
+                        next_match_offset = mo;
+                        next_match_len = ml;
+                        has_pending_match = 1;
+                        break;
+                    }
+                    /* 标记 unique_bitmap */
+                    unique_bitmap[pos / 8] |= (1 << (pos % 8));
+                    run_len++;
+                    pos++;
+                }
+                emit_unique(cmds, run_len);
+                unique_count += run_len;
+            }
+        }
+
+        g_hash_table_destroy(base_idx);
+    }
 
     /* 将指令流从 GByteArray 复制到普通缓冲区 */
     item->diff.commands_len = cmds->len;
