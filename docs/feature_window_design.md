@@ -1,6 +1,6 @@
 # Feature 窗口计算（`feature_window`）设计与优化全解析
 
-> 设计哲学：**把"每窗口全量重算子窗口和"拆成三级整数滚动，让窗口位置逐像素滑动时，子窗口和、行和、窗口总和全部 O(1) 摊销复用；再把 Compass 自适应哈希从逐格统计降为比特矩阵 + 掩码/popcount，拼装用预计算扫描表/BMI2 pext；bits 生成用相位拆分布局把 gather 换成顺序 load。** 结果：子窗口和部分从 O(N·W²) 降到 O(N)，整体吞吐从 ~1 MB/s 提升到单线程 13 MB/s / 多线程 64 MB/s（1024×1024）。
+> 设计哲学：**把"每窗口全量重算子窗口和"拆成三级整数滚动，让窗口位置逐像素滑动时，子窗口和、行和、窗口总和全部 O(1) 摊销复用；再把 Compass 自适应哈希从逐格统计降为比特矩阵 + 掩码/popcount，拼装用预计算扫描表 → SSSE3 pshufb（字节置换 + 位转置, 0 pext）；bits 生成用相位拆分布局把 gather 换成顺序 load。** 结果：子窗口和部分从 O(N·W²) 降到 O(N)，整体吞吐从 ~1 MB/s 提升到单线程 13 MB/s / 多线程 64 MB/s（1024×1024）。
 
 ---
 
@@ -40,7 +40,7 @@ flowchart TD
         B1["每窗口: n_i > avg(=M/64) → 64-bit 比特矩阵 (Np 顺序 load + 16-bit 比较)"]
         C1["选起点: 4 角 k×k 块 popcount 最多, 单次检查 k=4 (翻转对称)"]
         C2["选方向: 起点相邻两角 popcount 比较, 同 k 单次判定 (零额外计算)"]
-        C3["拼装: 起点/方向 → 扫描表 → 64-bit hash (BMI2 pext)"]
+        C3["拼装: 起点/方向 → 64-bit hash (SSSE3 pshufb 字节置换, 0 pext)"]
         B1 --> C1 --> C2 --> C3
     end
 
@@ -154,9 +154,15 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 - **判定逻辑**：找最大用比较网络（cmov），唯一性用 `eq0+eq1+eq2+eq3==1`，角索引 → `(sr,sc)` 用位算术 `(best&2)/(best&1)`——**branchless**，S3 实测 5.94s → 5.15s（约 13%）。
 - **popcount 硬件化**：4 角 k×k 块的 4 次 popcount（`__builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN])`）在 `-mpopcnt` 下编译为单条 `popcnt` 指令（吞吐 1/时钟），替代默认的软件位计数（约 10~20 条移位/掩码指令）。
   **可行性**：`popcnt` 指令自 2008 年（Nehalem/SSE4.2）起是所有 x86-64 CPU 的标配，因此 `-mpopcnt` 可全局开启、**无需运行时检测**；它只改变 `__builtin_popcountll` 的指令选择，不改变结果语义（与软件实现逐位一致）。编译器确认：`obj/feature/feature_window.o` 反汇编可见 8 条 `popcnt` 指令（4 角起点 + 方向判定展开）。
-- **拼装** `assemble_hash`：起点/方向 → 8 种扫描顺序之一。
+- **拼装** `assemble_hash`：起点/方向 → 8 种扫描顺序之一。三代实现：
   - 基准：64 次查表 `pos[i]` + 移位；
-  - **BMI2 pext**：每行预计算 64 位掩码，`_pext_u64` 一次提取该行 8 位（按位下标升序），反向行（起点在右/底侧，扫描位下标递减）查 `s_rev8` 反转字节。单测比查表快 **5.9 倍**。运行时 `__builtin_cpu_supports("bmi2")` 检测回退。
+  - **BMI2 pext**：每行预计算 64 位掩码，`_pext_u64` 一次提取该行 8 位（按位下标升序），反向行（起点在右/底侧，扫描位下标递减）查 `s_rev8` 反转字节。单测比查表快 **5.9 倍**。运行时 `__builtin_cpu_supports("bmi2")` 检测回退；
+  - **SSSE3 pshufb（当前主路径，0 pext）**——核心洞察：8 种扫描下，**输出 hash 的每个字节恰好 = 输入 bits 的某个整行（字节），只做"行重排 + 可选字节内位反转"，从不跨字节取位**：
+    - di=0（水平）：输出字节 = 某整行，直接取 bits 的字节；
+    - di=1（垂直）：输出字节 = 某整列，先 `transpose8_swar` 把列变行（3 层 SWAR delta swap 完成 8×8 位转置：位 (r*8+c)→(c*8+r)，位移 7/14/28 + 掩码 0x00AA…/0x0000CCCC…/0xF0F0F0F0，选中位与被交换位用 `x^t^(t<<k)` 一次性双向交换）；
+    - 统一实现：源 16 字节 = [bits 8 行原样 | 8 行反转版]，反转版由 `rev8_bytes` 3 层 delta swap（0x55/0x33/0x0F，只反字节内位、不跨字节）生成；一条 `_mm_shuffle_epi8` 同时完成"选行 + 反转"（索引 0-7 = 原行，8-15 = 反转行）；
+    - 8 种组合的索引只有 **4 种模式**（A 行原样 / B 行反转 / C 行逆序 / D 行逆序+反转），预编译为 `s_pshuf_idx[4][2]`（`build_pshuf_idx`，高 8 字节填 0x80 让 pshufb 清零无输出）；
+    - **0 次 pext、0 次内存查表、无分支、仅需 SSSE3（2006+ 全平台）**，规避 AMD 老 uarch 上 pext 为微码（慢数倍）的问题；S4 实测提速 ~30%。运行时 `__builtin_cpu_supports("ssse3")` 检测，回退 BMI2 pext → 查表。
 
 所有掩码（角落、方向、扫描行）都在 `feature_window_init` 预计算一次。
 
@@ -190,6 +196,7 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 | 16 | **S3 阶段内 OpenMP 并行 + 方向判定 branchless** | S3 每窗口独立，`USE_OPENMP=1` 时并行（机器核多收益近线性，实测 input-5 S3 0.074s→0.039s，结果逐位一致）；方向判定去分支（见 §3.7/§9.1） |
 | 17 | **`-mpopcnt` 硬件 POPCNT 指令**（`__builtin_popcountll` → 单条 `popcnt`） | 起点/方向 4 次 popcount 从软件位计数（~10~20 条移位/掩码指令）→ **1 条指令/次**（吞吐 1/时钟）；2008+ x86-64 全支持，零兼容风险（见 §3.7/§7） |
 | 18 | **S5 剥离为独立外部 `select` pipe**（线性变换统一） | feature 内部流水线 5→4 阶段（S1~S4 只产候选集）；window/IMDEDUP 的线性变换全部进 `select` pipe 统一处理（见 §3.8/§9.4） |
+| 19 | **SSSE3 pshufb 拼装**（字节置换 + 位转置, 0 pext） | 拼装 S4 实测 ~30% 提速；0 pext / 0 内存查表 / 无分支；仅需 SSSE3 全平台, 规避 AMD 老 uarch 慢 pext（见 §3.7） |
 
 ---
 
@@ -218,7 +225,7 @@ $$ C_{naive} = \underbrace{64}_{\text{子窗口数}} \times \underbrace{SUB^2}_{
 | R 矩阵 | ~2N 次加法 | 种子列摊销 + 横向滚动（2N） |
 | M 矩阵 | ~2N 次加法 | 种子行摊销 + 纵向滚动（2N） |
 | bits 生成 | 64N 次比较（标量）/ ~6N 指令（AVX512 相位版） | 8 次 16B load + 2 次 16-bit 比较/窗口 |
-| compass | ~25N 指令 | 起点/方向 popcount + pext 拼装 |
+| compass | ~20N 指令 | 起点/方向 popcount + pshufb 拼装（0 pext） |
 | **合计** | **~100N（标量）/ ~40N（SIMD）** | |
 
 **关键洞察：三层滚动下，子窗口和部分（N/R/M）与 W 完全无关**——无论窗口多大，都只要 O(N) 次滚动。只有 bits（64 次比较，固定 8×8 网格）和 compass（固定位运算）是每窗口常数，且**不随 W 增长**。
@@ -254,7 +261,7 @@ compress         22.657     25.4%     103220
 write             1.384      1.6%     103220
 ```
 
-当前瓶颈：**S4（拼装 hash，~95% 子阶段占比）**——流水线稳态吞吐 = 1/最慢阶段，S4 已卡住整条流水线（feature 墙钟 ≈ S4）。S2（bits）经相位拆分优化后已不是主要瓶颈；select 为独立单线程阶段（60.8s 纯 CPU），其开销正比于候选集规模（对比：IMDEDUP 候选为 DCT 块级、select 仅 1.14s；Compass 为像素级、select 达 60.8s）。
+当前瓶颈：**S4（拼装 hash，~95% 子阶段占比）**——流水线稳态吞吐 = 1/最慢阶段，S4 已卡住整条流水线（feature 墙钟 ≈ S4）。上表为 **pshufb 优化前**数据；经 §3.7 的 SSSE3 pshufb 拼装（0 pext）后，S4 实测提速 ~30%，拼装从"8 次 pext + 掩码 load + 反转查表 + 分支"降为"1 条 pshufb + 位运算"。S2（bits）经相位拆分优化后已不是主要瓶颈；select 为独立单线程阶段（60.8s 纯 CPU），其开销正比于候选集规模（对比：IMDEDUP 候选为 DCT 块级、select 仅 1.14s；Compass 为像素级、select 达 60.8s）。
 
 ---
 
@@ -265,7 +272,7 @@ write             1.384      1.6%     103220
 | CFLAGS 优化级 | `-O3` | 全局优化等级（Makefile CFLAGS） |
 | `-mpopcnt` | 开 | 全局 CFLAGS 附加；`__builtin_popcountll` 编译为单条 `popcnt` 指令（SSE4.2/POPCNT，2008+ CPU 标配，无需运行时检测） |
 | `USE_OPENMP` | 1 | `-fopenmp`，第 4 层按窗口列并行 |
-| `USE_SIMD` | 1 | `-DFEATURE_SIMD=1`，编译 AVX512 `window_bits`（相位版）+ BMI2 pext 拼装（运行时检测 CPU，不支持回退） |
+| `USE_SIMD` | 1 | `-DFEATURE_SIMD=1`，编译 AVX512 `window_bits`（相位版）+ SSSE3 pshufb 拼装 + BMI2 pext 回退（运行时检测 CPU，不支持逐级回退） |
 | `FEATURE_WIN_SIZE` | 64 | 窗口边长（须为 8 的倍数） |
 | `QUANT_DIV` | 2 | 量化除数 |
 
@@ -273,9 +280,9 @@ write             1.384      1.6%     103220
 
 ## 8. 已知限制
 
-1. **流水线瓶颈在 feature 内部 S4（拼装 hash）**：每窗口 k=4 角块起点 4 次 popcount + 判定（单次检查）；方向已并入（零额外 popcount）。位运算已是硬件最优——`-mpopcnt` 下 `__builtin_popcountll` 为单条 `popcnt` 指令（1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测明显提速且结果逐位一致。线性变换选择已剥离为独立 `select` pipe（单线程），其耗时正比于候选集规模（像素级候选，如 compass 60.8s/103220 图），后续可考虑 SIMD 多路变换或候选预筛。
+1. **流水线瓶颈在 feature 内部 S4（拼装 hash）**：每窗口 k=4 角块起点 4 次 popcount + 判定（单次检查）；方向已并入（零额外 popcount）。拼装已用 SSSE3 pshufb（0 pext, 实测 ~30% 提速），`-mpopcnt` 下 `__builtin_popcountll` 为单条 `popcnt` 指令（1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测明显提速且结果逐位一致。线性变换选择已剥离为独立 `select` pipe（单线程），其耗时正比于候选集规模（像素级候选，如 compass 60.8s/103220 图），后续可考虑 SIMD 多路变换或候选预筛。
 2. **并列放弃**：起点或方向全程并列的窗口被放弃（hash=0）。这是"可靠性优先"的设计取舍——放弃不可靠窗口后变换不变性 0% 失败，且真实数据匹配质量略升。
-3. **AVX512/BMI2 依赖运行时检测**：`FEATURE_SIMD=1` 编译的二进制在无这些指令集的 CPU 上自动回退，但代码体积略增。
+3. **AVX512/BMI2/SSSE3 依赖运行时检测**：`FEATURE_SIMD=1` 编译的二进制在无这些指令集的 CPU 上自动回退（pshufb → pext → 查表），但代码体积略增。SSSE3 自 2006 年（Core 2 起）是 x86-64 标配，检测几乎恒真，仅作防御。
 4. **M 全矩阵内存**：`scan_w×scan_h×4` 字节（1024² 图约 3.7 MB），超大图（8K）约 264 MB；Np 额外 ≈ N（2 MB/1024²），可接受。
 5. **bits/compass 仍是每窗口常数级**：无法像子窗口和那样摊销到 O(1) 以下，是大图上的下一优化点。
 6. **指令集优化与可移植性审计**：全项目（image_dedup / pxdedup / recompress / iqa）存在移植性风险的指令集使用点如下，**仅两处需要运行时检测**：
@@ -283,12 +290,13 @@ write             1.384      1.6%     103220
    | 位置 | 指令集 | intrinsic / 指令 | 运行时检测 | 回退 | 风险 |
    |---|---|---|---|---|---|
    | `feature_window.c` `window_bits_phase_avx512` | AVX512F+BW | `_mm512_inserti32x4` / `_mm512_cmp_epu16_mask` | `__builtin_cpu_supports("avx512bw")` | 标量 `window_bits_phase_scalar` | 有（已隔离） |
+   | `feature_window.c` `assemble_hash_pshufb` | SSSE3 | `_mm_shuffle_epi8` | `__builtin_cpu_supports("ssse3")` | BMI2 pext → 查表 | 无（2006+ 全平台, 仅防御） |
    | `feature_window.c` `assemble_hash_pext` | BMI2 | `_pext_u64` | `__builtin_cpu_supports("bmi2")` | 查表拼装 | 有（已隔离） |
    | `feature_window.c` L364 `__builtin_popcountll`（`-mpopcnt`→`popcnt`） | POPCNT（SSE4.2） | `popcnt` 指令 | **无**（2008+ x86-64 标配，风险可忽略） | — | 极低 |
    | `feature_window.c` L637-644 `_mm_loadu_si128` | SSE2 | 顺序 16B load | — | — | 无（x86-64 基线） |
    | pxdedup / recompress / iqa | — | 无任何 intrinsic / CPU 检测 | — | — | 无 |
 
-   **隔离机制**：AVX512/BMI2 两函数均用 `__attribute__((target(...)))` **函数级**编译，因此无需全局 `-mavx512f/-mbmi2`，二进制主体为 x86-64 基线指令；分派集中在 `feature_window_init()`（`__builtin_cpu_supports`），不支持时自动回退标量、结果逐位一致、不会非法指令崩溃（SIGILL）。
+   **隔离机制**：AVX512/BMI2/SSSE3 三个函数均用 `__attribute__((target(...)))` **函数级**编译，因此无需全局 `-mavx512f/-mbmi2/-mssse3`，二进制主体为 x86-64 基线指令；分派集中在 `feature_window_init()`（`__builtin_cpu_supports`），不支持时自动回退、结果逐位一致、不会非法指令崩溃（SIGILL）。
 
 ---
 
@@ -302,7 +310,7 @@ write             1.384      1.6%     103220
 S1: R'→N→R→M 矩阵构建 (输出 N, Np, M)
 S2: bits 组合
 S3: 选起点 + 选方向 (单次检查 k=4, 方向零额外计算; USE_OPENMP=1 时 OpenMP 并行)
-S4: 拼装 hash (输出 candidates)
+S4: 拼装 hash (SSSE3 pshufb, 0 pext; 输出 candidates)
     ↓ 转移给 pipe_item_t (fp_work_finish: candidates 挂 item, 释放其余中间数据)
 select pipe: 线性变换选择 (消费 item->candidates, 统一处理 window/IMDEDUP)
 ```

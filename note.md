@@ -91,7 +91,7 @@ png数据集存在冗余source图
 
 __builtin_popcountll(bits & s_corner_mask[co][COMPASS_CHECK_K - COMPASS_K_MIN]);这个查表现在是冗余的，现在可以写死，都不用循环，就直接四个语句
 
-assemble_hash_pext是不是可以不查表，而是直接把4x2=8种情况全部铺开
+<!-- assemble_hash_pext是不是可以不查表，而是直接把4x2=8种情况全部铺开 -->
 
 <!-- imdedup可以把dchash用上 -->
 

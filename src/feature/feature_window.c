@@ -299,6 +299,74 @@ static uint64_t assemble_hash_pext(uint64_t bits, int ci, int di)
     }
     return h;
 }
+
+/* ============================================================
+ *  pshufb 位转置拼装 (0 pext, 仅需 SSSE3)
+ *
+ *  观察: 8 种 (ci,di) 扫描下, 输出 h 的每个字节 = 输入 bits 的
+ *  某个字节 (整行), 只做行重排 + 可选字节内位反转:
+ *    - di=0 (水平): 输出字节 = 某整行, 直接取 bits 的字节;
+ *    - di=1 (垂直): 输出字节 = 某整列, 先 8×8 位转置再取字节。
+ *  统一实现: 源 16 字节 = [bits 低 8 字节 (8 行原样) | 8 行反转版本],
+ *  一条 pshufb 完成"选行 + 反转"。SSSE3 全平台可用, 不依赖 BMI2,
+ *  避开 pext 的吞吐/延迟 (AMD 老 uarch 上 pext 为微码, 慢数倍)。
+ *  8 种组合的索引模式由扫描规则推导, 测试程序与逐位基准验证一致。
+ * ============================================================ */
+
+/* 8×8 位矩阵转置 (SWAR): 位 (r*8+c) → (c*8+r) */
+static inline uint64_t transpose8_swar(uint64_t x)
+{
+    uint64_t t;
+    t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAULL; x = x ^ t ^ (t << 7);
+    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCULL; x = x ^ t ^ (t << 14);
+    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ULL; x = x ^ t ^ (t << 28);
+    return x;
+}
+
+/* 每字节内位反转 (字节顺序不变), 3 层 delta swap */
+static inline uint64_t rev8_bytes(uint64_t x)
+{
+    x = ((x & 0x5555555555555555ULL) << 1) | ((x >> 1) & 0x5555555555555555ULL);
+    x = ((x & 0x3333333333333333ULL) << 2) | ((x >> 2) & 0x3333333333333333ULL);
+    x = ((x & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+    return x;
+}
+
+/* pshufb 索引表 [ci][di]: 16 字节, 低 8 字节 = 输出字节 i 的源字节
+ * 下标 (0-7 取原行, 8-15 取反转行), 高 8 字节填 0x80 (pshufb 清零)。
+ * 8 种组合只有 4 种索引模式:
+ *   ci=0: di0/1 均 A;  ci=1: di0=B, di1=C;  ci=2: di0=C, di1=B;  ci=3: 均 D */
+static __m128i s_pshuf_idx[4][2];
+
+static void build_pshuf_idx(void)
+{
+    static const uint8_t s_pat[4][8] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7 },        /* A: 行序原样        */
+        { 8, 9,10,11,12,13,14,15 },        /* B: 行序每行反转    */
+        { 7, 6, 5, 4, 3, 2, 1, 0 },        /* C: 行逆序原样      */
+        {15,14,13,12,11,10, 9, 8 },        /* D: 行逆序每行反转  */
+    };
+    static const int s_map[4][2] = { {0,0}, {1,2}, {2,1}, {3,3} };
+    for (int ci = 0; ci < 4; ci++) {
+        for (int di = 0; di < 2; di++) {
+            uint8_t b[16];
+            const uint8_t *p = s_pat[s_map[ci][di]];
+            for (int i = 0; i < 8; i++) b[i] = p[i];
+            for (int i = 8; i < 16; i++) b[i] = 0x80;
+            s_pshuf_idx[ci][di] = _mm_loadu_si128((const __m128i *)b);
+        }
+    }
+}
+
+__attribute__((target("ssse3")))
+static uint64_t assemble_hash_pshufb(uint64_t bits, int ci, int di)
+{
+    uint64_t b = (di == 1) ? transpose8_swar(bits) : bits;   /* 垂直先转置 */
+    uint64_t rb = rev8_bytes(b);                             /* 行反转版   */
+    __m128i src = _mm_set_epi64x((long long)rb, (long long)b);
+    __m128i out = _mm_shuffle_epi8(src, s_pshuf_idx[ci][di]);
+    return (uint64_t)_mm_cvtsi128_si64(out);
+}
 #endif
 
 /* ============================================================
@@ -558,11 +626,17 @@ int feature_window_init(void)
     } else {
         DPRINTF("[feature] SIMD: CPU 不支持 AVX512BW, 回退标量\n");
     }
-    if (__builtin_cpu_supports("bmi2")) {
+    /* hash 拼装: pshufb 版 (0 pext, 全平台 SSSE3) 优先;
+     * 其次 BMI2 pext 版 (Intel 快, 保留作对比/回退); 否则查表。 */
+    if (__builtin_cpu_supports("ssse3")) {
+        build_pshuf_idx();
+        g_assemble = assemble_hash_pshufb;
+        DPRINTF("[feature] SIMD: 启用 SSSE3 pshufb hash 拼装 (0 pext)\n");
+    } else if (__builtin_cpu_supports("bmi2")) {
         g_assemble = assemble_hash_pext;
-        DPRINTF("[feature] SIMD: 启用 BMI2 hash 拼装\n");
+        DPRINTF("[feature] SIMD: 启用 BMI2 hash 拼装 (回退)\n");
     } else {
-        DPRINTF("[feature] SIMD: CPU 不支持 BMI2, 回退查表拼装\n");
+        DPRINTF("[feature] SIMD: CPU 不支持 SSSE3/BMI2, 回退查表拼装\n");
     }
 #endif
     DPRINTF("[feature] 初始化完成 (方法: compass_ahash, 窗口=%dx%d, SUB_WIN=%d, QUANT_DIV=%d)\n",
