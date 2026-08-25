@@ -138,6 +138,22 @@ int jpeg_read_dct_coefficients(struct jpeg_decompress_struct *cinfo,
                                 dct_coeff_t **dct_out);
 
 /**
+ * jpeg_decode_pixels_from_dct_coeffs - 从 dct_coeff_t 缓冲重建不上采样 YCbCr 平面
+ *
+ * 供"像素解码"独立 pipe 使用: 熵解码已在上游 (DCT 解码 pipe) 完成,
+ * 系数以 dct_coeff_t 传递; 本函数用 jpeg_head 重建 cinfo (须已调用
+ * jpeg_read_header) 后逐块逆量化+IDCT, 结果与融合版逐位一致。
+ *
+ * @cinfo:      JPEG 解码器 (jpeg_create_decompress + jpeg_read_header 后)
+ * @dct:        DCT 系数 (jpeg_read_coefficients 产物)
+ * @image_out:  [输出] YCbCr 像素 (需用 image_destroy 释放)
+ * 返回:        0 成功, -1 失败
+ */
+int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                       const dct_coeff_t *dct,
+                                       image_t **image_out);
+
+/**
  * jpeg_decode_dct_from_mem - 从内存 JPEG 数据解码 DCT 系数
  *
  * @data:       JPEG 数据指针

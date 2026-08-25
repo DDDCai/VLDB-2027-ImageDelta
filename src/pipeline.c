@@ -203,23 +203,24 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     pl->output_dir = output_dir;
     g_pipeline_output_dir = output_dir;
 
-    /* 注册管道阶段 */
+    /* 注册管道阶段 (decode 拆为 dct_decode + pixel_decode 两 pipe) */
     static pipe_stage_t stages[] = {
-        { "read",     pipe_read_process,     NULL },
-        { "decode",   pipe_decode_process,   NULL },
-        { "feature",  pipe_feature_process,  NULL },   /* thread_func 按方法设置 ↓ */
-        { "select",   pipe_select_process,   NULL },   /* 统一线性变换选择 */
-        { "search",   pipe_search_process,   NULL },
-        { "diff",     pipe_diff_process,     NULL },
-        { "compress", pipe_compress_process, NULL },
-        { "write",    write_stage_wrapper,   NULL },
+        { "read",          pipe_read_process,          NULL },
+        { "dct_decode",    pipe_decode_dct_process,    NULL },   /* 熵解码 → DCT 系数 */
+        { "pixel_decode",  pipe_decode_pixel_process,  NULL },   /* DCT 系数 → 像素 (不需要时空走) */
+        { "feature",       pipe_feature_process,       NULL },   /* thread_func 按方法设置 ↓ */
+        { "select",        pipe_select_process,        NULL },   /* 统一线性变换选择 */
+        { "search",        pipe_search_process,        NULL },
+        { "diff",          pipe_diff_process,          NULL },
+        { "compress",      pipe_compress_process,      NULL },
+        { "write",         write_stage_wrapper,        NULL },
     };
     /* feature 阶段: 图像级像素流水线 (fp_feature_stage_thread) 硬编码 window 计算
      * 且不调用 feat_process, 故仅当当前方法的 feat_init 就是 feature_window_init
      * (且需要像素解码以保证 image 存在) 时才启用; 其他方法 (如 IMDEDUP 的
      * feature_imdedup_init) 走默认线程, 由 pipe_feature_process 按方法注册表分派。 */
     const method_desc_t *cur = method_get_current();
-    stages[2].thread_func = (cur && cur->need_pixel_decode
+    stages[3].thread_func = (cur && cur->need_pixel_decode
                              && cur->feat_init == feature_window_init)
                             ? fp_feature_stage_thread : NULL;
     int count = sizeof(stages) / sizeof(stages[0]);

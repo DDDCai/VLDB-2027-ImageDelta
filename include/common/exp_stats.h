@@ -16,7 +16,7 @@ typedef struct {
     uint32_t    item_count; /* 处理的 item 数 */
 } exp_pipe_timing_t;
 
-#define EXP_PIPE_COUNT  8   /* read/decode/feature/select/search/diff/compress/write */
+#define EXP_PIPE_COUNT  9   /* read/dct_decode/pixel_decode/feature/select/search/diff/compress/write */
 #define EXP_SUBPIPE_COUNT 5 /* feature 图像级流水线子阶段 S1~S5 (线性变换选择已剥离为独立 select pipe) */
 
 /* 实验统计主结构 */

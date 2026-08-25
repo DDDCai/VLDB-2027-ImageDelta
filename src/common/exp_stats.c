@@ -90,7 +90,8 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
 
     /* 初始化 pipe 计时 */
     static const char *pipe_names[EXP_PIPE_COUNT] = {
-        "read", "decode", "feature", "select", "search", "diff", "compress", "write"
+        "read", "dct_decode", "pixel_decode", "feature", "select",
+        "search", "diff", "compress", "write"
     };
     for (int i = 0; i < EXP_PIPE_COUNT; i++) {
         g_exp_stats.pipe_timing[i].name = pipe_names[i];

@@ -333,8 +333,9 @@ int pipe_read_process(pipe_item_t *item);
 int pipe_read_init(const char *input_dir);
 void pipe_read_cleanup(void);
 
-/* Pipe 2: decode */
-int pipe_decode_process(pipe_item_t *item);
+/* Pipe 2/3: decode (拆为 dct_decode + pixel_decode 两 pipe) */
+int pipe_decode_dct_process(pipe_item_t *item);
+int pipe_decode_pixel_process(pipe_item_t *item);
 int pipe_decode_init(void);
 void pipe_decode_cleanup(void);
 
