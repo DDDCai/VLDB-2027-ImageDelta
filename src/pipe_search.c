@@ -33,6 +33,23 @@ static GMutex      g_db_mutex;
 static gint64  g_item_table_memory = 0;   /* g_item_table 中 item 占用内存总量 */
 static gint64  g_access_counter    = 0;   /* 单调递增访问计数器 */
 
+/* ---- 常驻特征副本 (不随 item 逐出) ----
+ *
+ * g_feat_tables 索引 (feature → GList<filepath>) 从不逐出, 但 diff 阶段的
+ * 偏移/变换检测 (detect_crop_offset / compass_detect_transform) 读的是
+ * base item 结构体上的 features/feat_x/feat_y 字段副本——该副本随 item
+ * 被 LRU 逐出销毁而丢失, 而 reload_item_from_file 只恢复像素/DCT/JPEG头,
+ * 不恢复特征字段 (calloc 全零) → 检测时特征全零与 cur 不匹配 → 误按 base
+ * 保留。此处保存与 g_feat_tables 同生命周期、同样永不逐出的副本,
+ * reload 时查表恢复, 保证 70GB/200GB 等不同内存上限下结果一致。 */
+typedef struct {
+    feature_t features[NUM_FEATURES];
+    int16_t   feat_x[NUM_FEATURES];
+    int16_t   feat_y[NUM_FEATURES];
+} item_feature_record_t;
+
+static GHashTable *g_feat_records;   /* filepath → item_feature_record_t* (常驻) */
+
 /**
  * glist_destroy - GList* 的 GDestroyNotify 包装, 释放链表及其所有节点数据
  */
@@ -255,6 +272,22 @@ static pipe_item_t *reload_item_from_file(const char *filepath)
     item->raw_data = NULL;
     item->raw_size = 0;
 
+    /* 6. 恢复特征副本 (查常驻 g_feat_records, 与 g_feat_tables 同生命周期、
+     * 永不逐出)。diff 的偏移/变换检测依赖 base item 上的特征字段,
+     * 不恢复则 calloc 全零 → 检测失败 → 误按 base 保留。 */
+    g_mutex_lock(&g_db_mutex);
+    {
+        item_feature_record_t *rec = g_hash_table_lookup(g_feat_records, filepath);
+        if (rec) {
+            memcpy(item->features, rec->features, sizeof(item->features));
+            memcpy(item->feat_x,   rec->feat_x,   sizeof(item->feat_x));
+            memcpy(item->feat_y,   rec->feat_y,   sizeof(item->feat_y));
+        } else {
+            fprintf(stderr, "[pipe_search] 重新加载: 特征副本缺失: %s\n", filepath);
+        }
+    }
+    g_mutex_unlock(&g_db_mutex);
+
     DPRINTF("[pipe_search] 已从文件重新加载: %s\n", filepath);
     return item;
 }
@@ -286,7 +319,14 @@ int pipe_search_init(void)
         item_table_value_destroy         /* value destroy: 带引用计数的销毁 */
     );
 
-    if (!g_feat_tables[0] || !g_item_table) {
+    g_feat_records = g_hash_table_new_full(
+        g_str_hash,
+        g_str_equal,
+        g_free,                          /* key destroy: g_strdup 的 filepath */
+        g_free                           /* value destroy: item_feature_record_t* */
+    );
+
+    if (!g_feat_tables[0] || !g_item_table || !g_feat_records) {
         fprintf(stderr, "[pipe_search] GHashTable 创建失败\n");
         return -1;
     }
@@ -454,6 +494,13 @@ int pipe_search_process(pipe_item_t *item)
         insert_feature(g_feat_tables[i], &item->features[i], item->filepath);
     }
 
+    /* 保存特征副本 (常驻, 永不逐出): reload 恢复 item 特征字段用 */
+    item_feature_record_t *rec = g_new(item_feature_record_t, 1);
+    memcpy(rec->features, item->features, sizeof(rec->features));
+    memcpy(rec->feat_x,   item->feat_x,   sizeof(rec->feat_x));
+    memcpy(rec->feat_y,   item->feat_y,   sizeof(rec->feat_y));
+    g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
+
     /* 将当前 item 存入 g_item_table (保留 image 供后续 diff 使用) */
     item->ref_count = 2;  /* 1 = g_item_table 持有, 1 = pipeline 持有 (write 阶段释放) */
     item->last_access = ++g_access_counter;
@@ -537,6 +584,11 @@ void pipe_search_cleanup(void)
     if (g_item_table) {
         g_hash_table_destroy(g_item_table);
         g_item_table = NULL;
+    }
+
+    if (g_feat_records) {
+        g_hash_table_destroy(g_feat_records);
+        g_feat_records = NULL;
     }
 
     g_mutex_clear(&g_db_mutex);
