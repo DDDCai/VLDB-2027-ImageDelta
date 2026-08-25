@@ -98,7 +98,7 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
 
     /* 初始化 feature 子阶段计时 */
     static const char *subpipe_names[EXP_SUBPIPE_COUNT] = {
-        "S1 矩阵构建", "S2 bits组合", "S3 选起点+方向", "S4 拼装hash"
+        "S1 矩阵构建", "S2 bits组合", "S3 4角popcount", "S4 选起点+方向", "S5 拼装hash"
     };
     for (int i = 0; i < EXP_SUBPIPE_COUNT; i++) {
         g_exp_stats.sub_pipe_timing[i].name = subpipe_names[i];

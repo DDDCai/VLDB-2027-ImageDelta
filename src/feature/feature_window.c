@@ -26,6 +26,8 @@
  *
  * 执行模型: 仅保留图像级 5 阶段软件流水线 (fp_*) 与常驻流水线
  * (fp_feature_stage_thread), 单线程同步路径已移除。
+ * 内部 5 阶段: S1 矩阵 → S2 bits → S3 4角popcount → S4 选起点+方向
+ * → S5 拼装 hash; 线性变换选择在外部 select pipe。
  */
 #include "feature_common.h"
 #include <stdint.h>
@@ -52,7 +54,7 @@
  * 映射 (TL↔TR、BL↔BR), 满足翻转不变性; 早期"顺时针边"方案因镜像后
  * 顺时针变逆时针、不在任何角的边集合内而破坏不变性, 已弃用。
  * 选方向 = 起点相邻两角的 4×4 块 popcount 比较 (选起点同 k 已算好,
- * 零额外 popcount), 见 compass_pick_start_dir_bits。 */
+ * 零额外 popcount), 见流水线 S3 (4 角 popcount) + S4 (选起点/方向)。 */
 #define COMPASS_CHECK_K 4   /* 固定: 起点/方向单次检查的角块边长 (4×4=16 格) */
 
 _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍数");
@@ -83,8 +85,8 @@ _Static_assert(FEATURE_WIN_SIZE % 8 == 0, "FEATURE_WIN_SIZE 必须是 8 的倍�
  *   TL(0): 水平→TR(1), 垂直→BL(2);   TR(1): 水平→TL(0), 垂直→BR(3);
  *   BL(2): 水平→BR(3), 垂直→TL(0);   BR(3): 水平→BL(2), 垂直→TR(1)。
  * 方向 = 比较两相邻角的 k×k 块 popcount, 该值在选起点时已算好
- * (compass_pick_start_dir_bits 单次检查 k=COMPASS_CHECK_K 下), 方向
- * 判定零额外 popcount。角块在翻转 (水平/垂直) 下互相映射, 方向分类
+ * (流水线 S3 单次检查 k=COMPASS_CHECK_K 下), 方向判定零额外 popcount。
+ * 角块在翻转 (水平/垂直) 下互相映射, 方向分类
  * (水平/垂直) 镜像不变, 与选起点同源同构, 保持变换不变性。 */
 static const int s_dir_adj[4][2] = {
     {1, 2},  /* TL */
@@ -181,43 +183,11 @@ static inline int pick_start_dir_from_ones(const int ones[4], int *out_ci, int *
     return (oh != ov);            /* 0=方向并列: 放弃 */
 }
 
-/**
- * compass_pick_start_dir_bits - 合并选起点 + 选方向 (单次检查, k=4 固定)
- *
- * 选起点: 4 个角落 4×4 方块比特 1 最多者 (掩码见 CORNER_MASK_LO/HI:
- * TL/TR/BL/BR 各取 4×4 块, 翻转下角块互相映射, 满足翻转不变性)。
- * 注: 原版选"最少" (最暗角), 现改为选"最多" (最亮角), 方向判据
- * 也一并改为选"更多者" (走向相邻两角中比特 1 更多的方向)。
- *
- * 单次检查: 只在 k=4 判定一次——4 角块 popcount 一次算完 (4 次
- * popcount), 起点 (最多者) 与方向 (相邻两角更多者) 基于同一批值,
- * 方向零额外 popcount。并列 (起点 4 角或方向两角分不出大小) 直接
- * 放弃 (hash=0), 不做多尺度递增/递减。
- *
- * 4 角掩码只用 32 位 and 立即数 (无内存访问): TL/TR 只涉及低 32 位、
- * BL/BR 只涉及高 32 位, 详见 CORNER_MASK_LO/HI 注释。
- *
- * 角块判据与原"行/列边"判据的对称性等价: 翻转下角块映射封闭、方向
- * 分类 (水平/垂直) 镜像不变; 旋转 90° 下角块循环映射且水平↔垂直互换,
- * 与拼装组合保持变换不变性。
- *
- * @out_ci: 起点角索引 (0=TL,1=TR,2=BL,3=BR)
- * @out_di: 第一行方向 (0=水平, 1=垂直)
- */
-static int compass_pick_start_dir_bits(uint64_t bits, int *out_ci, int *out_di)
-{
-    /* 4 角 4×4 块 popcount: 低 32 位取 TL/TR, 高 32 位取 BL/BR,
-     * 32 位 and 立即数 (and eax, imm32), 零内存访问。 */
-    uint32_t lo = (uint32_t)bits;
-    uint32_t hi = (uint32_t)(bits >> 32);
-    int ones[4];
-    ones[0] = __builtin_popcountll(lo & CORNER_MASK_LO); /* TL */
-    ones[1] = __builtin_popcountll(lo & CORNER_MASK_HI); /* TR */
-    ones[2] = __builtin_popcountll(hi & CORNER_MASK_LO); /* BL */
-    ones[3] = __builtin_popcountll(hi & CORNER_MASK_HI); /* BR */
-
-    return pick_start_dir_from_ones(ones, out_ci, out_di);
-}
+/* 原"合并选起点+方向" (compass_pick_start_dir_bits) 已拆为流水线 S3
+ * (4 角 popcount) + S4 (pick_start_dir_from_ones), 语义不变: 单次检查
+ * k=4, 4 角 popcount 一次算完, 起点取最多者、方向取相邻两角更多者,
+ * 并列放弃 (hash=0)。选"最多"而非"最少"、翻转/旋转不变性的论证见
+ * 文件头与 CORNER_MASK_LO/HI 注释。 */
 
 /**
  * assemble_hash_scan - 64 位查表拼装 (基准版, 无条件可用)
@@ -613,9 +583,14 @@ void feature_window_cleanup(void)
  *
  *     S1: R'→N→R→M 矩阵构建   (输出 N, M)
  *     S2: bits 组合            (输出 bits 矩阵)
- *     S3: 选起点+方向          (输出 start/dir 表, 方向复用起点 popcount)
- *     S4: 拼装 hash            (输出 candidates)
- *     S5: 线性变换选择         (输出 8 特征, 释放中间数据)
+ *     S3: 4 角 popcount        (输出 ones 表: 每窗口 TL/TR/BL/BR)
+ *     S4: 选起点+方向          (输出 start/dir 表, 复用 S3 的 popcount)
+ *     S5: 拼装 hash            (输出 candidates)
+ *     S6: 线性变换选择         (外部 select pipe, 输出 8 特征)
+ *
+ *  S3/S4 由原单阶段 S3 (选起点+方向) 拆分而来: 实测 (103220 真实图)
+ *  popcount:pick ≈ 32:68, 拆分后原 S3 74.7s 降为 max(S3 23.3, S4 49.7),
+ *  feature 内部新瓶颈为 S5 (59.6s)。
  *
  *  队列为有界 (背压), FIFO 天然保序; SENTINEL 哨兵传播结束。
  *  阶段内部暂为单线程 (用户可选后续加 OpenMP)。
@@ -707,17 +682,18 @@ typedef struct {
     int scan_w, scan_h;
     int width_N, rows_N;
 
-    /* S1: N/Np/M;  S2: bits;  S3: start+dir;  S4: candidates */
+    /* S1: N/Np/M;  S2: bits;  S3: ones;  S4: start+dir;  S5: candidates */
     uint16_t *N;        /* 原布局, 供 R/M 构建 */
     uint16_t *Np;       /* 相位拆分布局, 供 bits 顺序 load */
     int       phase_w;
     int32_t  *M;
     uint64_t *bits;
+    int32_t  *ones;     /* S3: 每窗口 4 角 popcount (TL/TR/BL/BR), S4 读后释放 */
     int8_t   *start;    /* 角索引 0-3, -1=放弃 */
     int8_t   *dir;      /* 0=水平, 1=垂直, -1=放弃 */
     uint64_t *candidates;
 
-    /* S5: 输出 */
+    /* S6: 输出 (外部 select) */
     feature_t features[NUM_FEATURES];
     int16_t feat_x[NUM_FEATURES];
     int16_t feat_y[NUM_FEATURES];
@@ -787,13 +763,34 @@ static void fp_s2_bits(fp_work_t *w)
     }
 }
 
-/* S3: 选起点 + 选方向 (逐窗口; 方向复用起点已算的 4 角 popcount,
- * 零额外 popcount) */
-/* S3: 选起点 + 选方向 (逐窗口; 方向复用起点已算的 4 角 popcount,
- * 零额外 popcount)。每窗口完全独立, USE_OPENMP=1 时 OpenMP 并行
- * (S3 是流水线瓶颈, 机器核多时收益近线性; 同步路径已有外层 OpenMP,
- * 此处仅流水线内部并行)。 */
-static void fp_s3_start_dir(fp_work_t *w)
+/* S3: 4 角 popcount (逐窗口) —— 由原 S3 (选起点+方向) 拆分而来
+ * 每窗口 4 次 popcnt (32 位 and 立即数, 零内存访问), 结果写 ones 表:
+ *   ones[4i+0..3] = TL/TR/BL/BR 的 4×4 块比特 1 数。
+ * S4 选起点与选方向都只读这批值 (方向零额外 popcount)。
+ * 实测拆分比例 popcount:pick ≈ 32:68 (103220 真实图), 见文件头注释。 */
+static void fp_s3_popcount(fp_work_t *w)
+{
+    size_t n = (size_t)w->scan_w * w->scan_h;
+    w->ones = (int32_t *)malloc(n * 4 * sizeof(int32_t));
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (size_t i = 0; i < n; i++) {
+        uint64_t bits = w->bits[i];
+        uint32_t lo = (uint32_t)bits;
+        uint32_t hi = (uint32_t)(bits >> 32);
+        int32_t *o = w->ones + 4 * i;
+        o[0] = __builtin_popcountll(lo & CORNER_MASK_LO); /* TL */
+        o[1] = __builtin_popcountll(lo & CORNER_MASK_HI); /* TR */
+        o[2] = __builtin_popcountll(hi & CORNER_MASK_LO); /* BL */
+        o[3] = __builtin_popcountll(hi & CORNER_MASK_HI); /* BR */
+    }
+}
+
+/* S4: 选起点 + 选方向 (逐窗口, 纯判定, 零 popcount)
+ * 读 S3 的 ones 表 (起点 = 4 角最多者; 方向 = 起点相邻两角更多者),
+ * 并列放弃 (hash=0)。用后释放 ones (只读方, 减轻在途内存)。 */
+static void fp_s4_pick(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
     w->start = (int8_t *)malloc(n);
@@ -803,7 +800,7 @@ static void fp_s3_start_dir(fp_work_t *w)
 #endif
     for (size_t i = 0; i < n; i++) {
         int ci, di;
-        if (compass_pick_start_dir_bits(w->bits[i], &ci, &di)) {
+        if (pick_start_dir_from_ones(w->ones + 4 * i, &ci, &di)) {
             w->start[i] = (int8_t)ci;
             w->dir[i]   = (int8_t)di;
         } else {
@@ -811,10 +808,12 @@ static void fp_s3_start_dir(fp_work_t *w)
             w->dir[i]   = -1;
         }
     }
+    free(w->ones);
+    w->ones = NULL;
 }
 
-/* S4: 拼装 hash (逐窗口) */
-static void fp_s4_assemble(fp_work_t *w)
+/* S5: 拼装 hash (逐窗口, 原 S4 顺延) */
+static void fp_s5_assemble(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
     w->candidates = (uint64_t *)malloc(n * 8);
@@ -828,7 +827,7 @@ static void fp_s4_assemble(fp_work_t *w)
 }
 
 /* 中间数据释放 + candidates 所有权转移:
- * 内部流水线结束 (S4) 后, 把 candidates 转移给 item (由外部 select
+ * 内部流水线结束 (S5) 后, 把 candidates 转移给 item (由外部 select
  * pipe 统一做线性变换选择), 并释放其余中间数据。 */
 static void fp_work_finish(fp_work_t *w)
 {
@@ -845,20 +844,22 @@ static void fp_work_finish(fp_work_t *w)
     free(w->Np);
     free(w->M);
     free(w->bits);
+    free(w->ones);                     /* S4 已释放, 此处仅兜底 (free(NULL) 安全) */
     free(w->start);
     free(w->dir);
     w->N = NULL;
     w->Np = NULL;
     w->M = NULL;
     w->bits = NULL;
+    w->ones = NULL;
     w->start = NULL;
     w->dir = NULL;
 }
 
-/* 图像级 4 阶段流水线子阶段计时 (无条件启用):
+/* 图像级 5 阶段流水线子阶段计时 (无条件启用):
  * 各阶段由唯一线程处理, 线程本地累计、退出时写一次自己的槽
  * (下标=阶段号), 无竞争; 结果由 exp_stats 的"各Pipe耗时"输出。 */
-static double s_fp_pipe_sec[4];
+static double s_fp_pipe_sec[5];
 
 /* ---- 阶段线程 ---- */
 typedef void (*fp_proc_fn)(fp_work_t *);
@@ -890,14 +891,14 @@ static gpointer fp_stage_thread(gpointer p)
 }
 
 /**
- * compute_window_feature_pipeline - 图像级 4 阶段流水线批量处理
+ * compute_window_feature_pipeline - 图像级 5 阶段流水线批量处理
  *
  * @imgs:    输入图像数组 (取 Y 平面)
  * @n:       图像数量
  * @feats_out: [n][NUM_FEATURES] 输出特征
  * @fx_out / @fy_out: 可选 [n][NUM_FEATURES] 特征坐标 (可为 NULL)
  *
- * 内部流水线只到 S4 (candidates), 线性变换选择在收集时就地完成
+ * 内部流水线只到 S5 (candidates), 线性变换选择在收集时就地完成
  * (batch 入口不经过外部 select pipe, 逻辑与之逐位一致)。
  * 吞吐 = 1/最慢阶段, 与输入图像数无关 (流水线稳态)。
  */
@@ -911,16 +912,16 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
     /* 掩码表 + SIMD 分派 (feature_window_init 幂等) */
     feature_window_init();
 
-    fp_queue_t *q[5];
-    for (int i = 0; i < 5; i++)
+    fp_queue_t *q[6];
+    for (int i = 0; i < 6; i++)
         q[i] = fp_queue_new();
 
-    static const fp_proc_fn procs[4] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir, fp_s4_assemble
+    static const fp_proc_fn procs[5] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_popcount, fp_s4_pick, fp_s5_assemble
     };
-    fp_stage_arg_t args[4];
-    GThread *th[4];
-    for (int s = 0; s < 4; s++) {
+    fp_stage_arg_t args[5];
+    GThread *th[5];
+    for (int s = 0; s < 5; s++) {
         args[s].in_q  = q[s];
         args[s].out_q = q[s + 1];
         args[s].proc  = procs[s];
@@ -940,7 +941,7 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
 
     /* 收集结果 (FIFO 保序): 就地做线性变换选择 + 释放中间数据 */
     for (int i = 0; i < n; i++) {
-        gpointer data = fp_queue_pop(q[4]);
+        gpointer data = fp_queue_pop(q[5]);
         fp_work_t *w = (fp_work_t *)data;
         select_features_by_linear_transform(w->candidates,
                                             w->scan_w * w->scan_h,
@@ -955,11 +956,11 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
         fp_work_finish(w);
         g_free(w);
     }
-    (void)fp_queue_pop(q[4]);   /* 哨兵 */
+    (void)fp_queue_pop(q[5]);   /* 哨兵 */
 
-    for (int s = 0; s < 4; s++)
+    for (int s = 0; s < 5; s++)
         g_thread_join(th[s]);
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)
         fp_queue_free(q[i]);
     return 0;
 }
@@ -974,8 +975,8 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
  *  submitted 计数仅由本线程 (生产者/消费者同一线程) 访问, 无竞争。
  * ============================================================ */
 
-static fp_queue_t *s_fp_q[5];
-static GThread *s_fp_th[4];
+static fp_queue_t *s_fp_q[6];
+static GThread *s_fp_th[5];
 static gint s_fp_submitted = 0;
 static pipe_item_t *s_fp_collected = NULL;
 
@@ -983,14 +984,14 @@ static void fp_pipeline_start(void)
 {
     feature_window_init();
     /* 只统计本次常驻流水线 (清零, 避免混入 batch/上次残留) */
-    for (int i = 0; i < 4; i++) s_fp_pipe_sec[i] = 0.0;
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 5; i++) s_fp_pipe_sec[i] = 0.0;
+    for (int i = 0; i < 6; i++)
         s_fp_q[i] = fp_queue_new();
-    static const fp_proc_fn procs[4] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_start_dir, fp_s4_assemble
+    static const fp_proc_fn procs[5] = {
+        fp_s1_matrix, fp_s2_bits, fp_s3_popcount, fp_s4_pick, fp_s5_assemble
     };
-    fp_stage_arg_t args[4];
-    for (int s = 0; s < 4; s++) {
+    fp_stage_arg_t args[5];
+    for (int s = 0; s < 5; s++) {
         args[s].in_q  = s_fp_q[s];
         args[s].out_q = s_fp_q[s + 1];
         args[s].proc  = procs[s];
@@ -1002,9 +1003,9 @@ static void fp_pipeline_start(void)
 static void fp_pipeline_stop(void)
 {
     fp_queue_push(s_fp_q[0], FP_SENTINEL);
-    for (int s = 0; s < 4; s++)
+    for (int s = 0; s < 5; s++)
         g_thread_join(s_fp_th[s]);
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)
         fp_queue_free(s_fp_q[i]);
 }
 
@@ -1021,7 +1022,7 @@ static void fp_pipeline_submit(pipe_item_t *item)
 
 static pipe_item_t *fp_pipeline_collect(void)
 {
-    gpointer data = fp_queue_pop(s_fp_q[4]);
+    gpointer data = fp_queue_pop(s_fp_q[5]);
     fp_work_t *w = (fp_work_t *)data;
     pipe_item_t *item = w->item;
     fp_work_finish(w);   /* candidates 转移给 item, 释放其余中间数据 */
@@ -1032,7 +1033,7 @@ static pipe_item_t *fp_pipeline_collect(void)
 
 static gboolean fp_pipeline_try_collect(void)
 {
-    gpointer data = fp_queue_try_pop(s_fp_q[4]);
+    gpointer data = fp_queue_try_pop(s_fp_q[5]);
     if (!data) return FALSE;
     fp_work_t *w = (fp_work_t *)data;
     fp_work_finish(w);   /* candidates 转移给 item, 释放其余中间数据 */
@@ -1082,7 +1083,7 @@ gpointer fp_feature_stage_thread(gpointer arg)
     exp_stats_pipe_record(idx, (uint64_t)g_get_monotonic_time() - feat_t0, feat_count);
 
     fp_pipeline_stop();
-    /* join 完成后 4 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
+    /* join 完成后 5 阶段累计已就绪, 写入 exp_stats 子阶段统计 */
     exp_stats_subpipe_record(s_fp_pipe_sec, feat_count);
     DPRINTF("[pipeline] 阶段 %d (feature-pipe) 结束\n", idx);
     return NULL;

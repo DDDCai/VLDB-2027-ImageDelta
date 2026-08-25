@@ -36,11 +36,11 @@ flowchart TD
         M1 --> M2
     end
 
-    subgraph L4["第 4 层: bits 生成 + Compass"]
-        B1["每窗口: n_i > avg(=M/64) → 64-bit 比特矩阵 (Np 顺序 load + 16-bit 比较)"]
-        C1["选起点: 4 角 4×4 块 popcount 最多, 单次检查 k=4 (翻转对称)"]
-        C2["选方向: 起点相邻两角 popcount 比较, 同 k 单次判定 (零额外计算)"]
-        C3["拼装: 起点/方向 → 64-bit hash (SSSE3 pshufb 字节置换, 0 pext)"]
+    subgraph L4["第 4 层: bits 生成 + Compass (流水线 S2~S5)"]
+        B1["S2 每窗口: n_i > avg(=M/64) → 64-bit 比特矩阵 (Np 顺序 load + 16-bit 比较)"]
+        C1["S3 4 角 popcount: 4×4 块比特 1 数, 单次检查 k=4 (翻转对称)"]
+        C2["S4 选起点+方向: 4 角最多者 + 起点相邻两角更多者 (零额外 popcount)"]
+        C3["S5 拼装: 起点/方向 → 64-bit hash (SSSE3 pshufb 字节置换, 0 pext)"]
         B1 --> C1 --> C2 --> C3
     end
 
@@ -77,11 +77,11 @@ flowchart TD
 
 ```
 quant (量化) → N (子窗口和) → [Np (相位拆分, bits 专用)] → R (行子窗口和) → M (窗口总和)
-    → bits (64-bit 比特矩阵) → compass (起点/方向/拼装) = candidates
+    → bits (64-bit 比特矩阵) → [ones (S3: 4 角 popcount)] → 起点/方向 (S4) → 拼装 (S5) = candidates
     → [select pipe] → 8 组线性变换选特征
 ```
 
-`N`、`R`、`M` 三个矩阵均为**整数滚动**构建，每像素/每窗口摊销 O(1)；`Np` 是 N 的**列模 8 相位拆分**（总大小 ≈ N），让 bits 阶段的 8 列变连续；`bits`/`compass` 是每窗口常数级位运算。**图像级流水线路径**（见 §9）把整条计算拆成 **4 个阶段线程**重叠执行（S1~S4，输出候选集），线性变换选择已剥离为**独立外部 `select` pipe**（与 read/decode/feature/diff 等并列），单线程同步路径已移除。
+`N`、`R`、`M` 三个矩阵均为**整数滚动**构建，每像素/每窗口摊销 O(1)；`Np` 是 N 的**列模 8 相位拆分**（总大小 ≈ N），让 bits 阶段的 8 列变连续；`bits`/`ones`/`compass` 是每窗口常数级位运算。**图像级流水线路径**（见 §9）把整条计算拆成 **5 个阶段线程**重叠执行（S1~S5，输出候选集），线性变换选择已剥离为**独立外部 `select` pipe**（与 read/decode/feature/diff 等并列），单线程同步路径已移除。其中 S3/S4 由原"选起点+方向"单阶段拆分而来（实测 popcount:pick ≈ 32:68，见 §3.7/§6.1）。
 
 ---
 
@@ -150,9 +150,9 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 
 ### 3.7 第 4 层 b：Compass 组合（起点/方向/拼装）
 
-- **选起点+方向合并** `compass_pick_start_dir_bits`：**单次检查**——只在 `k = COMPASS_CHECK_K`（固定 4）判定一次。4 角 4×4 方块（掩码为编译期常量 `CORNER_MASK_LO/HI`）各 1 次 popcount（共 4 次），起点选"最多"（找最大比较网络，branchless）；**选方向 = 起点相邻两角（`s_dir_adj[ci]`）的 k×k 块 popcount 比较，选"更多者"**，与起点同 k、值已算好，零额外 popcount，只是"选起点的副产物"。起点 4 角或方向两角并列均直接放弃（hash=0），不做多尺度递增/递减。原 `compass_pick_direction_bits`、行/列掩码表 `s_dir_mask_*`、`s_dir_dropbit_*`、`build_dir_masks`、外圈掩码 `s_corner_ring` 均已删除。**注意：判据由"边"改为"角块"且选"最多"，hash 与旧版逐位不同，需重跑实验对比压缩率**。
-- **判定逻辑**：找最大用比较网络（cmov），唯一性用 `eq0+eq1+eq2+eq3==1`，角索引 → `(sr,sc)` 用位算术 `(best&2)/(best&1)`——**branchless**，S3 实测 5.94s → 5.15s（约 13%）。
-- **popcount 硬件化 + 常量掩码**：4 角 4×4 块的 4 次 popcount（`__builtin_popcountll(lo/hi & 0x0F0F0F0F/0xF0F0F0F0)`）在 `-mpopcnt` 下编译为单条 `popcnt` 指令（吞吐 1/时钟），替代默认的软件位计数（约 10~20 条移位/掩码指令）。k=4 固定后掩码为编译期常量，且 TL/TR 只落低 32 位、BL/BR 只落高 32 位，`lo/hi` 拆分后用 **32 位 `and` 立即数**（`and eax, imm32`），零内存访问（旧 `s_corner_mask` 表 + `build_corner_masks` 已删）。
+- **选起点+方向拆为流水线 S3 + S4**（原合并函数 `compass_pick_start_dir_bits` 已删除）：**单次检查**——只在 `k = COMPASS_CHECK_K`（固定 4）判定一次。S3（`fp_s3_popcount`）用编译期常量掩码 `CORNER_MASK_LO/HI` 算 4 角 4×4 方块各 1 次 popcount（共 4 次，`-mpopcnt` 下为单条 `popcnt`，零内存访问），结果写 `ones` 表（每窗口 4 个 int32，列主序）；S4（`fp_s4_pick`）纯判定——起点选"最多"（找最大比较网络，branchless）、**选方向 = 起点相邻两角（`s_dir_adj[ci]`）的 k×k 块 popcount 比较，选"更多者"**，与起点同 k、值在 S3 已算好，零额外 popcount，只是"选起点的副产物"。起点 4 角或方向两角并列均直接放弃（hash=0），不做多尺度递增/递减。拆分动机与实测：S3 原是 feature 内部瓶颈（103220 真实图 74.7s），popcount:pick ≈ 32:68，拆成两阶段后 feature 内部 max 降到 58.9s（1.27x，输出逐位一致），新瓶颈为 S4/S5。原 `compass_pick_direction_bits`、行/列掩码表 `s_dir_mask_*`、`s_dir_dropbit_*`、`build_dir_masks`、外圈掩码 `s_corner_ring` 均已删除。**注意：判据由"边"改为"角块"且选"最多"，hash 与旧版逐位不同，需重跑实验对比压缩率**。
+- **判定逻辑**：找最大用比较网络（cmov），唯一性用 `eq0+eq1+eq2+eq3==1`，角索引 → `(sr,sc)` 用位算术 `(best&2)/(best&1)`——**branchless**，拆分前 S3 实测 5.94s → 5.15s（约 13%）；该逻辑现全部落在 S4。
+- **popcount 硬件化 + 常量掩码**：4 角 4×4 块的 4 次 popcount（`__builtin_popcountll(lo/hi & 0x0F0F0F0F/0xF0F0F0F0)`）在 `-mpopcnt` 下编译为单条 `popcnt` 指令（吞吐 1/时钟），替代默认的软件位计数（约 10~20 条移位/掩码指令）。k=4 固定后掩码为编译期常量，且 TL/TR 只落低 32 位、BL/BR 只落高 32 位，`lo/hi` 拆分后用 **32 位 `and` 立即数**（`and eax, imm32`），零内存访问（旧 `s_corner_mask` 表 + `build_corner_masks` 已删；拆分后该部分全部落在 S3）。
   **可行性**：`popcnt` 指令自 2008 年（Nehalem/SSE4.2）起是所有 x86-64 CPU 的标配，因此 `-mpopcnt` 可全局开启、**无需运行时检测**；它只改变 `__builtin_popcountll` 的指令选择，不改变结果语义（与软件实现逐位一致）。编译器确认：反汇编可见 4 条 `popcnt` 指令（4 角起点；方向判定复用起点已算好的值，零额外 popcount）。
 - **拼装** `assemble_hash`：起点/方向 → 8 种扫描顺序之一。三代实现：
   - 基准：64 次查表 `pos[i]` + 移位；
@@ -162,7 +162,7 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
     - di=1（垂直）：输出字节 = 某整列，先 `transpose8_swar` 把列变行（3 层 SWAR delta swap 完成 8×8 位转置：位 (r*8+c)→(c*8+r)，位移 7/14/28 + 掩码 0x00AA…/0x0000CCCC…/0xF0F0F0F0，选中位与被交换位用 `x^t^(t<<k)` 一次性双向交换）；
     - 统一实现：源 16 字节 = [bits 8 行原样 | 8 行反转版]，反转版由 `rev8_bytes` 3 层 delta swap（0x55/0x33/0x0F，只反字节内位、不跨字节）生成；一条 `_mm_shuffle_epi8` 同时完成"选行 + 反转"（索引 0-7 = 原行，8-15 = 反转行）；
     - 8 种组合的索引只有 **4 种模式**（A 行原样 / B 行反转 / C 行逆序 / D 行逆序+反转），预编译为 `s_pshuf_idx[4][2]`（`build_pshuf_idx`，高 8 字节填 0x80 让 pshufb 清零无输出）；
-    - **0 次 pext、0 次内存查表、无分支、仅需 SSSE3（2006+ 全平台）**，规避 AMD 老 uarch 上 pext 为微码（慢数倍）的问题；S4 实测提速 ~30%。运行时 `__builtin_cpu_supports("ssse3")` 检测，回退 BMI2 pext → 查表。
+    - **0 次 pext、0 次内存查表、无分支、仅需 SSSE3（2006+ 全平台）**，规避 AMD 老 uarch 上 pext 为微码（慢数倍）的问题；拆分后为 S5，实测提速 ~30%。运行时 `__builtin_cpu_supports("ssse3")` 检测，回退 BMI2 pext → 查表。
 
 所有掩码（角落、方向、扫描行）都在 `feature_window_init` 预计算一次。
 
@@ -170,7 +170,7 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 
 `select_features_by_linear_transform`：对候选集做 8 组仿射变换 `y = k·x + b (mod 2^64)`，各取最小值作为 8 个特征，记录位置 `(x,y)`。**hash==0 的候选（被放弃的窗口）全部跳过**，绝不被选中；全部无效时特征置零、坐标 -1。
 
-**流水线归属**：该步骤已从 feature 内部流水线（原 S5）**剥离为独立外部 `select` pipe 阶段**（在 `feature` 与 `search` 之间）。feature 阶段只产出候选集 `item->candidates`（并标注 `cand_col_major`：window=1 列主序 / IMDEDUP=0 行主序），由 `pipe_select_process` 统一消费并完成线性变换。**IMDEDUP 也走此 pipe**——`feature_imdedup_process` 同样只产出候选集，消除各方法的重复实现。
+**流水线归属**：该步骤已从 feature 内部流水线**剥离为独立外部 `select` pipe 阶段**（在 `feature` 与 `search` 之间；早期线性变换还在内部时曾是逻辑 S5，现内部为 S1~S5 只产候选集）。feature 阶段只产出候选集 `item->candidates`（并标注 `cand_col_major`：window=1 列主序 / IMDEDUP=0 行主序），由 `pipe_select_process` 统一消费并完成线性变换。**IMDEDUP 也走此 pipe**——`feature_imdedup_process` 同样只产出候选集，消除各方法的重复实现。
 
 ---
 
@@ -193,11 +193,12 @@ N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
 | 13 | **子阶段计时（exp_stats 各Pipe耗时子行）** | 每阶段 CPU 耗时/瓶颈可视化（见 §9.3） |
 | 14 | **选方向并入选起点**（判据由行/列"边"改为起点相邻"角块"，同 k 单次判定） | 方向零额外 popcount；流水线 6→5 阶段；`s_dir_mask_*`/`build_dir_masks` 删除（见 §3.7） |
 | 15 | **单次检查 k=4 固定**（去掉多尺度递增/递减、`s_corner_ring` 外圈掩码与 k 范围调参；k=4 由实验固定） | 起点/方向各 4 次 popcount 一次算完；实测速度快很多、压缩率差别不大（见 §3.7） |
-| 16 | **S3 阶段内 OpenMP 并行 + 方向判定 branchless** | S3 每窗口独立，`USE_OPENMP=1` 时并行（机器核多收益近线性，实测 input-5 S3 0.074s→0.039s，结果逐位一致）；方向判定去分支（见 §3.7/§9.1） |
+| 16 | **S3/S4 阶段内 OpenMP 并行 + 方向判定 branchless** | S3/S4 每窗口独立，`USE_OPENMP=1` 时各自并行（机器核多收益近线性，实测 input-5 0.074s→0.039s，结果逐位一致）；方向判定去分支（见 §3.7/§9.1） |
 | 17 | **`-mpopcnt` 硬件 POPCNT 指令**（`__builtin_popcountll` → 单条 `popcnt`） | 起点/方向 4 次 popcount 从软件位计数（~10~20 条移位/掩码指令）→ **1 条指令/次**（吞吐 1/时钟）；2008+ x86-64 全支持，零兼容风险（见 §3.7/§7） |
 | 18 | **S5 剥离为独立外部 `select` pipe**（线性变换统一） | feature 内部流水线 5→4 阶段（S1~S4 只产候选集）；window/IMDEDUP 的线性变换全部进 `select` pipe 统一处理（见 §3.8/§9.4） |
 | 19 | **SSSE3 pshufb 拼装**（字节置换 + 位转置, 0 pext） | 拼装 S4 实测 ~30% 提速；0 pext / 0 内存查表 / 无分支；仅需 SSSE3 全平台, 规避 AMD 老 uarch 慢 pext（见 §3.7） |
 | 20 | **4 角掩码固定为编译期常量 + 32 位立即数**（删 `s_corner_mask`/`build_corner_masks`，`lo/hi` 拆分） | S3 循环体 0 内存访问/0 栈读（反汇编: `and eax, imm32`）；k=4 固定后无调参价值（见 §3.7） |
+| 21 | **S3 拆分为 S3(4 角 popcount) + S4(选起点+方向)**，原 S4 拼装顺延为 S5 | 实测 103220 真实图：feature 内部瓶颈 74.7s → 58.9s（1.27x）；popcount:pick ≈ 32:68；ones 表 16B/窗口，真实小图无内存惩罚；输出逐位一致（见 §3.7/§6.1/§9.1） |
 
 ---
 
@@ -246,23 +247,28 @@ $$ C_{naive} = \underbrace{64}_{\text{子窗口数}} \times \underbrace{SUB^2}_{
 
 ### 6.1 图像级流水线路径（compass 方法，103220 张真实图，exp_stats 各Pipe耗时）
 
+S3 拆分为 S3/S4 后（2026-08-25，`20260825_131459`）：
+
 ```
 Pipe         耗时(秒)     占比    Item数
-read              1.537      1.7%     103221
-decode           82.769     92.7%     103220
-feature          88.617     99.3%     103220   ← 阶段墙钟 (首 item 入队 → 末 item 出队)
-  S1 矩阵构建     57.552     64.5%     103220   ← 子阶段为各阶段线程并行累计 CPU 时间
-  S2 bits组合     61.540     69.0%     103220
-  S3 选起点+方向     77.037     86.3%     103220
-  S4 拼装hash     84.899     95.1%     103220
-select           60.801     68.1%     103220   ← 独立 select pipe (消费 candidates 做线性变换)
-search           19.585     21.9%     103220
-diff             52.080     58.4%     103220
-compress         22.657     25.4%     103220
-write             1.384      1.6%     103220
+read              1.651      1.9%     103221
+decode           83.687     98.5%     103220
+feature          84.416     99.3%     103220   ← 阶段墙钟 (首 item 入队 → 末 item 出队)
+  S1 矩阵构建     53.343     62.8%     103220   ← 子阶段为各阶段线程并行累计 CPU 时间
+  S2 bits组合     58.005     68.3%     103220
+  S3 4角popcount  33.160     39.0%     103220
+  S4 选起点+方向  58.872     69.3%     103220
+  S5 拼装hash     58.818     69.2%     103220
+select           59.550     70.1%     103220   ← 独立 select pipe (消费 candidates 做线性变换)
+search           20.833     24.5%     103220
+diff             53.112     62.5%     103220
+compress         22.349     26.3%     103220
+write             1.429      1.7%     103220
 ```
 
-当前瓶颈：**S4（拼装 hash，~95% 子阶段占比）**——流水线稳态吞吐 = 1/最慢阶段，S4 已卡住整条流水线（feature 墙钟 ≈ S4）。上表为 **pshufb 优化前**数据；经 §3.7 的 SSSE3 pshufb 拼装（0 pext）后，S4 实测提速 ~30%，拼装从"8 次 pext + 掩码 load + 反转查表 + 分支"降为"1 条 pshufb + 位运算"，**S4 让位后 S3（选起点+方向）成为新瓶颈**（每窗口 4 次 popcount + 比较网络，已用常量掩码 + OpenMP 并行）。S2（bits）经相位拆分优化后已不是主要瓶颈；select 为独立单线程阶段（60.8s 纯 CPU），其开销正比于候选集规模（对比：IMDEDUP 候选为 DCT 块级、select 仅 1.14s；Compass 为像素级、select 达 60.8s）。
+拆分前基线（同条件 103220 图）：原 S3（选起点+方向）74.69s 是 feature 内部瓶颈，feature 墙钟 86.61s，总墙钟 89.19s。拆分后：**feature 内部 max = S4 58.87s / S5 58.82s（1.27x 提速），feature 墙钟 84.42s，总墙钟 87.04s**；输出逐位一致（base 49401 / 非base 53819 / 整体压缩率 59.15% 与基线完全相同）。
+
+当前全局瓶颈：**decode 83.69s**（单次熵解码 + DCT 系数提取 + 手动 IDCT 重建 YCbCr，0.81ms/图）——feature 内部 max 58.9s 已被 decode 背压拖住，feature 不再是流水线限制。下一步计划：把 decode 拆成 **DCT 解码 / 像素解码两个 pipe**（系数中间传递、熵解码只做一次），拆完两半 ≈ 40~45s 均低于 58.9s，全局瓶颈将落到 select / feature-S4/S5 这一档（~59s）。
 
 ---
 
@@ -281,7 +287,7 @@ write             1.384      1.6%     103220
 
 ## 8. 已知限制
 
-1. **流水线瓶颈在 feature 内部（pshufb 优化后为 S3 选起点+方向）**：每窗口 k=4 角块起点 4 次 popcount（常量掩码，32 位立即数）+ 判定（单次检查）；方向已并入（零额外 popcount）。拼装已用 SSSE3 pshufb（0 pext, 实测 ~30% 提速）；`-mpopcnt` 下 `__builtin_popcountll` 为单条 `popcnt` 指令（1/时钟）；已用 OpenMP 并行（`USE_OPENMP=1`）按窗口摊薄，实测明显提速且结果逐位一致。线性变换选择已剥离为独立 `select` pipe（单线程），其耗时正比于候选集规模（像素级候选，如 compass 60.8s/103220 图），后续可考虑 SIMD 多路变换或候选预筛。
+1. **S3 已拆分为 S3(4 角 popcount) + S4(选起点+方向)**，feature 内部瓶颈降到 S4/S5（103220 真实图各 ~58.9s），相比拆分前 S3 74.7s 提速 1.27x（输出逐位一致，见 §6.1）。**当前全局瓶颈是 decode**（83.7s：单次熵解码 + DCT 系数 + 手动 IDCT），feature 内部已不是流水线限制；计划拆 decode 为 DCT 解码 / 像素解码两 pipe。拆完 decode 后，下一瓶颈档是 select / feature-S4/S5（~59s，正比于候选集规模；像素级候选如 compass 59.6s/103220 图），后续可考虑候选预筛。
 2. **并列放弃**：起点或方向全程并列的窗口被放弃（hash=0）。这是"可靠性优先"的设计取舍——放弃不可靠窗口后变换不变性 0% 失败，且真实数据匹配质量略升。
 3. **AVX512/BMI2/SSSE3 依赖运行时检测**：`FEATURE_SIMD=1` 编译的二进制在无这些指令集的 CPU 上自动回退（pshufb → pext → 查表），但代码体积略增。SSSE3 自 2006 年（Core 2 起）是 x86-64 标配，检测几乎恒真，仅作防御。
 4. **M 全矩阵内存**：`scan_w×scan_h×4` 字节（1024² 图约 3.7 MB），超大图（8K）约 264 MB；Np 额外 ≈ N（2 MB/1024²），可接受。
@@ -293,28 +299,31 @@ write             1.384      1.6%     103220
    | `feature_window.c` `window_bits_phase_avx512` | AVX512F+BW | `_mm512_inserti32x4` / `_mm512_cmp_epu16_mask` | `__builtin_cpu_supports("avx512bw")` | 标量 `window_bits_phase_scalar` | 有（已隔离） |
    | `feature_window.c` `assemble_hash_pshufb` | SSSE3 | `_mm_shuffle_epi8` | `__builtin_cpu_supports("ssse3")` | BMI2 pext → 查表 | 无（2006+ 全平台, 仅防御） |
    | `feature_window.c` `assemble_hash_pext` | BMI2 | `_pext_u64` | `__builtin_cpu_supports("bmi2")` | 查表拼装 | 有（已隔离） |
-   | `feature_window.c` L364 `__builtin_popcountll`（`-mpopcnt`→`popcnt`） | POPCNT（SSE4.2） | `popcnt` 指令 | **无**（2008+ x86-64 标配，风险可忽略） | — | 极低 |
-   | `feature_window.c` L637-644 `_mm_loadu_si128` | SSE2 | 顺序 16B load | — | — | 无（x86-64 基线） |
+   | `feature_window.c` L783-786 `__builtin_popcountll`（`-mpopcnt`→`popcnt`，S3） | POPCNT（SSE4.2） | `popcnt` 指令 | **无**（2008+ x86-64 标配，风险可忽略） | — | 极低 |
+   | `feature_window.c` L486-493 `_mm_loadu_si128` | SSE2 | 顺序 16B load | — | — | 无（x86-64 基线） |
    | pxdedup / recompress / iqa | — | 无任何 intrinsic / CPU 检测 | — | — | 无 |
 
    **隔离机制**：AVX512/BMI2/SSSE3 三个函数均用 `__attribute__((target(...)))` **函数级**编译，因此无需全局 `-mavx512f/-mbmi2/-mssse3`，二进制主体为 x86-64 基线指令；分派集中在 `feature_window_init()`（`__builtin_cpu_supports`），不支持时自动回退、结果逐位一致、不会非法指令崩溃（SIGILL）。
 
 ---
 
-## 9. 图像级 4 阶段软件流水线 + 独立 select pipe
+## 9. 图像级 5 阶段软件流水线 + 独立 select pipe
 
 ### 9.1 结构
 
-单张图的特征计算拆成 **4 个逻辑阶段**，每个阶段一个线程 + 一个**有界队列**（FIFO 保序，背压），不同图片在阶段间重叠流动，稳态吞吐 = 1/最慢阶段：
+单张图的特征计算拆成 **5 个逻辑阶段**，每个阶段一个线程 + 一个**有界队列**（FIFO 保序，背压），不同图片在阶段间重叠流动，稳态吞吐 = 1/最慢阶段：
 
 ```
 S1: R'→N→R→M 矩阵构建 (输出 N, Np, M)
 S2: bits 组合
-S3: 选起点 + 选方向 (单次检查 k=4, 方向零额外计算; USE_OPENMP=1 时 OpenMP 并行)
-S4: 拼装 hash (SSSE3 pshufb, 0 pext; 输出 candidates)
+S3: 4 角 popcount (输出 ones 表; USE_OPENMP=1 时 OpenMP 并行)
+S4: 选起点 + 选方向 (读 ones, 单次检查 k=4, 方向零额外计算; 用后释放 ones)
+S5: 拼装 hash (SSSE3 pshufb, 0 pext; 输出 candidates)
     ↓ 转移给 pipe_item_t (fp_work_finish: candidates 挂 item, 释放其余中间数据)
 select pipe: 线性变换选择 (消费 item->candidates, 统一处理 window/IMDEDUP)
 ```
+
+S3/S4 由原"选起点+方向"单阶段拆分而来：原 S3 74.7s 是 feature 内部瓶颈，实测 popcount:pick ≈ 32:68，拆分后 feature 内部 max 降到 58.9s（1.27x，见 §6.1）。ones 表为每窗口 4 个 `int32`（16B/窗口，实际值域 0~16，后续大图可打包为 4B 省流量）；真实小图（~400px）下两趟拆分无内存惩罚。
 
 队列上限 `FP_QUEUE_LIMIT = PIPE_QUEUE_LIMIT / 16`（=16）。**不直接复用主管道的 256**：`fp_work_t` 单元素携带 N/M/bits 等大块中间数据（每像素数字节，可达 MB 级），内存成本远高于 `pipe_item_t`，深度取 1/16 控制单条流水线在途内存；由主宏派生，只需维护 `image_dedup.h` 一个常量。
 
@@ -338,4 +347,4 @@ select pipe: 线性变换选择 (消费 item->candidates, 统一处理 window/IM
 - **feature 主行 = 阶段墙钟**（首 item 入队 → 末 item 出队），与其它单线程阶段（read/decode/…）同量纲。不用 per-item"投递→收集"累加——并行流水线里每 item 停留时间之和 = 平均在途数 × 墙钟，会虚高数倍。
 - **子阶段行 = 各阶段线程 CPU 累计**（每阶段唯一线程本地累计、退出时写自己的槽，无锁无竞争），用于定位瓶颈阶段。子阶段合计 > feature 墙钟是并行特性（各阶段并行执行）。
 - **select 行 = 独立 pipe 墙钟**（单线程，逐 item 消费 candidates 做线性变换），正比于候选集规模。
-- 输出到 exp_stats"各Pipe耗时"表，feature 子阶段随 feature 行缩进（`exp_stats_subpipe_record`）。
+- 输出到 exp_stats"各Pipe耗时"表，feature 子阶段随 feature 行缩进（`exp_stats_subpipe_record`），现为 **S1~S5 共 5 行**（`EXP_SUBPIPE_COUNT=5`）。
