@@ -90,13 +90,16 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
                                      int sg_cr_cols, int sg_cr_rows,
                                      size_t bmp_y_len, size_t bmp_cb_len, size_t bmp_cr_len);
 
-/* selective_compute_pixel_diff_s16 - int16 版像素差量计算 (signed_quant 用) */
+/* selective_compute_pixel_diff_s16 - int16 版像素差量计算 (signed_quant 用)
+ * 色度仅在 cur/base 采样率完全一致时才计算差量; 不一致时 cb/cr 差量置 0,
+ * *out_chroma_keep_all 置 1 (调用方需将色度所有子图标记为 kept) */
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       const pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px,
                                       int16_t **out_y_diff, size_t *out_y_size,
                                       int16_t **out_cb_diff, size_t *out_cb_size,
-                                      int16_t **out_cr_diff, size_t *out_cr_size);
+                                      int16_t **out_cr_diff, size_t *out_cr_size,
+                                      int *out_chroma_keep_all);
 
 /**
  * selective_finalize_output - 设置差量输出结构与统计

@@ -214,34 +214,13 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
         }
     }
 
-    /* Cb/Cr 分量 */
+    /* Cb/Cr 分量
+     * 压缩端 (diff_selective.c) 仅在 cur/base 色度采样模式一致时才生成
+     * 色度差量; 不一致时色度所有子图 kept, 此处的加法结果会被
+     * fill_kept_pixels 全量覆盖。不做任何上/下采样适配。
+     */
     int chr_off_x = (cur_w > 0) ? (int)cmp->offset_x * cur_cw / cur_w : 0;
     int chr_off_y = (cur_h > 0) ? (int)cmp->offset_y * cur_ch / cur_h : 0;
-    int cur_subsampled = (cur_cw < cur_w || cur_ch < cur_h);
-    int base_subsampled = (bcw < bw || bch < bh);
-    const uint8_t *use_bcb = bcb_ptr;
-    const uint8_t *use_bcr = bcr_ptr;
-    int use_bcw = bcw, use_bch = bch;
-    uint8_t *tmp_cb_buf = NULL;
-    uint8_t *tmp_cr_buf = NULL;
-
-    if (cur_subsampled && !base_subsampled) {
-        int ds_w, ds_h;
-        tmp_cb_buf = downsample_plane_2x(bcb_ptr, bcw, bch, &ds_w, &ds_h);
-        tmp_cr_buf = downsample_plane_2x(bcr_ptr, bcw, bch, &ds_w, &ds_h);
-        if (tmp_cb_buf && tmp_cr_buf) {
-            use_bcb = tmp_cb_buf; use_bcr = tmp_cr_buf;
-            use_bcw = ds_w; use_bch = ds_h;
-        }
-    } else if (!cur_subsampled && base_subsampled) {
-        int us_w, us_h;
-        tmp_cb_buf = upsample_plane_2x(bcb_ptr, bcw, bch, &us_w, &us_h);
-        tmp_cr_buf = upsample_plane_2x(bcr_ptr, bcw, bch, &us_w, &us_h);
-        if (tmp_cb_buf && tmp_cr_buf) {
-            use_bcb = tmp_cb_buf; use_bcr = tmp_cr_buf;
-            use_bcw = us_w; use_bch = us_h;
-        }
-    }
 
     for (int y = 0; y < cur_ch; y++)
         memcpy(buf->cb + y * cur_cw, diff->cb + y * cur_cw, cur_cw);
@@ -249,20 +228,18 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
         memcpy(buf->cr + y * cur_cw, diff->cr + y * cur_cw, cur_cw);
     for (int cy = 0; cy < cur_ch; cy++) {
         int by = cy + chr_off_y;
-        if (by < 0 || by >= use_bch) continue;
+        if (by < 0 || by >= bch) continue;
         for (int cx = 0; cx < cur_cw; cx++) {
             int bx = cx + chr_off_x;
-            if (bx < 0 || bx >= use_bcw) continue;
+            if (bx < 0 || bx >= bcw) continue;
             buf->cb[cy * cur_cw + cx] = (uint8_t)(
-                (int16_t)(uint16_t)use_bcb[by * use_bcw + bx] +
+                (int16_t)(uint16_t)bcb_ptr[by * bcw + bx] +
                 (int16_t)(int8_t)diff->cb[cy * cur_cw + cx]);
             buf->cr[cy * cur_cw + cx] = (uint8_t)(
-                (int16_t)(uint16_t)use_bcr[by * use_bcw + bx] +
+                (int16_t)(uint16_t)bcr_ptr[by * bcw + bx] +
                 (int16_t)(int8_t)diff->cr[cy * cur_cw + cx]);
         }
     }
-    g_free(tmp_cb_buf);
-    g_free(tmp_cr_buf);
 
     return 0;
 }

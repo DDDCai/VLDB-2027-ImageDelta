@@ -3,7 +3,6 @@
  *
  * 提供跨模块复用的图像处理函数:
  *   - JPEG 解码为 YCbCr 像素
- *   - 平面下采样/上采样
  *   - JPEG 头部提取
  */
 #include <stdio.h>
@@ -11,66 +10,6 @@
 #include <string.h>
 #include <jpeglib.h>
 #include "image_dedup.h"
-
-/* ============================================================
- *  平面下采样/上采样
- * ============================================================ */
-
-/**
- * downsample_plane_2x - 将平面下采样 (每2个像素取1个, JPEG 4:2:0 方式)
- * 输出尺寸: (src_w+1)/2 x (src_h+1)/2
- * 
- * @src:    源像素平面
- * @src_w:  源宽度
- * @src_h:  源高度
- * @dst_w:  [输出] 目标宽度
- * @dst_h:  [输出] 目标高度
- * 返回:    下采样后的像素平面 (需用 g_free 释放)
- */
-uint8_t *downsample_plane_2x(const uint8_t *src, int src_w, int src_h,
-                              int *dst_w, int *dst_h)
-{
-    int dw = (src_w + 1) / 2;
-    int dh = (src_h + 1) / 2;
-    uint8_t *dst = g_malloc((size_t)dw * dh);
-    if (!dst) return NULL;
-    
-    for (int y = 0; y < dh; y++)
-        for (int x = 0; x < dw; x++)
-            dst[y * dw + x] = src[(y * 2) * src_w + (x * 2)];
-    
-    *dst_w = dw;
-    *dst_h = dh;
-    return dst;
-}
-
-/**
- * upsample_plane_2x - 将平面上采样 (横竖都扩充一倍, 最近邻)
- * 输出尺寸: src_w*2 x src_h*2
- * 
- * @src:    源像素平面
- * @src_w:  源宽度
- * @src_h:  源高度
- * @dst_w:  [输出] 目标宽度
- * @dst_h:  [输出] 目标高度
- * 返回:    上采样后的像素平面 (需用 g_free 释放)
- */
-uint8_t *upsample_plane_2x(const uint8_t *src, int src_w, int src_h,
-                            int *dst_w, int *dst_h)
-{
-    int uw = src_w * 2;
-    int uh = src_h * 2;
-    uint8_t *dst = g_malloc((size_t)uw * uh);
-    if (!dst) return NULL;
-    
-    for (int y = 0; y < uh; y++)
-        for (int x = 0; x < uw; x++)
-            dst[y * uw + x] = src[(y / 2) * src_w + (x / 2)];
-    
-    *dst_w = uw;
-    *dst_h = uh;
-    return dst;
-}
 
 /* ============================================================
  *  JPEG 解码为 YCbCr 像素

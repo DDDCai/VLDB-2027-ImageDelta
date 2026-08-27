@@ -13,8 +13,32 @@
  *   - entropy_classify_subgrids_merge    熵分类 OR-merge 变体
  */
 #include "diff_common.h"
-#include "common/image_utils.h"
 #include <math.h>
+
+/* ============================================================
+ *  色度采样模式分类 (轴级)
+ * ============================================================ */
+
+/**
+ * classify_axis_sampling - 判断单个轴上色度相对亮度的采样模式
+ *
+ * JPEG 子采样只产生整倍率, 色度长度 = ceil(luma/f)。裁剪图片会产生
+ * 奇数边长, 使 ceil 取整与精确倍率出现 ±1 像素差; 若按"比率精确相等"
+ * 判定, 同一子采样模式 (如都是 4:2:0) 但裁剪奇偶不同的两张图会被误判
+ * 为采样率不同而放弃色度差量。故 HALF 模式同时接受 floor(luma/2) 与
+ * ceil(luma/2) 两种取整结果。
+ *
+ * 返回: 0 = 全采样 (该轴无子采样), 1 = 半采样 (该轴 f=2),
+ *       -1 = 其余罕见比例 (无法归类, 调用方保守处理)
+ */
+static int classify_axis_sampling(int luma_len, int chroma_len)
+{
+    if (chroma_len == luma_len)
+        return 0;
+    if (chroma_len == luma_len / 2 || chroma_len == (luma_len + 1) / 2)
+        return 1;
+    return -1;
+}
 
 /* ============================================================
  *  熵值判定函数 (ENTROPY)
@@ -195,7 +219,7 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
         entropy_scan_plane(item->diff.cb_diff, chr_w, chr_h, grid,
                             cb_hist, cb_cnts, &sg_cb_cols, &sg_cb_rows,
                             c_off_x, c_off_y, c_base_w, c_base_h);
-        entropy_classify(cb_hist, cb_cnts, sg_cb_cols, sg_cb_rows, threshold * (-1),
+        entropy_classify(cb_hist, cb_cnts, sg_cb_cols, sg_cb_rows, threshold * (1),
                           tmp_bmp, c_off_x, c_off_y, c_base_w, c_base_h, grid);
 
         for (size_t i = 0; i < bmp_bytes; i++)
@@ -214,7 +238,7 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
         entropy_scan_plane(item->diff.cr_diff, chr_w, chr_h, grid,
                             cr_hist, cr_cnts, &sg_cr_cols, &sg_cr_rows,
                             c_off_x, c_off_y, c_base_w, c_base_h);
-        entropy_classify(cr_hist, cr_cnts, sg_cr_cols, sg_cr_rows, threshold * (-1),
+        entropy_classify(cr_hist, cr_cnts, sg_cr_cols, sg_cr_rows, threshold * (1),
                           tmp_bmp, c_off_x, c_off_y, c_base_w, c_base_h, grid);
 
         for (size_t i = 0; i < bmp_bytes; i++)
@@ -335,13 +359,19 @@ int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item)
  * 与旧版 selective_compute_pixel_diff (uint8) 结构相同, 但输出 int16_t*
  * (保留符号), 供 compass 的 SIGNED_QUANT 路径等需要带符号差量的场景使用。
  * 调用者负责释放返回的 int16_t 缓冲区。
+ *
+ * 色度策略: 仅当 cur/base 的采样率 (色度/亮度尺寸比) 完全一致时才计算
+ * 色度差量; 否则不做上/下采样适配, cb/cr 差量置 0 并置
+ * *out_chroma_keep_all = 1, 由调用方将色度所有子图标记为 kept
+ * (恢复时整分量从 cur 原生 DCT 恢复)。
  */
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       const pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px,
                                       int16_t **out_y_diff, size_t *out_y_size,
                                       int16_t **out_cb_diff, size_t *out_cb_size,
-                                      int16_t **out_cr_diff, size_t *out_cr_size)
+                                      int16_t **out_cr_diff, size_t *out_cr_size,
+                                      int *out_chroma_keep_all)
 {
     const image_t *cur_img  = item->image;
     const image_t *base_img = base_item->image;
@@ -378,46 +408,36 @@ int selective_compute_pixel_diff_s16(pipe_item_t *item,
     const uint8_t *p_base_cb = base_img->data + base_y_size;
     const uint8_t *p_base_cr = base_img->data + base_y_size + base_cb_size;
 
-    int cur_subsampled  = (chr_w < w || chr_h < h);
-    int base_subsampled = (base_chr_w < base_w || base_chr_h < base_h);
-
     compute_plane_sub_s16(p_cur_y, w, h, p_base_y, base_w, base_h,
                           offset_x_px, offset_y_px, y_s16);
 
-    int chr_offset_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
-    int chr_offset_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
+    /* 采样率一致性判定: 宽/高两轴分别比较采样模式 (全采样/半采样),
+     * 兼容裁剪产生的奇数边长取整差 (cur 为 base 的裁剪时尤其常见)。
+     * 任一轴无法归类 (-1) 则保守判定不一致 */
+    int cur_sx   = classify_axis_sampling(w, chr_w);
+    int cur_sy   = classify_axis_sampling(h, chr_h);
+    int base_sx  = classify_axis_sampling(base_w, base_chr_w);
+    int base_sy  = classify_axis_sampling(base_h, base_chr_h);
+    int chroma_same_sampling =
+        (cur_sx != -1 && cur_sx == base_sx) &&
+        (cur_sy != -1 && cur_sy == base_sy);
 
-    const uint8_t *use_base_cb = p_base_cb;
-    const uint8_t *use_base_cr = p_base_cr;
-    int use_base_chr_w = base_chr_w;
-    int use_base_chr_h = base_chr_h;
-    uint8_t *tmp_cb_buf2 = NULL;
-    uint8_t *tmp_cr_buf2 = NULL;
+    *out_chroma_keep_all = !chroma_same_sampling;
 
-    if (cur_subsampled && !base_subsampled) {
-        int ds_w, ds_h;
-        tmp_cb_buf2 = downsample_plane_2x(p_base_cb, base_chr_w, base_chr_h, &ds_w, &ds_h);
-        tmp_cr_buf2 = downsample_plane_2x(p_base_cr, base_chr_w, base_chr_h, &ds_w, &ds_h);
-        if (tmp_cb_buf2 && tmp_cr_buf2) {
-            use_base_cb = tmp_cb_buf2; use_base_cr = tmp_cr_buf2;
-            use_base_chr_w = ds_w; use_base_chr_h = ds_h;
-        }
-    } else if (!cur_subsampled && base_subsampled) {
-        int us_w, us_h;
-        tmp_cb_buf2 = upsample_plane_2x(p_base_cb, base_chr_w, base_chr_h, &us_w, &us_h);
-        tmp_cr_buf2 = upsample_plane_2x(p_base_cr, base_chr_w, base_chr_h, &us_w, &us_h);
-        if (tmp_cb_buf2 && tmp_cr_buf2) {
-            use_base_cb = tmp_cb_buf2; use_base_cr = tmp_cr_buf2;
-            use_base_chr_w = us_w; use_base_chr_h = us_h;
-        }
+    if (!chroma_same_sampling) {
+        /* 采样率不一致: 色度不做差量 (差量置 0), 整分量保留,
+         * 避免最近邻上/下采样的插值误差混入差量导致色彩失真 */
+        memset(cb_s16, 0, cb_size * sizeof(int16_t));
+        memset(cr_s16, 0, cb_size * sizeof(int16_t));
+    } else {
+        int chr_offset_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
+        int chr_offset_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
+
+        compute_plane_sub_s16(p_cur_cb, chr_w, chr_h, p_base_cb, base_chr_w, base_chr_h,
+                              chr_offset_x, chr_offset_y, cb_s16);
+        compute_plane_sub_s16(p_cur_cr, chr_w, chr_h, p_base_cr, base_chr_w, base_chr_h,
+                              chr_offset_x, chr_offset_y, cr_s16);
     }
-
-    compute_plane_sub_s16(p_cur_cb, chr_w, chr_h, use_base_cb, use_base_chr_w, use_base_chr_h,
-                          chr_offset_x, chr_offset_y, cb_s16);
-    compute_plane_sub_s16(p_cur_cr, chr_w, chr_h, use_base_cr, use_base_chr_w, use_base_chr_h,
-                          chr_offset_x, chr_offset_y, cr_s16);
-    g_free(tmp_cb_buf2);
-    g_free(tmp_cr_buf2);
 
     *out_y_diff = y_s16;  *out_y_size = y_size;
     *out_cb_diff = cb_s16; *out_cb_size = cb_size;

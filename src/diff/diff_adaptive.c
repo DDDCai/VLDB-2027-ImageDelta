@@ -289,12 +289,14 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
     /* 1. 计算 int16 像素差量 (共享函数) */
     int16_t *y_s16 = NULL, *cb_s16 = NULL, *cr_s16 = NULL;
     size_t y_s16_size, cb_s16_size, cr_s16_size;
+    int chroma_keep_all = 0;
 
     int ret = selective_compute_pixel_diff_s16(item, base_item,
                                                 offset_x_px, offset_y_px,
                                                 &y_s16, &y_s16_size,
                                                 &cb_s16, &cb_s16_size,
-                                                &cr_s16, &cr_s16_size);
+                                                &cr_s16, &cr_s16_size,
+                                                &chroma_keep_all);
     if (ret < 0) return -1;
 
     /* 2. 构建子图网格 + 分配 kept_bitmap */
@@ -338,16 +340,25 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
     c_base_w = base_img->chroma_width;
     c_base_h = base_img->chroma_height;
 
-    /* 4. 扫描溢出子图 (|diff| > 127 → kept) */
+    /* 4. 扫描溢出子图 (|diff| > 127 → kept)
+     * 色度采样率与 base 不一致 → 色度不做差量压缩, 整分量标记 kept
+     * (恢复时全部从 cur 原生 DCT 恢复) */
     scan_subgrid_overflow(y_s16, w, h, grid,
                           y_off_x, y_off_y, y_base_w, y_base_h,
                           bmp_y, sg_y_cols, sg_y_rows);
-    scan_subgrid_overflow(cb_s16, chr_w, chr_h, grid,
-                          c_off_x, c_off_y, c_base_w, c_base_h,
-                          bmp_cb, sg_cb_cols, sg_cb_rows);
-    scan_subgrid_overflow(cr_s16, chr_w, chr_h, grid,
-                          c_off_x, c_off_y, c_base_w, c_base_h,
-                          bmp_cr, sg_cr_cols, sg_cr_rows);
+    if (chroma_keep_all) {
+        memset(bmp_cb, 0xFF, bmp_cb_len);
+        memset(bmp_cr, 0xFF, bmp_cr_len);
+        DPRINTF("[diff:adaptive] 色度采样率与 base 不一致, 整分量保留 (cur:%dx%d chr %dx%d, base:%dx%d chr %dx%d)\n",
+               w, h, chr_w, chr_h, y_base_w, y_base_h, c_base_w, c_base_h);
+    } else {
+        scan_subgrid_overflow(cb_s16, chr_w, chr_h, grid,
+                              c_off_x, c_off_y, c_base_w, c_base_h,
+                              bmp_cb, sg_cb_cols, sg_cb_rows);
+        scan_subgrid_overflow(cr_s16, chr_w, chr_h, grid,
+                              c_off_x, c_off_y, c_base_w, c_base_h,
+                              bmp_cr, sg_cr_cols, sg_cr_rows);
+    }
 
     /* 5. 分配 uint8 差量缓冲区 + 转换非 overflow 子图 （在此量化） */
     item->diff.y_diff  = g_malloc0(y_size);

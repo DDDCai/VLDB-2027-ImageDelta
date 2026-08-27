@@ -117,7 +117,7 @@ flowchart TD
 |---|--------|------|
 | B1 | int16 像素差量 | `selective_compute_pixel_diff_s16`：按偏移做 `cur − base`（s16 保留符号），越界区 `diff = cur` |
 | B2 | 像素布局优化（可选） | 条件：`OPTIMIZE_PIXEL_LAYOUT` 开 && 偏移非 8 倍数 && 有 jpeg_head。用 `create_fitted_base_image`：把 base 重叠区像素放进 cur 尺寸缓冲区（非重叠区填 128 中性灰），再用 **cur 的 jpeg_head 做 DCT 往返**，使 base 经历与 cur 相同的量化 → 偏移归 0 后差量显著变小；成功则置 `CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED` |
-| B3 | 色度采样率适配 | cur 4:2:0 而 base 4:4:4 → `downsample_plane_2x`；反之 `upsample_plane_2x`，保证色度平面尺寸一致可比 |
+| B3 | 色度采样模式门控 | 宽/高两轴分别分类：全采样（色度=亮度）或半采样（色度=⌊luma/2⌋ 或 ⌈luma/2⌉，兼容裁剪产生的奇数边长取整差）；两图两轴一致才算色度差量，任一轴不一致或无法归类则 `*out_chroma_keep_all=1`：cb/cr 差量置 0，色度全部子图强制 kept（整分量从 cur 原生 DCT 恢复）。全程**不做**上/下采样，恢复端 `apply_base_plus_diff_signed` 同样无适配分支 |
 | B4 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三平面各自网格，位图 `bmp_len=⌈sg_count/8⌉` |
 | B5 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `|diff|>127`（int8 放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept |
 | B6 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0** |
