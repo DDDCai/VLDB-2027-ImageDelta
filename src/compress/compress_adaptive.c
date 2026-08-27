@@ -150,22 +150,29 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
     {
         uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
         uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
-        uint32_t kbmp_len = (uint32_t)item->diff.kept_bitmap_len;
+        uint32_t kbmp_stored = 0;
+        uint8_t *bmp_payload = encode_kept_bitmap(item, &kbmp_stored);
+        if (!bmp_payload && item->diff.kept_bitmap_len > 0) {
+            g_free(jpeg_data);
+            return -1;
+        }
         size_t y_len = jpeg_data_len;
         size_t header_size = CMP_MAGIC_LEN + 2 + 2 + 2;
         size_t total_len = header_size + 4 + base_path_len + 4 + jhead_len + 12 + 4 + 2
                          + 4 + y_len + 4 + 0 + 4 + 0 + 4 + 4 + 4 + 4 + 4
-                         + 4 + kbmp_len;
+                         + 8 + kbmp_stored;
         uint8_t *combined = g_malloc(total_len);
-        if (!combined) { g_free(jpeg_data); return -1; }
+        if (!combined) { g_free(bmp_payload); g_free(jpeg_data); return -1; }
         size_t off = 0;
         write_cmp_header(combined, item, base_path_len, jhead_len, &off);
         write_cmp_diff_data(combined, jpeg_data, y_len, NULL, 0, NULL, 0, &off);
-        write_cmp_selective_data(combined, item, kbmp_len, 0, NULL, 0, NULL, 0, NULL, 0, &off);
+        write_cmp_selective_data(combined, item, bmp_payload, kbmp_stored, 0,
+                                NULL, 0, NULL, 0, NULL, 0, &off);
+        g_free(bmp_payload);
         g_free(jpeg_data);
         finalize_compress(item, combined, total_len, filename,
                          base_path_len, jhead_len, y_len, (size_t)0, (size_t)0,
-                         kbmp_len, 0, 0, 0, 0);
+                         kbmp_stored, 0, 0, 0, 0);
     }
     return 0;
 }
@@ -200,29 +207,40 @@ int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
 
     uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
     uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+    uint32_t kbmp_stored = 0;
+    uint8_t *bmp_payload = encode_kept_bitmap(item, &kbmp_stored);
+    if (!bmp_payload && item->diff.kept_bitmap_len > 0) {
+        g_free(y_comp); g_free(cb_comp); g_free(cr_comp);
+        return -1;
+    }
+
     size_t header_size = CMP_MAGIC_LEN + 2 + 2 + 2;
     size_t total_len = header_size
         + 4 + base_path_len + 4 + jhead_len + 12 + 4 + 2
         + 4 + y_comp_len + 4 + cb_comp_len + 4 + cr_comp_len;
-    uint32_t kbmp_len = (uint32_t)item->diff.kept_bitmap_len;
     uint32_t kjpeg_len = (uint32_t)item->diff.kept_jpeg_len;
-    total_len += 4 + kbmp_len + 4 + kjpeg_len + 4 + 0 + 4 + 0 + 4 + 0;
+    total_len += 8 + kbmp_stored + 4 + kjpeg_len + 4 + 0 + 4 + 0 + 4 + 0;
 
     uint8_t *combined = g_malloc(total_len);
-    if (!combined) { g_free(y_comp); g_free(cb_comp); g_free(cr_comp); return -1; }
+    if (!combined) {
+        g_free(bmp_payload);
+        g_free(y_comp); g_free(cb_comp); g_free(cr_comp);
+        return -1;
+    }
 
     size_t offset = 0;
     write_cmp_header(combined, item, base_path_len, jhead_len, &offset);
     write_cmp_diff_data(combined, y_comp, y_comp_len, cb_comp, cb_comp_len,
                         cr_comp, cr_comp_len, &offset);
-    write_cmp_selective_data(combined, item, kbmp_len, kjpeg_len,
+    write_cmp_selective_data(combined, item, bmp_payload, kbmp_stored, kjpeg_len,
                             NULL, 0, NULL, 0, NULL, 0, &offset);
+    g_free(bmp_payload);
     g_free(y_comp); g_free(cb_comp); g_free(cr_comp);
 
     finalize_compress(item, combined, total_len, filename,
                      base_path_len, jhead_len,
                      y_comp_len, cb_comp_len, cr_comp_len,
-                     kbmp_len, kjpeg_len, 0, 0, 0);
+                     kbmp_stored, kjpeg_len, 0, 0, 0);
     return 0;
 }
 

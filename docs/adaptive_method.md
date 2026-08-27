@@ -154,7 +154,7 @@ flowchart TD
 | D1 | kept DCT 编码 | `selective_encode_kept_dct`：把 kept 子图的原始 DCT 块按 bitmap 挑出，`jpeg_encode_dct_to_mem`（include_header=0）编码成 kept_jpeg |
 | D2 | 游程编码 | `rle_encode_all_planes`：Y/Cb/Cr 三平面各自 `rle_encode_zeros`——**专门压零游程**（`0, len` 形式，len>255 分片，255 满片后补 0 终止标记防歧义） |
 | D3 | zstd | 三平面 RLE 流分别 `ZSTD_compress`（`ZSTD_COMPRESS_LEVEL`） |
-| D4 | CMP 布局 | header + y/cb/cr 压缩流 + kept_bitmap + kept_jpeg；**无 DCT 残差**（有损方法不需要） |
+| D4 | CMP 布局 | header + y/cb/cr 压缩流 + `kept_bitmap（u32 stored_len + u32 orig_len + zstd 载荷；stored==orig 时为 raw 回退，无收益不增大）` + kept_jpeg；**无 DCT 残差**（有损方法不需要） |
 | D5 | 统计 | `finalize_compress` 累加各 section 大小到 exp_stats |
 
 ---

@@ -172,17 +172,35 @@ static int cmp_parse_non_imdedup_data(const uint8_t *data, size_t data_len, size
         *offset += cmp->cr_comp_len;
     }
 
-    /* kept_bitmap */
+    /* kept_bitmap: u32 stored_len + u32 orig_len + 载荷
+     * 载荷为 zstd 压缩位图; stored_len == orig_len 时为未压缩回退 */
     if (*offset + 4 > data_len) return -1;
-    cmp->kept_bitmap_len = read_u32(data + *offset);
+    uint32_t kbmp_stored = read_u32(data + *offset);
+    *offset += 4;
+    if (*offset + 4 > data_len) return -1;
+    uint32_t kbmp_orig = read_u32(data + *offset);
     *offset += 4;
 
-    if (cmp->kept_bitmap_len > 0) {
-        if (*offset + cmp->kept_bitmap_len > data_len) return -1;
-        cmp->kept_bitmap = g_malloc(cmp->kept_bitmap_len);
-        if (!cmp->kept_bitmap) return -1;
-        memcpy(cmp->kept_bitmap, data + *offset, cmp->kept_bitmap_len);
-        *offset += cmp->kept_bitmap_len;
+    cmp->kept_bitmap_len = kbmp_orig;
+
+    if (kbmp_stored > 0) {
+        if (kbmp_orig == 0 || *offset + kbmp_stored > data_len) return -1;
+
+        if (kbmp_stored == kbmp_orig) {
+            cmp->kept_bitmap = g_malloc(kbmp_orig);
+            if (!cmp->kept_bitmap) return -1;
+            memcpy(cmp->kept_bitmap, data + *offset, kbmp_orig);
+        } else {
+            size_t dest_len = 0;
+            cmp->kept_bitmap = decompress_plane_zstd(data + *offset, kbmp_stored,
+                                                     kbmp_orig, &dest_len);
+            if (!cmp->kept_bitmap || dest_len != kbmp_orig) {
+                fprintf(stderr, "[restore] kept_bitmap 解压失败或长度不符 "
+                                "(orig=%u)\n", kbmp_orig);
+                return -1;
+            }
+        }
+        *offset += kbmp_stored;
     }
 
     /* kept_jpeg */

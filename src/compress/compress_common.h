@@ -64,6 +64,9 @@ int rle_encode_all_planes(pipe_item_t *item,
                           uint8_t **cr_rle_out, size_t *cr_rle_len_out,
                           const char *filename);
 
+/* kept_bitmap zstd 编码载荷 (返回调用方释放的缓冲; 失败返回 NULL) */
+uint8_t *encode_kept_bitmap(const pipe_item_t *item, uint32_t *out_len);
+
 /* cmp 文件格式写入函数 (来自 compress_format.c) */
 void write_cmp_header(uint8_t *combined, pipe_item_t *item,
                      uint32_t base_path_len, uint32_t jhead_len, size_t *offset);
@@ -72,7 +75,8 @@ void write_cmp_diff_data(uint8_t *combined,
                         uint8_t *cb_comp, size_t cb_comp_len,
                         uint8_t *cr_comp, size_t cr_comp_len, size_t *offset);
 void write_cmp_selective_data(uint8_t *combined, pipe_item_t *item,
-                             uint32_t kbmp_len, uint32_t kjpeg_len,
+                             const uint8_t *kbmp_payload, uint32_t kbmp_stored,
+                             uint32_t kjpeg_len,
                              uint8_t *yr_res_comp, uint32_t yr_comp_len,
                              uint8_t *cbr_res_comp, uint32_t cbr_comp_len,
                              uint8_t *crr_res_comp, uint32_t crr_comp_len,

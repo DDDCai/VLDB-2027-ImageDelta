@@ -67,7 +67,7 @@ compress_adaptive_signed_quant的逻辑与compress_pixel_entropy相同，为什�
 <!-- 给recompress和pxdedup的log打印设限 -->
 <!-- jxl似乎没必要经历decode -->
 
-kept_bmp是不是也要压缩？
+<!-- kept_bmp是不是也要压缩？ -->
 
 现在的signed-diff方法里：entropy默认统计每个子图的分布然后计算每个子图的熵值。但实际上某些那些已经确定存在|diff|>127的子图一定会保留，所以没必要计算它们的熵值。或者说，更大范围上来讲，应该根据传入的kept_bitmap来跳过那些已经被标记为1的子图。
 
@@ -80,6 +80,8 @@ recompress要不改成用原head压缩吧
 跟原大小比较，如果大于原大小就放弃压缩
 
 <!-- 要分开统计压缩率：非base压缩率；base压缩率；总压缩率。 -->
+
+exp_stats_diff_hist_add等统计宏似乎不是以宏控制编译的方式写的
 
 数据集：DCT块位置相同且内容也相同（tb）；DCT块位置相同但内容不同（加水印时质量改变）；DCT块位置不同（平移、旋转、翻转）；三者混合总测试。
 

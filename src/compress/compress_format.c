@@ -66,21 +66,58 @@ void write_cmp_diff_data(uint8_t *combined,
 }
 
 /**
+ * encode_kept_bitmap - 编码 kept_bitmap 写入载荷 (zstd 压缩, 无收益回退 raw)
+ *
+ * 格式契约 (与 restore_common.c 解析端一致):
+ *   u32 stored_len + u32 orig_len + payload
+ *   stored_len == orig_len → payload 为未压缩原始位图
+ *
+ * 返回新分配的载荷缓冲 (调用方负责 g_free), *out_len 为存储长度。
+ * 位图为空或失败返回 NULL (*out_len = 0)。
+ */
+uint8_t *encode_kept_bitmap(const pipe_item_t *item, uint32_t *out_len)
+{
+    size_t orig = item->diff.kept_bitmap_len;
+    if (!item->diff.kept_bitmap || orig == 0) { *out_len = 0; return NULL; }
+
+    /* 位图内容高度规律 (Y 段低熵, Cb/Cr 段常为全 1), zstd 收益显著 */
+    size_t comp_len = 0;
+    uint8_t *comp = compress_plane_zstd(item->diff.kept_bitmap, orig, &comp_len);
+    if (comp && comp_len < orig) {
+        *out_len = (uint32_t)comp_len;
+        return comp;
+    }
+    g_free(comp);
+
+    /* 回退: 压缩无收益, 存原始 */
+    uint8_t *raw = g_malloc(orig);
+    if (!raw) { *out_len = 0; return NULL; }
+    memcpy(raw, item->diff.kept_bitmap, orig);
+    *out_len = (uint32_t)orig;
+    return raw;
+}
+
+/**
  * write_cmp_selective_data - 写入选择性差量的额外数据
  * (非 selective/entropy 方法时, 长度字段为 0, 无数据体)
+ * kbmp_payload 为 encode_kept_bitmap() 的产物 (zstd 载荷或 raw 回退),
+ * 实际写入 u32 stored + u32 orig + payload。
  */
 void write_cmp_selective_data(uint8_t *combined, pipe_item_t *item,
-                             uint32_t kbmp_len, uint32_t kjpeg_len,
+                             const uint8_t *kbmp_payload, uint32_t kbmp_stored,
+                             uint32_t kjpeg_len,
                              uint8_t *yr_res_comp, uint32_t yr_comp_len,
                              uint8_t *cbr_res_comp, uint32_t cbr_comp_len,
                              uint8_t *crr_res_comp, uint32_t crr_comp_len,
                              size_t *offset)
 {
-    /* kept bitmap */
-    write_u32_le(combined + *offset, kbmp_len);               *offset += 4;
-    if (kbmp_len > 0 && item->diff.kept_bitmap) {
-        memcpy(combined + *offset, item->diff.kept_bitmap, kbmp_len);
-        *offset += kbmp_len;
+    /* kept bitmap: u32 stored_len + u32 orig_len + payload */
+    write_u32_le(combined + *offset, kbmp_stored);              *offset += 4;
+    write_u32_le(combined + *offset,
+                 (uint32_t)item->diff.kept_bitmap_len);         *offset += 4;
+    if (kbmp_stored > 0 && kbmp_payload) {
+        memcpy(combined + *offset, kbmp_payload, kbmp_stored);
+        *offset += kbmp_stored;
     }
 
     /* kept jpeg */
@@ -137,7 +174,8 @@ void finalize_compress(pipe_item_t *item, uint8_t *combined, size_t total_len,
         CMP_MAGIC_LEN + 2 + 2 + 2 + 4 + 4 + 12 + 6,
         base_path_len, jhead_len,
         4 + y_comp_len, 4 + cb_comp_len, 4 + cr_comp_len,
-        4 + kbmp_len, 4 + kjpeg_len,
+        /* kept_bitmap 段含双长度字段 (u32 stored + u32 orig) */
+        (kbmp_len > 0 ? 8 + kbmp_len : 4), 4 + kjpeg_len,
         4 + yr_comp_len, 4 + cbr_comp_len, 4 + crr_comp_len,
         0, 0);
 
