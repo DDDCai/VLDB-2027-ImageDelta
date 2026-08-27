@@ -70,7 +70,11 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
     }
 
     char out_path[MAX_PATH_LEN];
-    snprintf(out_path, sizeof(out_path), "%s/%s", odir, item->output_path);
+    int n = snprintf(out_path, sizeof(out_path), "%s/%s", odir, item->output_path);
+    if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "[pipe_write] 输出路径过长: %s/%s\n", odir, item->output_path);
+        return -1;
+    }
 
     /* 创建输出文件的父目录 (output_path 可能含子目录结构, 需逐级创建) */
     {

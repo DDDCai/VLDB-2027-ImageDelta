@@ -11,7 +11,7 @@ CompileFlags:
     - -I/home/dc/atc26/libjpeg-turbo-1.5.2/install-simd/include
     - -I/usr/include/glib-2.0
     - -I/usr/lib64/glib-2.0/include
-    - -DMETHOD=2
+    - -DMETHOD=10
     - -DDEBUG_DIFF_VISUALIZE=0
     - -DDEBUG_DIFF_DISTRIBUTION=0
     - -DDEBUG_SECTION_SIZE=0

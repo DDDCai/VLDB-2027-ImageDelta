@@ -1,6 +1,7 @@
 /**
- * restore_adaptive.c - METHOD_ADAPTIVE 恢复
+ * restore_adaptive.c - 自适应双路径恢复 (compass 共享)
  *
+ * METHOD_ADAPTIVE 作为独立方法已删除; 本文件由 restore_by_compass 调用,
  * 根据 cmp->flags 的 CMP_FLAG_ADAPTIVE_DCT_SUB 位选择恢复路径:
  *
  *   DCT_SUB 路径:

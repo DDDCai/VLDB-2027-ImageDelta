@@ -194,43 +194,6 @@ int create_fitted_base_image(
 
 #if DEBUG_DIFF_VISUALIZE
 
-void visualize_dct_diff(const char *base_name,
-                        const char *comp_name,
-                        const int16_t *diff, size_t diff_len,
-                        int blocks_w, int blocks_h,
-                        const char *output_dir)
-{
-    if (!diff || diff_len == 0 || blocks_w <= 0 || blocks_h <= 0)
-        return;
-
-    int img_w = blocks_w * 8;
-    int img_h = blocks_h * 8;
-    size_t total_coeffs = (size_t)blocks_w * blocks_h * 64;
-    size_t coeff_count = diff_len / sizeof(int16_t);
-    if (coeff_count > total_coeffs) coeff_count = total_coeffs;
-
-    uint8_t *img = (uint8_t *)g_malloc0((size_t)img_w * img_h);
-    if (!img) return;
-
-    /* 每个 int16_t XOR 差量映射为一个像素:
-     * 视为 uint16_t, 范围 [0,65535], 映射到 [0,255]
-     * 映射公式: pixel = (uint16_t)value * 255 / 65535
-     * 即 pixel = value >> 8 (近似, 精度足够) */
-    for (size_t i = 0; i < coeff_count; i++) {
-        uint16_t val = (uint16_t)diff[i];
-        img[i] = (uint8_t)(val >> 8);
-    }
-
-    char path[MAX_PATH_LEN * 2];
-    snprintf(path, sizeof(path), "%s/%s.%s.diff.jpg",
-             output_dir, base_name, comp_name);
-    if (write_gray_jpeg(path, img, img_w, img_h) == 0)
-        DPRINTF("[pipe_diff:vis] 差量可视化已写入: %s (%dx%d)\n",
-               path, img_w, img_h);
-
-    g_free(img);
-}
-
 void visualize_pixel_diff(const char *base_name,
                           const char *comp_name,
                           const uint8_t *diff, size_t diff_len,

@@ -40,17 +40,8 @@ static int restore_single(const char *cmp_path, const char *rel_path, const char
     DPRINTF("[restore] cmp 解析成功: base=%s, diff_method=%u, compress=%u\n",
            cmp.base_path, cmp.diff_method, cmp.compress_method);
 
-    /* 仅支持已知方法的恢复 */
-    if (cmp.diff_method != METHOD_DCT_XOR &&
-        cmp.diff_method != METHOD_PIXEL_SUB &&
-        cmp.diff_method != METHOD_PIXEL_ENTROPY &&
-        cmp.diff_method != METHOD_IMDEDUP &&
-        cmp.diff_method != METHOD_PIXEL_SUB_PNG &&
-        cmp.diff_method != METHOD_DELTA_JPEG &&
-        cmp.diff_method != METHOD_DELTA_QUANT &&
-        cmp.diff_method != METHOD_DELTA_SIGNED_QUANT &&
-        cmp.diff_method != METHOD_DCT_SUB &&
-        cmp.diff_method != METHOD_ADAPTIVE &&
+    /* 仅支持当前保留的两个方法的恢复 */
+    if (cmp.diff_method != METHOD_IMDEDUP &&
         cmp.diff_method != METHOD_COMPASS) {
         fprintf(stderr, "[restore] 不支持的差量方法 (diff_method=%u)\n", cmp.diff_method);
         cmp_data_free(&cmp);
@@ -105,26 +96,8 @@ static int restore_single(const char *cmp_path, const char *rel_path, const char
     int ret = -1;
 
     /* 根据差量方法调用相应的恢复函数 */
-    if (cmp.diff_method == METHOD_PIXEL_SUB) {
-        ret = restore_by_pixel(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_PIXEL_SUB_PNG) {
-        ret = restore_by_pixel_png(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_DCT_XOR) {
-        ret = restore_by_dct(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_PIXEL_ENTROPY) {
-        ret = restore_by_selective(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_IMDEDUP) {
+    if (cmp.diff_method == METHOD_IMDEDUP) {
         ret = restore_by_imdedup(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_DELTA_JPEG) {
-        ret = restore_by_delta_jpeg(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_DELTA_QUANT) {
-        ret = restore_by_quant(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_DELTA_SIGNED_QUANT) {
-        ret = restore_by_signed_quant(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_DCT_SUB) {
-        ret = restore_by_dct_sub(output_path, &cmp, base_dct, cur_bw, cur_bh);
-    } else if (cmp.diff_method == METHOD_ADAPTIVE) {
-        ret = restore_by_adaptive(output_path, &cmp, base_dct, cur_bw, cur_bh);
     } else if (cmp.diff_method == METHOD_COMPASS) {
         ret = restore_by_compass(output_path, &cmp, base_dct, cur_bw, cur_bh);
     }

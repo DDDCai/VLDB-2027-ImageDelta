@@ -25,8 +25,9 @@ extern double iqa_psnr(const uint8_t *a, const uint8_t *b, int w, int h);
 extern double iqa_ssim(const uint8_t *a, const uint8_t *b, int w, int h);
 
 const iqa_method_t iqa_methods[] = {
-    { "psnr", iqa_psnr, 40.0, 100.0 },   // > 40; ==100 完全一致
-    { "ssim", iqa_ssim, 0.95, 1.0  },   // > 0.95; ==1.0 完全一致
+    /* 低/中分界 mid_threshold, 达标阈值 threshold, 完美分值 perfect */
+    { "psnr", iqa_psnr, 30.0, 40.0, 100.0 },   // <30 较差; 30~40 中等; >=40 达标; ==100 完全一致
+    { "ssim", iqa_ssim,  0.9,  0.95,  1.0 },   // <0.9 较差; 0.9~0.95 中等; >=0.95 达标; ==1.0 完全一致
     /* LPIPS 用 Python 脚本: python3 iqa/lpips_torch.py <a> <b> [alex|vgg|squeeze] */   // < 0.05; ==0 完全一致
 };
 const int iqa_method_count = sizeof(iqa_methods) / sizeof(iqa_methods[0]);
@@ -181,12 +182,14 @@ int main(int argc, char **argv)
 
     /* 查找方法 */
     iqa_func_t iqa_func = NULL;
+    double mid_threshold = 0.0;
     double threshold = 0.0;
     double perfect_val = -1.0;   /* -1 表示无完美统计 */
     const char *unit = "";
     for (int i = 0; i < iqa_method_count; i++) {
         if (strcasecmp(iqa_methods[i].name, method_name) == 0) {
             iqa_func = iqa_methods[i].func;
+            mid_threshold = iqa_methods[i].mid_threshold;
             threshold = iqa_methods[i].threshold;
             perfect_val = iqa_methods[i].perfect;
             if (strcasecmp(method_name, "psnr") == 0)
@@ -220,9 +223,13 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        double   sum          = 0.0;
+        double   sum          = 0.0;   /* 全部样本累计 (包含完全一致) */
+        double   sum_np       = 0.0;   /* 非完全一致样本累计 */
+        int      np_cnt       = 0;     /* 非完全一致样本数 */
         int      count        = 0;
-        int      below        = 0;   /* 低于阈值的不达标文件数 */
+        int      bad          = 0;   /* 低于 mid_threshold 的较差文件数 */
+        int      mid_cnt      = 0;   /* 位于 [mid_threshold, threshold) 的中等文件数 */
+        int      good_cnt     = 0;   /* 达到 threshold 的达标文件数 */
         int      perfect_cnt  = 0;   /* 等于完美分值 (完全一致) 的文件数 */
         struct dirent *ent;
 
@@ -285,11 +292,19 @@ int main(int argc, char **argv)
 #endif
                 sum += score;
                 count++;
-                if (score < threshold)
-                    below++;
+                if (score < mid_threshold)
+                    bad++;
+                else if (score < threshold)
+                    mid_cnt++;
+                else
+                    good_cnt++;
                 if (perfect_val >= 0.0 &&
                     score >= perfect_val - 1e-9 && score <= perfect_val + 1e-9)
                     perfect_cnt++;
+                else {
+                    sum_np += score;
+                    np_cnt++;
+                }
 
                 free(po); free(pr);
             }
@@ -301,8 +316,19 @@ int main(int argc, char **argv)
         dir_cleanup();
 
         if (count > 0) {
-            printf("\n  均值 (%d 文件): %.4f%s\n", count, sum / count, unit);
-            printf("  不达标 (低于 %.2f): %d 张\n", threshold, below);
+            printf("\n  均值 (全部 %d 文件): %.4f%s\n", count, sum / count, unit);
+            if (np_cnt > 0)
+                printf("  均值 (排除 %d 张完全一致, %d 文件): %.4f%s\n",
+                       perfect_cnt, np_cnt, sum_np / np_cnt, unit);
+            else
+                printf("  排除完全一致后无差异样本\n");
+            printf("  质量分段:\n");
+            printf("    较差 (%s < %.2f)          : %d 张\n",
+                   method_name, mid_threshold, bad);
+            printf("    中等 (%.2f ≤ %s < %.2f) : %d 张\n",
+                   mid_threshold, method_name, threshold, mid_cnt);
+            printf("    达标 (%s ≥ %.2f)         : %d 张\n",
+                   method_name, threshold, good_cnt);
             if (perfect_val >= 0.0)
                 printf("  完全一致 (等于 %.2f): %d 张\n", perfect_val, perfect_cnt);
         } else {

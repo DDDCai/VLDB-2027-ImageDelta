@@ -1,6 +1,7 @@
 /**
- * compress_adaptive.c - 自适应压缩 (METHOD_ADAPTIVE)
+ * compress_adaptive.c - 自适应压缩 (compass 共享压缩器)
  *
+ * METHOD_ADAPTIVE 作为独立方法已删除, 本文件现由 METHOD_COMPASS 使用。
  * 根据 diff 阶段设置的标志, 动态选择压缩方式:
  *
  *   CMP_FLAG_ADAPTIVE_DCT_SUB 已设置:

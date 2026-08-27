@@ -75,7 +75,7 @@ kept_bmp是不是也要压缩？
 
 recompress要不改成用原head压缩吧
 
-BD-Rate是什么
+<!-- BD-Rate是什么 -->
 
 跟原大小比较，如果大于原大小就放弃压缩
 

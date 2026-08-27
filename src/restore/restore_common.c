@@ -313,14 +313,6 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
             }
             break;
 
-        case METHOD_PIXEL_ENTROPY:
-        case METHOD_DELTA_JPEG:
-        case METHOD_DELTA_QUANT:
-        case METHOD_DELTA_SIGNED_QUANT:
-        case METHOD_PIXEL_SUB:
-        case METHOD_DCT_XOR:
-        case METHOD_DCT_SUB:
-        case METHOD_ADAPTIVE:
         case METHOD_COMPASS:
             /* 非 IMDEDUP 方法共享相同的数据结构 */
             if (cmp_parse_non_imdedup_data(data, data_len, &offset, cmp) != 0) {

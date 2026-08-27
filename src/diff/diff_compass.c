@@ -26,9 +26,6 @@ extern int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
 extern int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px);
 
-/* 复用 signed_quant 的共享辅助 (diff_signed_quant.c) */
-extern int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
-
 /* ============================================================
  *  几何变换
  *

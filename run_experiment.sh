@@ -5,10 +5,12 @@
 # 用法:
 #   ./run_experiment.sh                    # 运行所有默认实验
 #   ./run_experiment.sh -d <输入目录>      # 指定输入目录
+#   ./run_experiment.sh -o <输出目录>      # 指定实验结果输出目录
+#   ./run_experiment.sh -r <恢复目录>      # 指定恢复结果目录
 #   ./run_experiment.sh -l                 # 只列出实验配置, 不运行
 #   ./run_experiment.sh -e <实验编号>      # 只运行指定编号的实验 (逗号分隔, 如 0,2,4)
 #
-# 实验结果保存在 test/output/<实验名>/ 目录下
+# 实验结果默认保存在 test/output/<实验名>/ 目录下
 
 set -euo pipefail
 
@@ -22,25 +24,11 @@ BIN="./bin/image_dedup"
 
 # 实验配置列表:
 #   格式: "METHOD编号|名称|DEBUG_DIFF_VISUALIZE|说明"
-# METHOD:
-#   0 = METHOD_PIXEL_SUB         (像素减法 + zstd)
-#   1 = METHOD_DCT_XOR           (DCT域XOR + zstd)
-#   2 = METHOD_PIXEL_ENTROPY     (选择性像素-熵值 + zstd)
-#   3 = METHOD_IMDEDUP           (DCT块去重 + zstd)
-#   4 = METHOD_PIXEL_SUB_PNG     (像素减法 + PNG_pred+zstd)
-#   9 = METHOD_ADAPTIVE          (自适应 DCT_SUB / SIGNED_QUANT)
-#  10 = METHOD_COMPASS           (旋转/翻转自适应 + 特征投票变换检测)
+# METHOD (仅保留稳定方法, ID 与历史版本一致):
+#   3  = METHOD_IMDEDUP           (DCT块去重 + zstd)
+#  10 = METHOD_COMPASS            (旋转/翻转自适应 + 特征投票变换检测)
 EXPERIMENTS=(
-    "0|PixelSub_zstd|0|像素减法 + zstd压缩"
-    "1|DCTXOR_zstd|0|DCT域XOR + zstd压缩"
-    "2|PixelEntropy_zstd|0|选择性像素(熵值判定) + zstd压缩"
     "3|ImDedup_zstd|0|DCT块去重 + zstd压缩"
-    "4|PixelSub_PNGzstd|0|像素减法 + PNG_pred+zstd压缩"
-    "5|PixelEntropy_JPEG|0|选择性像素(熵值判定) + JPEG差量"
-    "6|PixelEntropy_QUANT|0|选择性像素(熵值判定) + QUANT差量"
-    "7|PixelEntropy_SIGNED_QUANT|0|选择性像素(熵值判定) + SIGNED_QUANT差量"
-    "8|DCTSub_zstd|0|DCT域减法差量 + zstd压缩"
-    "9|Adaptive|0|自适应 DCT_SUB(无损) / SIGNED_QUANT"
     "10|Compass|0|旋转/翻转自适应(特征投票检测变换)"
 )
 
@@ -74,6 +62,8 @@ usage() {
     echo "用法: $0 [选项]"
     echo "选项:"
     echo "  -d <目录>    指定输入图片目录 (默认: test/input/)"
+    echo "  -o <目录>    指定实验结果输出目录 (默认: test/output/)"
+    echo "  -r <目录>    指定恢复结果目录 (默认: test/restore/)"
     echo "  -l           只列出实验配置, 不运行"
     echo "  -e <编号>    只运行指定编号的实验 (逗号分隔, 如 0,2,4)"
     echo "  -h           显示帮助"
@@ -82,16 +72,7 @@ usage() {
 
 method_name() {
     case $1 in
-        0) echo "PixelSub+zstd" ;;
-        1) echo "DCTXOR+zstd" ;;
-        2) echo "PixelEntropy+zstd" ;;
         3) echo "ImDedup+zstd" ;;
-        4) echo "PixelSub+PNGzstd" ;;
-        5) echo "DeltaJPEG+zstd" ;;
-        6) echo "DeltaQuant+zstd" ;;
-        7) echo "SignedQuant+zstd" ;;
-        8) echo "DCTSub+zstd" ;;
-        9) echo "Adaptive" ;;
         10) echo "Compass" ;;
         *) echo "Unknown" ;;
     esac
@@ -147,11 +128,11 @@ run_single() {
     time "${BIN}" -c "${INPUT_DIR}" "${out_dir}" > "${compress_log}" 2>&1
 
     # 恢复
-    # echo "[3/4] 恢复..."
-    # mkdir -p "${restore_dir}"
-    # local restore_log="${restore_dir}/restore.log"
-    # "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
-    # echo "      日志: ${restore_log}"
+    echo "[3/4] 恢复..."
+    mkdir -p "${restore_dir}"
+    local restore_log="${restore_dir}/restore.log"
+    "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
+    echo "      日志: ${restore_log}"
 
     # 统计
     echo "[4/4] 统计..."
@@ -199,9 +180,11 @@ run_single() {
 LIST_ONLY=0
 RUN_IDS=""
 
-while getopts "d:le:h" opt; do
+while getopts "d:lo:r:e:h" opt; do
     case $opt in
         d) INPUT_DIR="$OPTARG" ;;
+        o) RESULTS_DIR="$OPTARG" ;;
+        r) RESTORE_DIR="$OPTARG" ;;
         l) LIST_ONLY=1 ;;
         e) RUN_IDS="$OPTARG" ;;
         h) usage ;;

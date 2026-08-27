@@ -17,10 +17,11 @@ typedef double (*iqa_func_t)(const uint8_t *a, const uint8_t *b,
                               int width, int height);
 
 typedef struct {
-    const char *name;      /* 命令行参数名, 如 "psnr" */
-    iqa_func_t  func;      /* 评分函数指针 */
-    double      threshold; /* 达标阈值: 低于该值的文件计为不达标 (如 psnr=40, ssim=0.95) */
-    double      perfect;   /* 完美分值: 等于该值的文件计为完美一致 (如 psnr=100, ssim=1.0) */
+    const char *name;          /* 命令行参数名, 如 "psnr" */
+    iqa_func_t  func;          /* 评分函数指针 */
+    double      mid_threshold; /* 中/低分界: 低于该值计为质量较差 (如 psnr=30, ssim=0.9) */
+    double      threshold;     /* 达标阈值: 低于该值的文件计为不达标 (如 psnr=40, ssim=0.95) */
+    double      perfect;       /* 完美分值: 等于该值的文件计为完美一致 (如 psnr=100, ssim=1.0) */
 } iqa_method_t;
 
 extern const iqa_method_t iqa_methods[];

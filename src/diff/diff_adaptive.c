@@ -1,15 +1,16 @@
 /**
- * diff_adaptive.c - 自适应差量计算 (METHOD_ADAPTIVE)
+ * diff_adaptive.c - 自适应双路径差量计算 (compass 共享路径)
  *
- * 根据 cur 与 base 的 DCT 块对齐情况, 自动选择最优差量方法:
+ * METHOD_ADAPTIVE 作为独立方法已删除; 本文件的 DCT_SUB / SIGNED_QUANT
+ * 双路径现供 METHOD_COMPASS 使用 (入口见 diff_compass.c):
  *
  *   1. DCT 块对齐 (offset_x % 8 == 0 && offset_y % 8 == 0):
  *      使用改进版 DCT_SUB: 按 feature 坐标对齐, 重叠区域 requant 后算差量,
  *      非重叠区域保留 cur 原始 DCT, 拼成完整 DCT 图。
  *      优势: 字节级精确无损压缩和恢复。
  *
- *   2. DCT 块不对齐:
- *      退化到 DELTA_SIGNED_QUANT: 像素域带符号有损量化差量。
+ *   2. DCT 块不对齐或旋转/翻转:
+ *      退化到像素域带符号有损量化差量 (SIGNED_QUANT)。
  *
  * 通过 diff.flags 的 CMP_FLAG_ADAPTIVE_DCT_SUB 位区分两种路径。
  */
@@ -24,34 +25,6 @@
  *   - DC: 差量 |v|<=1023 时相邻块 DC 差值至多 ~2046, 仍在安全边界内
  * 差量超过此限值的块改存原始 cur 系数, 恢复时不与 base 相加。 */
 #define DCT_SUB_COEF_LIMIT  1023
-
-/* 复用 signed_quant 的共享函数 */
-extern int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
-extern int selective_compute_pixel_diff_s16(pipe_item_t *item,
-    const pipe_item_t *base_item,
-    int16_t offset_x_px, int16_t offset_y_px,
-    int *out_need_layout_opt,
-    int16_t **out_y_diff, size_t *out_y_size,
-    int16_t **out_cb_diff, size_t *out_cb_size,
-    int16_t **out_cr_diff, size_t *out_cr_size);
-extern void selective_zero_kept_regions(uint8_t *diff, int plane_w, int plane_h,
-    int grid_size, const uint8_t *kept_bmp, int sg_cols, int sg_rows);
-extern void selective_finalize_output(pipe_item_t *item,
-    uint8_t *kept_bmp, size_t total_bmp_len,
-    int sg_y_cols, int sg_y_rows,
-    int sg_cb_cols, int sg_cb_rows,
-    int sg_cr_cols, int sg_cr_rows,
-    int grid, int kept_count,
-    size_t y_size, size_t cb_size);
-extern int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h,
-    int chr_w, int chr_h, int need_layout_opt,
-    int16_t offset_x_px, int16_t offset_y_px,
-    const pipe_item_t *base_item,
-    uint8_t *kept_bmp,
-    int sg_y_cols, int sg_y_rows,
-    int sg_cb_cols, int sg_cb_rows,
-    int sg_cr_cols, int sg_cr_rows,
-    size_t bmp_y_len, size_t bmp_cb_len, size_t bmp_cr_len);
 
 /* ============================================================
  *  DCT_SUB 路径: 按 feature 坐标对齐的改进版 DCT 域差量
@@ -440,7 +413,7 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
 }
 
 /* ============================================================
- *  signed_quant 内部辅助函数 (从 diff_signed_quant.c 复制)
+ *  signed_quant 内部辅助函数
  * ============================================================ */
 
 static void scan_subgrid_overflow(const int16_t *diff_s16,

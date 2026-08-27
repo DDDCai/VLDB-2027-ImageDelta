@@ -123,7 +123,14 @@ int create_fitted_base_image(
     const uint8_t *jpeg_head, size_t jpeg_head_len,
     image_t **fitted_img_out);
 
-/* 选择性差量共享函数 (diff_selective.c 中定义, compress_general.c 也需要调用) */
+/* 选择性差量共享函数 (diff_selective.c 中定义)
+ * 当前作为 compass (SIGNED_QUANT 路径) 的共享底层 */
+
+/**
+ * selective_init_check - 差量初始化检查 / base_item 获取
+ */
+int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
+
 /**
  * selective_zero_kept_regions - 将差量图中被保留的子图区域填0
  */
@@ -132,20 +139,7 @@ void selective_zero_kept_regions(uint8_t *diff, int plane_w, int plane_h,
                                   const uint8_t *kept_bmp,
                                   int sg_cols, int sg_rows);
 
-/**
- * selective_compute_dct_residual - 计算非保留区域的 DCT 残差
- * 对非保留区域: orig_dct XOR sim_dct; 保留区域填0
- */
-void selective_compute_dct_residual(pipe_item_t *item,
-                                      const uint8_t *p_cur_y, const uint8_t *p_cur_cb, const uint8_t *p_cur_cr,
-                                      int w, int h, int chr_w, int chr_h,
-                                      const uint8_t *bmp_y, const uint8_t *bmp_cb, const uint8_t *bmp_cr,
-                                      int sg_y_cols, int sg_y_rows,
-                                      int sg_cb_cols, int sg_cb_rows,
-                                      int sg_cr_cols, int sg_cr_rows,
-                                      int grid);
-
-/* 熵值判定共享函数 (diff_selective.c 中定义, diff_entropy.c 中调用) */
+/* 熵值判定共享函数 (diff_selective.c 中定义, 供 compass 的 SIGNED_QUANT 路径使用) */
 void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
                         int grid_size,
                         uint32_t (*histograms)[256], int *sg_counts,
@@ -161,18 +155,7 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                       int base_w, int base_h,
                       int grid_size);
 
-/* entropy_classify_subgrids - 共享函数，diff_entropy.c / diff_quant.c 共用 */
-int entropy_classify_subgrids(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
-                               int need_layout_opt,
-                               int16_t offset_x_px, int16_t offset_y_px,
-                               const pipe_item_t *base_item,
-                               uint8_t **out_kept_bmp, int *out_sg_y_cols, int *out_sg_y_rows,
-                               int *out_sg_cb_cols, int *out_sg_cb_rows,
-                               int *out_sg_cr_cols, int *out_sg_cr_rows,
-                               size_t *out_bmp_y_len, size_t *out_bmp_cb_len, size_t *out_bmp_cr_len,
-                               int *out_kept_count);
-
-/* entropy_classify_subgrids_merge - OR-merge 变体，用于 signed_quant 等已有 bmp 的场景 */
+/* entropy_classify_subgrids_merge - OR-merge 变体，供 compass SIGNED_QUANT 路径的已有 bmp 合并场景 */
 int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
                                      int need_layout_opt,
                                      int16_t offset_x_px, int16_t offset_y_px,
@@ -192,13 +175,18 @@ int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       int16_t **out_cb_diff, size_t *out_cb_size,
                                       int16_t **out_cr_diff, size_t *out_cr_size);
 
-#if DEBUG_DIFF_VISUALIZE
-void visualize_dct_diff(const char *base_name,
-                        const char *comp_name,
-                        const int16_t *diff, size_t diff_len,
-                        int blocks_w, int blocks_h,
-                        const char *output_dir);
+/**
+ * selective_finalize_output - 设置差量输出结构与统计
+ */
+void selective_finalize_output(pipe_item_t *item,
+                                uint8_t *kept_bmp, size_t total_bmp_len,
+                                int sg_y_cols, int sg_y_rows,
+                                int sg_cb_cols, int sg_cb_rows,
+                                int sg_cr_cols, int sg_cr_rows,
+                                int grid, int kept_count,
+                                size_t y_size, size_t cb_size);
 
+#if DEBUG_DIFF_VISUALIZE
 void visualize_pixel_diff(const char *base_name,
                            const char *comp_name,
                            const uint8_t *diff, size_t diff_len,

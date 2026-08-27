@@ -47,7 +47,8 @@ for root, _dirs, fs in os.walk(b_dir):
 files.sort()
 
 scores = []
-LPIPS_THRESHOLD = 0.05  # 大于该值计为不达标
+LPIPS_BAD = 0.15   # 大于该值计为质量较差
+LPIPS_MID = 0.05   # (0.05, 0.15] 计为中等; ≤0.05 达标
 LPIPS_EPS = 1e-6        # 小于该值计为完全一致 (0)
 
 for rel in files:
@@ -64,8 +65,18 @@ for rel in files:
         print(f'  {rel:40s}  lpips_{model} = {d:.6f}')
 
 if scores:
-    above = sum(1 for d in scores if d > LPIPS_THRESHOLD)
+    bad = sum(1 for d in scores if d > LPIPS_BAD)
+    mid_cnt = sum(1 for d in scores if LPIPS_MID < d <= LPIPS_BAD)
+    good = len(scores) - bad - mid_cnt
     zero = sum(1 for d in scores if d <= LPIPS_EPS)
+    nonzero = [d for d in scores if d > LPIPS_EPS]
     print(f'\n  均值 ({len(scores)} 文件): {sum(scores)/len(scores):.4f}')
-    print(f'  不达标 (大于 {LPIPS_THRESHOLD:.2f}): {above} 张')
+    if nonzero:
+        print(f'  均值 (排除 {zero} 张完全一致, {len(nonzero)} 文件): {sum(nonzero)/len(nonzero):.4f}')
+    else:
+        print(f'  排除完全一致后无差异样本')
+    print(f'  质量分段:')
+    print(f'    较差 (lpips > {LPIPS_BAD:.2f})         : {bad} 张')
+    print(f'    中等 ({LPIPS_MID:.2f} < lpips ≤ {LPIPS_BAD:.2f}) : {mid_cnt} 张')
+    print(f'    达标 (lpips ≤ {LPIPS_MID:.2f})         : {good} 张')
     print(f'  完全一致 (等于 0): {zero} 张')

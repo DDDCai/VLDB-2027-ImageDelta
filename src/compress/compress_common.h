@@ -43,8 +43,6 @@ uint8_t *compress_plane(const uint8_t *src, size_t src_len, size_t *dest_len);
 
 /* 各压缩器的独立实现 */
 uint8_t *compress_plane_zstd(const uint8_t *src, size_t src_len, size_t *dest_len);
-uint8_t *png_pred_compress_plane(const uint8_t *src, size_t src_len,
-                                int width, int height, size_t *dest_len);
 
 /* ZSTD 压缩级别 (1-22, >=20 requires much more memory) */
 #ifndef ZSTD_COMPRESS_LEVEL
@@ -53,8 +51,6 @@ uint8_t *png_pred_compress_plane(const uint8_t *src, size_t src_len,
 
 /* 解压单个平面 (供恢复模式使用) */
 uint8_t *decompress_plane_zstd(const uint8_t *src, size_t src_len, size_t expected_len, size_t *dest_len);
-uint8_t *png_pred_decompress_plane(const uint8_t *src, size_t src_len,
-                                   int width, int height, size_t *dest_len);
 uint8_t *cmp_decompress_plane(const uint8_t *src, size_t src_len, size_t expected_len, int method, size_t *dest_len);
 
 /* 游程编解码 */

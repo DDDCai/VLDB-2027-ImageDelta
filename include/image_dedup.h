@@ -64,21 +64,14 @@ typedef enum {
  *  新增方法只需在 method_table 中注册即可。
  * ============================================================ */
 
-/* 方法 ID 定义 */
-#define METHOD_PIXEL_SUB         0   /* 像素减法 + zstd */
-#define METHOD_DCT_XOR           1   /* DCT域XOR + zstd */
-#define METHOD_PIXEL_ENTROPY     2   /* 选择性像素(熵值判定) + zstd */
+/* 方法 ID 定义
+ * 注意: ID 编号与历史版本一致 (旧实验方法已删除, 其编号不复用),
+ * 已产出的 .cmp 文件按此 ID 分发恢复。 */
 #define METHOD_IMDEDUP           3   /* DCT块去重 + zstd */
-#define METHOD_PIXEL_SUB_PNG     4   /* 像素减法 + PNG_pred+zstd */
-#define METHOD_DELTA_JPEG        5   /* 选择性像素(熵值判定) + JPEG差量 */
-#define METHOD_DELTA_QUANT       6   /* 选择性像素(量化差量+熵值判定) + zstd */
-#define METHOD_DELTA_SIGNED_QUANT 7  /* 带符号的有损量化差量(熵值判定) + zstd */
-#define METHOD_DCT_SUB           8   /* DCT域减法差量 + zstd */
-#define METHOD_ADAPTIVE          9   /* 自适应: DCT对齐→DCT_SUB(无损), 否则→SIGNED_QUANT */
 #define METHOD_COMPASS          10   /* 旋转/翻转自适应: 特征投票检测变换, 再走 adaptive 双路径 */
 
 #ifndef METHOD
-#define METHOD  METHOD_PIXEL_ENTROPY
+#define METHOD  METHOD_COMPASS
 #endif
 
 /* DELTA_QUANT 差量量化因子 (diff /= DELTA_QUANT_DIV 后再做熵值分类) */
