@@ -23,13 +23,13 @@ RESTORE_DIR="test/restore/"
 BIN="./bin/image_dedup"
 
 # 实验配置列表:
-#   格式: "METHOD编号|名称|DEBUG_DIFF_VISUALIZE|说明"
+#   格式: "METHOD编号|名称|说明"
 # METHOD (仅保留稳定方法, ID 与历史版本一致):
 #   3  = METHOD_IMDEDUP           (DCT块去重 + zstd)
 #  10 = METHOD_COMPASS            (旋转/翻转自适应 + 特征投票变换检测)
 EXPERIMENTS=(
-    "3|ImDedup_zstd|0|DCT块去重 + zstd压缩"
-    "10|Compass|0|旋转/翻转自适应(特征投票检测变换)"
+    "3|ImDedup_zstd|DCT块去重 + zstd压缩"
+    "10|Compass|旋转/翻转自适应(特征投票检测变换)"
 )
 
 # ==================== 函数定义 ====================
@@ -85,7 +85,7 @@ list_experiments() {
     printf "%-4s %-22s %-16s %s\n" "编号" "名称" "METHOD" "说明"
     echo "------------------------------------------------------------"
     for exp in "${EXPERIMENTS[@]}"; do
-        IFS='|' read -r id name dv desc <<< "$exp"
+        IFS='|' read -r id name desc <<< "$exp"
         local mname
         mname=$(method_name "$id")
         printf "%-4s %-22s %-16s %s\n" "$id" "$name" "$mname" "$desc"
@@ -96,8 +96,7 @@ list_experiments() {
 run_single() {
     local id="$1"
     local name="$2"
-    local dv="$3"
-    local desc="$4"
+    local desc="$3"
 
     local out_dir="${RESULTS_DIR}/${name}"
     local restore_dir="${RESTORE_DIR}/${name}"
@@ -106,7 +105,7 @@ run_single() {
     echo "============================================================"
     echo "  实验 #${id}: ${name}"
     echo "  ${desc}"
-    echo "  METHOD=${id}  DEBUG_DIFF_VISUALIZE=${dv}"
+    echo "  METHOD=${id}"
     echo "============================================================"
 
     # 编译
@@ -115,7 +114,7 @@ run_single() {
     local item_table_max_memory
     item_table_max_memory=$(detect_item_table_max_memory)
     echo "      ITEM_TABLE_MAX_MEMORY=${item_table_max_memory} bytes (机器内存的 60%)"
-    make METHOD="${id}" DEBUG_DIFF_VISUALIZE="${dv}" \
+    make METHOD="${id}" \
          ITEM_TABLE_MAX_MEMORY="${item_table_max_memory}" 2>&1 | tail -1
 
     # 清理并准备输出目录
@@ -166,12 +165,6 @@ run_single() {
     echo "  │ CMP文件数:    ${cmp_count}"
     echo "  └───────────────────────────────────────────────┘"
 
-    if [ "${dv}" = "1" ]; then
-        local vis_count
-        vis_count=$(find "${out_dir}" -name "*.diff.jpg" | wc -l)
-        echo "  差量可视化图: ${vis_count} 张 (在 ${out_dir}/ 下)"
-    fi
-
     echo ""
 }
 
@@ -220,7 +213,7 @@ mkdir -p "${RESULTS_DIR}"
 
 # 运行实验
 for exp in "${EXPERIMENTS[@]}"; do
-    IFS='|' read -r id name dv desc <<< "$exp"
+    IFS='|' read -r id name desc <<< "$exp"
 
     # 如果指定了实验编号, 只运行指定的
     if [ -n "${RUN_IDS}" ]; then
@@ -229,7 +222,7 @@ for exp in "${EXPERIMENTS[@]}"; do
         fi
     fi
 
-    run_single "$id" "$name" "$dv" "$desc"
+    run_single "$id" "$name" "$desc"
 done
 
 echo ""
@@ -245,7 +238,7 @@ printf "  %-22s %-8s %-8s %-12s %-12s %-10s\n" "实验" "总图" "base" "整体�
 echo "  --------------------------------------------------------------------------"
 
 for exp in "${EXPERIMENTS[@]}"; do
-    IFS='|' read -r id name dv desc <<< "$exp"
+    IFS='|' read -r id name desc <<< "$exp"
     out_dir="${RESULTS_DIR}/${name}"
 
     if [ -n "${RUN_IDS}" ]; then

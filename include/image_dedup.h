@@ -47,8 +47,7 @@ typedef enum {
 #define CMP_MAGIC_LEN   4
 #define CMP_VERSION     7          /* v7: 新项目格式, 统一 diff_t */
 
-/* cmp flags 位掩码 */
-#define CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED  0x0001
+/* cmp flags 位掩码 (bit0 历史上为 PIXEL_LAYOUT_OPTIMIZED, 功能已移除, 不再使用) */
 #define CMP_FLAG_ADAPTIVE_DCT_SUB        0x0002  /* 自适应方法使用了 DCT_SUB 路径 */
 
 /* Compass 方法: 旋转/翻转编码 (bits 2-3: 旋转, bits 4-5: 翻转) */

@@ -12,7 +12,6 @@ CompileFlags:
     - -I/usr/include/glib-2.0
     - -I/usr/lib64/glib-2.0/include
     - -DMETHOD=10
-    - -DDEBUG_DIFF_VISUALIZE=0
     - -DDEBUG_DIFF_DISTRIBUTION=0
     - -DDEBUG_SECTION_SIZE=0
     - -DDEBUG_PRINTF=0
@@ -20,7 +19,6 @@ CompileFlags:
     - -DSELECTIVE_ENTROPY_THRESHOLD=0.1 
     - -DSELECTIVE_SUBGRID_SIZE=32
     - -DDELTA_QUANT_DIV=10
-    - -DOPTIMIZE_PIXEL_LAYOUT=0
     - -DQUANT_DIV=2
     - -DFEATURE_WIN_SIZE=64
     - -DSEARCH_MATCH_THRESHOLD=2

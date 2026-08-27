@@ -10,54 +10,6 @@
 /* signed_quant / adaptive 共享: int16 差量溢出阈值 (|diff| > 127 无法存为 int8) */
 #define OVERFLOW_THRESHOLD 127
 
-#if DEBUG_DIFF_VISUALIZE
-/**
- * write_gray_jpeg - 将灰度像素数据写入 JPEG 文件
- * @path:     输出文件路径
- * @pixels:   灰度像素数据 (uint8_t, width*height)
- * @width:    图像宽度
- * @height:   图像高度
- * 返回: 0 成功, -1 失败
- */
-static inline int write_gray_jpeg(const char *path, const uint8_t *pixels,
-                                   int width, int height)
-{
-    struct jpeg_compress_struct cinfo;
-    struct jpeg_error_mgr jerr;
-    FILE *fp = NULL;
-
-    cinfo.err = jpeg_std_error(&jerr);
-    jpeg_create_compress(&cinfo);
-
-    fp = fopen(path, "wb");
-    if (!fp) {
-        fprintf(stderr, "[pipe_diff:vis] 无法创建文件: %s\n", path);
-        jpeg_destroy_compress(&cinfo);
-        return -1;
-    }
-    jpeg_stdio_dest(&cinfo, fp);
-
-    cinfo.image_width      = (JDIMENSION)width;
-    cinfo.image_height     = (JDIMENSION)height;
-    cinfo.input_components = 1;
-    cinfo.in_color_space   = JCS_GRAYSCALE;
-
-    jpeg_set_defaults(&cinfo);
-    jpeg_set_quality(&cinfo, 90, TRUE);
-    jpeg_start_compress(&cinfo, TRUE);
-
-    while (cinfo.next_scanline < cinfo.image_height) {
-        JSAMPROW row = (JSAMPROW)(pixels + (size_t)cinfo.next_scanline * width);
-        jpeg_write_scanlines(&cinfo, &row, 1);
-    }
-
-    jpeg_finish_compress(&cinfo);
-    fclose(fp);
-    jpeg_destroy_compress(&cinfo);
-    return 0;
-}
-#endif /* DEBUG_DIFF_VISUALIZE */
-
 /**
  * detect_crop_offset - 通过匹配特征的位置差检测裁剪偏移
  * 遍历 cur 的每个特征, 在 base 的特征中找 hash 相同的,
@@ -96,33 +48,6 @@ void compute_plane_sub_s16(const uint8_t *cur, int cur_w, int cur_h,
                            int offset_x_px, int offset_y_px,
                            int16_t *diff_out);
 
-/**
- * create_fitted_base_image - 创建 DCT 拟合的 base 像素图
- *
- * 当 cur 与 base 的 offset 非8倍数时, 两图的 8x8 DCT 块边界错位,
- * 导致相同的像素值因 DCT 量化处理不同而产生较大差量。
- * 本函数将 base 重叠区域的像素放入一个 cur 大小的缓冲区
- * (非重叠区域用 128 中性灰填充), 然后用 cur 的 jpeg_head
- * 进行 DCT 量化往返变换, 使像素经历与 cur 相同的量化处理。
- *
- * 128 的选择: JPEG 中像素先减 128 再 FDCT, 128 经 level-shift 为 0,
- * FDCT 产生全零系数, 量化/反量化后仍为 0, IDCT 后加回 128 = 128,
- * 因此 roundtrip(128) = 128, 非重叠区域差量 = cur - 128。
- *
- * @optimize_chroma: 是否也优化色度分量 (仅当 cur/base 色度下采样方案相同时为 true)
- * @fitted_img_out:  [输出] 拟合后的像素图 (需调用 image_destroy 释放)
- * 返回: 0 成功, -1 失败
- */
-int create_fitted_base_image(
-    int cur_w, int cur_h,
-    int cur_cw, int cur_ch,
-    const uint8_t *base_y, int base_w, int base_h,
-    const uint8_t *base_cb, const uint8_t *base_cr, int base_cw, int base_ch,
-    int offset_x_px, int offset_y_px,
-    int optimize_chroma,
-    const uint8_t *jpeg_head, size_t jpeg_head_len,
-    image_t **fitted_img_out);
-
 /* 选择性差量共享函数 (diff_selective.c 中定义)
  * 当前作为 compass (SIGNED_QUANT 路径) 的共享底层 */
 
@@ -157,7 +82,6 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
 
 /* entropy_classify_subgrids_merge - OR-merge 变体，供 compass SIGNED_QUANT 路径的已有 bmp 合并场景 */
 int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
-                                     int need_layout_opt,
                                      int16_t offset_x_px, int16_t offset_y_px,
                                      const pipe_item_t *base_item,
                                      uint8_t *kept_bmp,
@@ -170,7 +94,6 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       const pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px,
-                                      int *out_need_layout_opt,
                                       int16_t **out_y_diff, size_t *out_y_size,
                                       int16_t **out_cb_diff, size_t *out_cb_size,
                                       int16_t **out_cr_diff, size_t *out_cr_size);
@@ -185,13 +108,5 @@ void selective_finalize_output(pipe_item_t *item,
                                 int sg_cr_cols, int sg_cr_rows,
                                 int grid, int kept_count,
                                 size_t y_size, size_t cb_size);
-
-#if DEBUG_DIFF_VISUALIZE
-void visualize_pixel_diff(const char *base_name,
-                           const char *comp_name,
-                           const uint8_t *diff, size_t diff_len,
-                           int width, int height,
-                           const char *output_dir);
-#endif /* DEBUG_DIFF_VISUALIZE */
 
 #endif /* DIFF_COMMON_H */

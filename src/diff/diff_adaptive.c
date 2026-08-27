@@ -287,13 +287,11 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
     item->diff.flags = 0;  /* CMP_FLAG_ADAPTIVE_DCT_SUB 未设置, 表示 SIGNED_QUANT 路径 */
 
     /* 1. 计算 int16 像素差量 (共享函数) */
-    int need_layout_opt = 0;
     int16_t *y_s16 = NULL, *cb_s16 = NULL, *cr_s16 = NULL;
     size_t y_s16_size, cb_s16_size, cr_s16_size;
 
     int ret = selective_compute_pixel_diff_s16(item, base_item,
                                                 offset_x_px, offset_y_px,
-                                                &need_layout_opt,
                                                 &y_s16, &y_s16_size,
                                                 &cb_s16, &cb_s16_size,
                                                 &cr_s16, &cr_s16_size);
@@ -331,21 +329,14 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
     int y_off_x, y_off_y, y_base_w, y_base_h;
     int c_off_x, c_off_y, c_base_w, c_base_h;
 
-    if (need_layout_opt) {
-        y_off_x = 0; y_off_y = 0;
-        y_base_w = w; y_base_h = h;
-        c_off_x = 0; c_off_y = 0;
-        c_base_w = chr_w; c_base_h = chr_h;
-    } else {
-        y_off_x = (int)offset_x_px;
-        y_off_y = (int)offset_y_px;
-        y_base_w = base_img->width;
-        y_base_h = base_img->height;
-        c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
-        c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
-        c_base_w = base_img->chroma_width;
-        c_base_h = base_img->chroma_height;
-    }
+    y_off_x = (int)offset_x_px;
+    y_off_y = (int)offset_y_px;
+    y_base_w = base_img->width;
+    y_base_h = base_img->height;
+    c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
+    c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
+    c_base_w = base_img->chroma_width;
+    c_base_h = base_img->chroma_height;
 
     /* 4. 扫描溢出子图 (|diff| > 127 → kept) */
     scan_subgrid_overflow(y_s16, w, h, grid,
@@ -381,7 +372,6 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
 
     /* 6. 熵值分类 OR-merge */
     int kept_count = entropy_classify_subgrids_merge(item, w, h, chr_w, chr_h,
-                                                      need_layout_opt,
                                                       offset_x_px, offset_y_px,
                                                       base_item,
                                                       kept_bmp,

@@ -142,11 +142,7 @@ static int restore_compass_rotated(const char *output_path, const cmp_data_t *cm
     /* 4. cur 像素缓冲 + base_t + diff 恢复 */
     if (init_cur_pixel_buf(cmp, (int[3]){0}, (int[3]){0}, &cur_buf) != 0) goto cleanup;
 
-    if (cmp->flags & CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED) {
-        if (apply_pixel_layout_optimized_signed(cmp, base_t, &diff, &cur_buf) != 0) goto cleanup;
-    } else {
-        if (apply_base_plus_diff_signed(cmp, base_t, &diff, &cur_buf) != 0) goto cleanup;
-    }
+    if (apply_base_plus_diff_signed(cmp, base_t, &diff, &cur_buf) != 0) goto cleanup;
 
     /* 5. kept 像素填充 (cur 原生 DCT 编码) */
     if (decode_kept_jpeg(cmp, &kept) != 0) goto cleanup;

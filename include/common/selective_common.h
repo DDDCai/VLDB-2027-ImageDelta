@@ -68,24 +68,8 @@ int compress_dct_residuals(pipe_item_t *item,
 int init_cur_pixel_buf(const cmp_data_t *cmp, const int cur_bw[3], const int cur_bh[3],
                         cur_pixel_buf_t *buf);
 
-/* pixel layout optimized 方法: base像素+DCT拟合+diff */
-int apply_pixel_layout_optimized(const cmp_data_t *cmp,
-                                 const image_t *base_img,
-                                 const pixel_diff_t *diff,
-                                 cur_pixel_buf_t *buf);
-
-/* base + diff 直接相加方法 */
-int apply_base_plus_diff(const cmp_data_t *cmp,
-                         const image_t *base_img,
-                         const pixel_diff_t *diff,
-                         cur_pixel_buf_t *buf);
-
-/* signed 版本 (diff 按 int8 符号扩展后相加, METHOD_DELTA_SIGNED_QUANT 用) */
-int apply_pixel_layout_optimized_signed(const cmp_data_t *cmp,
-                                        const image_t *base_img,
-                                        const pixel_diff_t *diff,
-                                        cur_pixel_buf_t *buf);
-
+/* signed 版本: base + diff 相加 (diff 按 int8 符号扩展后与 base 相加)
+ * compass/adaptive 的 SIGNED_QUANT 恢复路径使用 */
 int apply_base_plus_diff_signed(const cmp_data_t *cmp,
                                 const image_t *base_img,
                                 const pixel_diff_t *diff,

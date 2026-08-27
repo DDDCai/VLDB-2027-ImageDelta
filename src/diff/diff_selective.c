@@ -125,7 +125,6 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
  * 返回 kept_count。
  */
 int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
-                                     int need_layout_opt,
                                      int16_t offset_x_px, int16_t offset_y_px,
                                      const pipe_item_t *base_item,
                                      uint8_t *kept_bmp,
@@ -149,21 +148,14 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
     int y_off_x, y_off_y, y_base_w, y_base_h;
     int c_off_x, c_off_y, c_base_w, c_base_h;
 
-    if (need_layout_opt) {
-        y_off_x = 0; y_off_y = 0;
-        y_base_w = w; y_base_h = h;
-        c_off_x = 0; c_off_y = 0;
-        c_base_w = chr_w; c_base_h = chr_h;
-    } else {
-        y_off_x = (int)offset_x_px;
-        y_off_y = (int)offset_y_px;
-        y_base_w = base_img->width;
-        y_base_h = base_img->height;
-        c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
-        c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
-        c_base_w = base_img->chroma_width;
-        c_base_h = base_img->chroma_height;
-    }
+    y_off_x = (int)offset_x_px;
+    y_off_y = (int)offset_y_px;
+    y_base_w = base_img->width;
+    y_base_h = base_img->height;
+    c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
+    c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
+    c_base_w = base_img->chroma_width;
+    c_base_h = base_img->chroma_height;
 
     /* 动态阈值 */
     size_t total_pixels = (size_t)w * h + 2 * (size_t)chr_w * chr_h;
@@ -347,7 +339,6 @@ int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item)
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       const pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px,
-                                      int *out_need_layout_opt,
                                       int16_t **out_y_diff, size_t *out_y_size,
                                       int16_t **out_cb_diff, size_t *out_cb_size,
                                       int16_t **out_cr_diff, size_t *out_cr_size)
@@ -389,54 +380,6 @@ int selective_compute_pixel_diff_s16(pipe_item_t *item,
 
     int cur_subsampled  = (chr_w < w || chr_h < h);
     int base_subsampled = (base_chr_w < base_w || base_chr_h < base_h);
-    int same_subsampling = (cur_subsampled == base_subsampled);
-
-    int need_layout_opt = OPTIMIZE_PIXEL_LAYOUT &&
-        (offset_x_px % 8 != 0 || offset_y_px % 8 != 0) &&
-        item->jpeg_head && item->jpeg_head_len > 0;
-
-    if (need_layout_opt) {
-        image_t *fitted_img = NULL;
-        int optimize_chroma = same_subsampling;
-        int ret = create_fitted_base_image(
-            w, h, chr_w, chr_h,
-            p_base_y, base_w, base_h, p_base_cb, p_base_cr, base_chr_w, base_chr_h,
-            offset_x_px, offset_y_px,
-            optimize_chroma,
-            item->jpeg_head, item->jpeg_head_len,
-            &fitted_img);
-
-        if (ret == 0 && fitted_img) {
-            item->diff.flags = CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED;
-            size_t fit_y_sz = (size_t)fitted_img->width * fitted_img->height;
-            size_t fit_cb_sz = (size_t)fitted_img->chroma_width * fitted_img->chroma_height;
-            const uint8_t *fit_y = fitted_img->data;
-            const uint8_t *fit_cb = fitted_img->data + fit_y_sz;
-            const uint8_t *fit_cr = fitted_img->data + fit_y_sz + fit_cb_sz;
-
-            compute_plane_sub_s16(p_cur_y, w, h, fit_y,
-                                  fitted_img->width, fitted_img->height,
-                                  0, 0, y_s16);
-            compute_plane_sub_s16(p_cur_cb, chr_w, chr_h, fit_cb,
-                                  fitted_img->chroma_width, fitted_img->chroma_height,
-                                  0, 0, cb_s16);
-            compute_plane_sub_s16(p_cur_cr, chr_w, chr_h, fit_cr,
-                                  fitted_img->chroma_width, fitted_img->chroma_height,
-                                  0, 0, cr_s16);
-
-            image_destroy(fitted_img);
-            *out_need_layout_opt = 1;
-            *out_y_diff = y_s16;  *out_y_size = y_size;
-            *out_cb_diff = cb_s16; *out_cb_size = cb_size;
-            *out_cr_diff = cr_s16; *out_cr_size = cb_size;
-            return 0;
-        } else {
-            need_layout_opt = 0;
-            fprintf(stderr, "[pipe_diff:signed_quant] 像素布局优化失败, 回退到旧方法\n");
-        }
-    }
-
-    *out_need_layout_opt = 0;
 
     compute_plane_sub_s16(p_cur_y, w, h, p_base_y, base_w, base_h,
                           offset_x_px, offset_y_px, y_s16);
@@ -513,24 +456,6 @@ void selective_finalize_output(pipe_item_t *item,
     if (!item->diff.cr_dct_res) { item->diff.cr_dct_res_len = 0; }
     item->diff.compressed = NULL;
     item->diff.compressed_len = 0;
-
-#if DEBUG_DIFF_VISUALIZE
-    {
-        const char *bname = get_filename_from_path(item->filepath);
-        char base_name[MAX_PATH_LEN];
-        strncpy(base_name, bname ? bname : "unknown", MAX_PATH_LEN - 1);
-        base_name[MAX_PATH_LEN - 1] = '\0';
-        char *dot = strrchr(base_name, '.');
-        if (dot) *dot = '\0';
-        const char *odir = item->output_dir ? item->output_dir : ".";
-        visualize_pixel_diff(base_name, "Y", item->diff.y_diff, y_size,
-                             item->image->width, item->image->height, odir);
-        visualize_pixel_diff(base_name, "Cb", item->diff.cb_diff, cb_size,
-                             item->image->chroma_width, item->image->chroma_height, odir);
-        visualize_pixel_diff(base_name, "Cr", item->diff.cr_diff, cb_size,
-                             item->image->chroma_width, item->image->chroma_height, odir);
-    }
-#endif
 
     /* 累积差量直方图 (Y+Cb+Cr) - 使用 exp_stats 模块 */
     exp_stats_diff_hist_add(item->diff.y_diff, y_size);

@@ -232,11 +232,7 @@ static int restore_adaptive_signed_quant(const char *output_path, const cmp_data
     if (jpeg_decode_file_to_pixels(cmp->base_path, &base_img) != 0) goto cleanup;
     if (init_cur_pixel_buf(cmp, cur_bw, cur_bh, &cur_buf) != 0) goto cleanup;
 
-    if (cmp->flags & CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED) {
-        if (apply_pixel_layout_optimized_signed(cmp, base_img, &diff, &cur_buf) != 0) goto cleanup;
-    } else {
-        if (apply_base_plus_diff_signed(cmp, base_img, &diff, &cur_buf) != 0) goto cleanup;
-    }
+    if (apply_base_plus_diff_signed(cmp, base_img, &diff, &cur_buf) != 0) goto cleanup;
 
     if (decode_kept_jpeg(cmp, &kept) != 0) goto cleanup;
     fill_kept_pixels(cmp, &kept, &cur_buf);
