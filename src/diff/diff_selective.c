@@ -180,6 +180,9 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
     for (size_t i = 0; i < bmp_cr_len; i++) kept_count += __builtin_popcount(bmp_cr[i]);
 
 #if DEBUG_PRINTF
+    /* 色度段为调用方置的全 1 (整分量 kept), 子图数即位图段位数 */
+    size_t sg_cb_count = (size_t)bmp_cb_len * 8;
+    size_t sg_cr_count = (size_t)bmp_cr_len * 8;
     int total_sg = (int)(sg_y_count + sg_cb_count + sg_cr_count);
     DPRINTF("[pipe_diff:signed_quant] 子图统计: 保留 %d/%d (%.1f%%)\n",
            kept_count, total_sg, total_sg > 0 ? 100.0 * kept_count / total_sg : 0);
