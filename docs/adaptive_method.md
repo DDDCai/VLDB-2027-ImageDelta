@@ -1,4 +1,4 @@
-# Adaptive 方法（METHOD_ADAPTIVE, ID=9）全解析
+# Compass 方法全解析
 
 > 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。
 

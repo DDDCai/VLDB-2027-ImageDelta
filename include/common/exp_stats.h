@@ -49,6 +49,7 @@ typedef struct {
     /* (4) 非base数量和 base 数量 */
     uint32_t nonbase_images;
     uint32_t base_images;
+    uint32_t fallback_images;           /* 放弃压缩数 (cmp 不小于原图, 未写输出) */
 
     /* (5) 总耗时 */
     uint64_t total_elapsed_us;          /* 总耗时 (微秒) */

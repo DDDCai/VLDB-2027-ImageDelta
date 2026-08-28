@@ -60,6 +60,24 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         return 0;
     }
 
+    /* 反压缩检查: 生成 cmp 后、写入前比较 cmp 与原图大小,
+     * 若 cmp 不小于原图则放弃压缩, 不写输出文件 (视为原样保留)。
+     * item 在 search 阶段已加入 g_item_table, 放弃压缩不影响其作为 base 候选。 */
+    if (item->diff.compressed_len >= item->orig_jpg_size) {
+        DPRINTF("[pipe_write] cmp (%zu bytes) >= 原图 (%zu bytes), 放弃压缩: %s\n",
+                item->diff.compressed_len, item->orig_jpg_size,
+                get_filename_from_path(item->filepath));
+        /* 统计上视同 base: 保持原样、不产生 cmp 输出, 计入 base 图片数,
+         * 不计入非base压缩率 (避免同一张图既算 base 又算非base) */
+        g_exp_stats.orig_total   += item->orig_jpg_size;
+        g_exp_stats.output_total += item->orig_jpg_size;
+        g_exp_stats.base_images++;
+        g_exp_stats.fallback_images++;
+        g_exp_stats.total_images++;
+        diff_clear_all(item);
+        return 0;
+    }
+
     const char *odir = output_dir ? output_dir : g_output_dir;
     if (!odir) {
         odir = item->output_dir;
