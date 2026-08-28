@@ -189,19 +189,21 @@ int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
 
     if (selective_encode_kept_dct(item) != 0) return -1;
 
-    size_t y_rle_len = 0, cb_rle_len = 0, cr_rle_len = 0;
-    uint8_t *y_rle = NULL, *cb_rle = NULL, *cr_rle = NULL;
-    if (rle_encode_all_planes(item, &y_rle, &y_rle_len, &cb_rle, &cb_rle_len,
-                              &cr_rle, &cr_rle_len, filename) != 0) return -1;
+    /* 仅 Y 差量 (色度已废除: cb/cr 段写 0 长度, 色度全部走 kept_jpeg 原样保存) */
+    size_t y_rle_len = 0;
+    uint8_t *y_rle = rle_encode_zeros((const uint8_t *)item->diff.y_diff,
+                                       item->diff.y_diff_len, &y_rle_len);
+    if (!y_rle) {
+        fprintf(stderr, "[pipe_compress] Y 差量 RLE 编码失败: %s\n", filename);
+        return -1;
+    }
 
     size_t y_comp_len = 0, cb_comp_len = 0, cr_comp_len = 0;
     uint8_t *y_comp = NULL, *cb_comp = NULL, *cr_comp = NULL;
     y_comp = compress_plane(y_rle, y_rle_len, &y_comp_len);
-    cb_comp = compress_plane(cb_rle, cb_rle_len, &cb_comp_len);
-    cr_comp = compress_plane(cr_rle, cr_rle_len, &cr_comp_len);
-    g_free(y_rle); g_free(cb_rle); g_free(cr_rle);
-    if (!y_comp || !cb_comp || !cr_comp) {
-        g_free(y_comp); g_free(cb_comp); g_free(cr_comp);
+    g_free(y_rle);
+    if (!y_comp) {
+        g_free(y_comp);
         return -1;
     }
 

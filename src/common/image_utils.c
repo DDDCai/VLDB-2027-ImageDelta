@@ -479,12 +479,14 @@ static void jpeg_init_range_limit(struct jpeg_decompress_struct *cinfo)
  * @cinfo:        JPEG 解码器 (须已调用 jpeg_read_header, quant 表/comp_info 就绪)
  * @dct:          dct_coeff_t 系数源 (与 coef_arrays 二选一, 非空优先)
  * @coef_arrays:  jpeg_read_coefficients 返回的虚拟数组 (dct 为 NULL 时使用)
+ * @y_only:       1 = 仅重建 Y 平面 (主管道: 色度差量已废除, 不解码色度)
  * @image_out:    [输出] YCbCr 像素 (需用 image_destroy 释放)
  * 返回:          0 成功, -1 失败
  */
 static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
                                    const dct_coeff_t *dct,
                                    jvirt_barray_ptr *coef_arrays,
+                                   int y_only,
                                    image_t **image_out)
 {
     if (!cinfo || !image_out || (!dct && !coef_arrays))
@@ -529,7 +531,14 @@ static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
     int chroma_width  = (int)cinfo->comp_info[1].downsampled_width;
     int chroma_height = (int)cinfo->comp_info[1].downsampled_height;
 
-    image_t *img = image_create(width, height, chroma_width, chroma_height);
+    image_t *img;
+    if (y_only) {
+        /* 仅亮度模式: 不分配/不解码色度平面 (色度差量已废除,
+         * 恢复端色度一律从 cur 原生 DCT 恢复), 省内存与 IDCT 时间 */
+        img = image_create_y(width, height, chroma_width, chroma_height);
+    } else {
+        img = image_create(width, height, chroma_width, chroma_height);
+    }
     if (!img)
         return -1;
 
@@ -538,8 +547,8 @@ static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
 
     uint8_t *planes[3];
     planes[0] = img->data;
-    planes[1] = img->data + y_size;
-    planes[2] = img->data + y_size + cb_size;
+    planes[1] = y_only ? NULL : img->data + y_size;
+    planes[2] = y_only ? NULL : img->data + y_size + cb_size;
 
     const int plane_w[3] = { width, chroma_width, chroma_width };
     const int plane_h[3] = { height, chroma_height, chroma_height };
@@ -554,6 +563,8 @@ static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
         (const struct jpeg_inverse_dct_replica *)cinfo->idct;
 
     for (int c = 0; c < 3; c++) {
+        if (y_only && c > 0)
+            continue;   /* 仅亮度模式: 跳过色度块的逆量化+IDCT */
         jpeg_component_info *compptr = &cinfo->comp_info[c];
         JDIMENSION blocks_per_row = compptr->width_in_blocks;
         JDIMENSION blocks_per_col = compptr->height_in_blocks;
@@ -609,7 +620,7 @@ static int jpeg_decode_pixels_from_dct(struct jpeg_decompress_struct *cinfo,
                                        jvirt_barray_ptr *coef_arrays,
                                        image_t **image_out)
 {
-    return jpeg_decode_pixels_impl(cinfo, NULL, coef_arrays, image_out);
+    return jpeg_decode_pixels_impl(cinfo, NULL, coef_arrays, 1, image_out);
 }
 
 /**
@@ -628,7 +639,7 @@ int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
                                        const dct_coeff_t *dct,
                                        image_t **image_out)
 {
-    return jpeg_decode_pixels_impl(cinfo, dct, NULL, image_out);
+    return jpeg_decode_pixels_impl(cinfo, dct, NULL, 1, image_out);
 }
 
 /**

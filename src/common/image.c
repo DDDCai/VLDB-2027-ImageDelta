@@ -35,6 +35,28 @@ image_t *image_create(int width, int height, int chroma_width, int chroma_height
     return img;
 }
 
+image_t *image_create_y(int width, int height, int chroma_width, int chroma_height)
+{
+    image_t *img = calloc(1, sizeof(image_t));
+    if (!img) return NULL;
+
+    img->width         = width;
+    img->height        = height;
+    img->chroma_width  = chroma_width;
+    img->chroma_height = chroma_height;
+    img->y_only        = 1;   /* 色度不解码: 像素差量已废除色度处理 */
+
+    size_t y_size = (size_t)width * height;
+    if (y_size > 0) {
+        img->data = malloc(y_size);
+        if (!img->data) {
+            free(img);
+            return NULL;
+        }
+    }
+    return img;
+}
+
 void image_destroy(image_t *img)
 {
     if (!img) return;

@@ -71,7 +71,10 @@ static size_t pipe_item_estimate_memory(const pipe_item_t *item)
     if (item->image) {
         mem += sizeof(image_t);
         size_t y_sz  = (size_t)item->image->width * item->image->height;
-        size_t cb_sz = (size_t)item->image->chroma_width * item->image->chroma_height;
+        /* 主管道图像为仅亮度模式 (y_only=1): 色度像素不解码, 不计入内存 */
+        size_t cb_sz = item->image->y_only
+            ? 0
+            : (size_t)item->image->chroma_width * item->image->chroma_height;
         mem += y_sz + 2 * cb_sz;
     }
 

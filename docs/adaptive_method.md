@@ -1,6 +1,6 @@
 # Adaptive 方法（METHOD_ADAPTIVE, ID=9）全解析
 
-> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。
+> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。
 
 ---
 
@@ -53,6 +53,7 @@ flowchart TD
 
 ### 1.1 像素量化
 - 只取 **Y 平面**（色度不参与特征）。
+- 主管道解码为**仅亮度模式**（`image_t.y_only=1`）：`jpeg_decode_pixels_from_dct_coeffs` 与 reload 路径跳过色度块 IDCT、不分配色度平面——色度差量废除后的连带优化，见 §6。
 - `quant[i] = y_data[i] / QUANT_DIV`，`QUANT_DIV=16` → 动态范围压到 0~15，对噪声/小幅亮度波动鲁棒。
 
 ### 1.2 滑动窗口 aHash
@@ -115,15 +116,15 @@ flowchart TD
 
 | # | 小设计 | 细节 |
 |---|--------|------|
-| B1 | int16 像素差量 | `selective_compute_pixel_diff_s16`：按偏移做 `cur − base`（s16 保留符号），越界区 `diff = cur` |
+| B1 | int16 像素差量 | `selective_compute_pixel_diff_s16`：按偏移做 `cur − base`（s16 保留符号），越界区 `diff = cur`；**仅 Y 平面**（色度差量已废除，见 §6） |
 | B2 | 像素布局优化（可选） | 条件：`OPTIMIZE_PIXEL_LAYOUT` 开 && 偏移非 8 倍数 && 有 jpeg_head。用 `create_fitted_base_image`：把 base 重叠区像素放进 cur 尺寸缓冲区（非重叠区填 128 中性灰），再用 **cur 的 jpeg_head 做 DCT 往返**，使 base 经历与 cur 相同的量化 → 偏移归 0 后差量显著变小；成功则置 `CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED` |
-| B3 | 色度采样模式门控 | 宽/高两轴分别分类：全采样（色度=亮度）或半采样（色度=⌊luma/2⌋ 或 ⌈luma/2⌉，兼容裁剪产生的奇数边长取整差）；两图两轴一致才算色度差量，任一轴不一致或无法归类则 `*out_chroma_keep_all=1`：cb/cr 差量置 0，色度全部子图强制 kept（整分量从 cur 原生 DCT 恢复）。全程**不做**上/下采样，恢复端 `apply_base_plus_diff_signed` 同样无适配分支 |
-| B4 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三平面各自网格，位图 `bmp_len=⌈sg_count/8⌉` |
-| B5 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `|diff|>127`（int8 放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept |
-| B6 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0** |
-| B7 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；Y 用正阈值，Cb/Cr 用**负阈值**（色度几乎全 kept，note 中"不处理色度"的设计）；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果） |
-| B8 | 清零 kept 区域 | `selective_zero_kept_regions`：kept 子图的差量填 0，只留下"低熵、值得用像素差量表达"的区域，方便 RLE 压零 |
-| B9 | 收尾 | `selective_finalize_output`：设置 diff 结构（kept_bitmap/sg 网格/kept_count 等）+ 累计差量直方图统计 |
+| B3 | 色度废除 | 像素差量**完全不处理色度**：cb/cr 差量流为空（`cb_diff/cr_diff = NULL, len=0`），cmp 文件中 cb/cr 差量段恒写 0 长度；色度所有子图强制 kept（位图色度段恒全 1），恢复时整分量从 cur 原生 DCT（kept_jpeg）原样填充。理由见 §6 |
+| B4 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三段网格结构保留（色度段供 kept_jpeg/fill_kept_pixels 定位色度块），位图 `bmp_len=⌈sg_count/8⌉` |
+| B5 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `|diff|>127`（int8 放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept；仅对 Y 执行 |
+| B6 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0**；仅 Y |
+| B7 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 Y diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果）。色度段为调用方预先置的全 1，不再扫描 |
+| B8 | 清零 kept 区域 | `selective_zero_kept_regions`：kept 子图的差量填 0，只留下"低熵、值得用像素差量表达"的区域，方便 RLE 压零；仅 Y |
+| B9 | 收尾 | `selective_finalize_output`：设置 diff 结构（kept_bitmap/sg 网格/kept_count 等）+ 累计差量直方图统计（仅 Y）；cb/cr 差量字段清空 |
 | B10 | 标志 | `flags = 0`（无 ADAPTIVE_DCT_SUB；若有布局优化则含 PIXEL_LAYOUT_OPTIMIZED） |
 
 ---
@@ -151,10 +152,10 @@ flowchart TD
 
 | # | 小设计 | 细节 |
 |---|--------|------|
-| D1 | kept DCT 编码 | `selective_encode_kept_dct`：把 kept 子图的原始 DCT 块按 bitmap 挑出，`jpeg_encode_dct_to_mem`（include_header=0）编码成 kept_jpeg |
-| D2 | 游程编码 | `rle_encode_all_planes`：Y/Cb/Cr 三平面各自 `rle_encode_zeros`——**专门压零游程**（`0, len` 形式，len>255 分片，255 满片后补 0 终止标记防歧义） |
-| D3 | zstd | 三平面 RLE 流分别 `ZSTD_compress`（`ZSTD_COMPRESS_LEVEL`） |
-| D4 | CMP 布局 | header + y/cb/cr 压缩流 + `kept_bitmap（u32 stored_len + u32 orig_len + zstd 载荷；stored==orig 时为 raw 回退，无收益不增大）` + kept_jpeg；**无 DCT 残差**（有损方法不需要） |
+| D1 | kept DCT 编码 | `selective_encode_kept_dct`：把 kept 子图的原始 DCT 块按 bitmap 挑出（色度段全 1 → **全部色度块进 kept_jpeg，即色度原样保存**），`jpeg_encode_dct_to_mem`（include_header=0）编码成 kept_jpeg |
+| D2 | 游程编码 | 仅 Y：`rle_encode_zeros` **专门压零游程**（`0, len` 形式，len>255 分片，255 满片后补 0 终止标记防歧义）；色度差量流不存在，不再有 `rle_encode_all_planes` |
+| D3 | zstd | Y 的 RLE 流 `ZSTD_compress`（`ZSTD_COMPRESS_LEVEL`） |
+| D4 | CMP 布局 | header + y/cb/cr 压缩流（**cb/cr 段恒 0 长度**，槽位保留） + `kept_bitmap（u32 stored_len + u32 orig_len + zstd 载荷；stored==orig 时为 raw 回退，无收益不增大；色度段全 1 经 zstd 压缩后仅十余字节）` + kept_jpeg；**无 DCT 残差**（有损方法不需要） |
 | D5 | 统计 | `finalize_compress` 累加各 section 大小到 exp_stats |
 
 ---
@@ -164,7 +165,7 @@ flowchart TD
 `restore_by_adaptive` 按同一 flag 选路：
 
 - **DCT_SUB 恢复**：JPEG 解码 y_comp → delta_dct；对 base 系数做 `base_uni`（反量化→cur_Q 重量化，非重叠区填 0，即 diff 的逆）；`cur = delta + base_uni`；色度沿用 diff 阶段"保留原值"对应逻辑（尺寸/偏移不满足时 delta 即完整 cur）；最后 `encode_jpeg_from_dct`（用 cur 的 jpeg_head）。
-- **SIGNED_QUANT 恢复**：zstd+RLE 解压 → `diff = (int8_t)diff × DELTA_QUANT_DIV` 反量化 → `base + diff` 恢复像素（含布局优化/采样率适配的逆）→ 解码 kept_jpeg 填回 kept 区域 → 用 cur jpeg_head 编码。
+- **SIGNED_QUANT 恢复**：zstd+RLE 解压（仅 Y）→ `diff = (int8_t)diff × DELTA_QUANT_DIV` 反量化 → `apply_base_plus_diff_signed`：仅做 **Y** 的 base+diff 加法（色度加法已删除）→ 解码 kept_jpeg：Y 按 Y 位图填回 kept 子图，**色度位图全 1 → 整个色度平面从 cur 原生 DCT 填回（原样保存）** → 用 cur jpeg_head 编码。compass 旋转场景的 `compass_transform_base` 也只变换 Y（base_t 为 y_only 图像）。
 
 ---
 
@@ -181,3 +182,23 @@ flowchart TD
 | `CMP_FLAG_ADAPTIVE_DCT_SUB` | 0x0002 | 标记 DCT_SUB 路径 | image_dedup.h |
 | `CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED` | 0x0001 | 标记布局优化 | image_dedup.h |
 | `OVERFLOW_THRESHOLD` | 127 | int8 溢出判定 | diff_common.h |
+
+---
+
+## 6. 为什么彻底废除色度差量（设计决策记录）
+
+**决策**：像素差量模式（SIGNED_QUANT）完全不处理色度——差量流为空、色度子图恒 kept、解码管道不再解码色度像素（`image_t.y_only=1`）、恢复端色度一律从 cur 原生 DCT（kept_jpeg）原样填充。DCT_SUB 路径的色度保护逻辑（A5）不受影响。
+
+**三层原因**：
+
+1. **收益天花板低（结构性）**。4:2:0 下色度像素量是亮度的一半，且 JPEG 色度量化表步长是亮度的 2~4 倍、色度内容以低频为主，每个色度 8×8 块的 Huffman 码流典型仅 3~8 字节。色度码流通常只占原 JPEG 的 10%~20%——即使色度差量做到完美，整体压缩率的天花板也只有十几个百分点。
+
+2. **差量场天然高熵（机制性）**。像素差量的可压缩性前提是低熵差量场，但色度的差量场被三种噪声污染：
+   - *独立编码的量化抖动*：cur/base 各自经过 JPEG 量化，同一像素重建值相差 ±半个量化步长；色度步长大（Q90 下 4~16），抖动 ±2~8，是与内容无关的熵底；
+   - *块网格错位*：像素路径服务的正是非 8 对齐裁剪，cur/base 的 DCT 块网格错开，两侧量化噪声空间不相关、无法抵消，差量场接近白噪声；
+   - *色度 offset 取整错位*：`chr_offset = offset × chr_w / w` 的整数除法带来 0~1 色度像素（= 2 亮度像素）的系统性错位。
+   结果：量化（/10）后色度差量常落在 2~3 个层级，子图熵 1~2 bit/symbol，而动态阈值（整图平均码率）远高于色度的真实码率（约 0.3 bpp）→ 色度子图几乎总被熵分类判为 kept，差量路径根本不出场。
+
+3. **出场也赢不了（格式成本不对称）**。像素差量是"每像素恒定 1 字节"的粗格式（32×32 色度子图 = 1024 字节原始），而同区域的色度 DCT 码流只有几百字节——DCT 对低频内容的稀疏表达比逐像素差量便宜一个量级。亮度能赢是因为高频纹理区 DCT 码流贵而差量量化后仍可压；色度恰好是 DCT 优势最大、差量格式优势最小的内容。
+
+**结论**：色度差量夹在中间没有生态位——块对齐场景有 DCT_SUB 的色度保护，非对齐场景整分量 kept。废除后系统更简单（解码省内存省 IDCT 时间、diff/compress/restore 三端删去全部色度差量分支），实测压缩率损失可忽略。

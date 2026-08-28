@@ -58,11 +58,7 @@ uint8_t *rle_encode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len);
 uint8_t *rle_decode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len);
 
 /* 对三个平面进行游程编码 */
-int rle_encode_all_planes(pipe_item_t *item,
-                          uint8_t **y_rle_out, size_t *y_rle_len_out,
-                          uint8_t **cb_rle_out, size_t *cb_rle_len_out,
-                          uint8_t **cr_rle_out, size_t *cr_rle_len_out,
-                          const char *filename);
+
 
 /* kept_bitmap zstd 编码载荷 (返回调用方释放的缓冲; 失败返回 NULL) */
 uint8_t *encode_kept_bitmap(const pipe_item_t *item, uint32_t *out_len);

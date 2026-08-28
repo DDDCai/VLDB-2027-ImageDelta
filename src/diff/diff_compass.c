@@ -116,6 +116,8 @@ static void compass_transform_feature_point(int x, int y, int w, int h, int win,
 
 /**
  * compass_transform_image - 将 image 按 (rot, flip) 变换生成新图
+ * 仅处理 Y 平面: 像素差量已废除色度, 色度恢复时直接从 cur 原生
+ * DCT (kept_jpeg) 取得, 变换后的 base 色度不再需要。
  * 调用者负责 image_destroy 释放输出。
  */
 static int compass_transform_image(const image_t *src, int rot, int flip,
@@ -125,39 +127,21 @@ static int compass_transform_image(const image_t *src, int rot, int flip,
 
     int w = src->width, h = src->height;
     int cw = src->chroma_width, ch = src->chroma_height;
-    int nw, nh, ncw, nch, tmp;
+    int nw, nh, tmp;
 
     compass_transform_point(0, 0, w, h, rot, flip, &tmp, &tmp, &nw, &nh);
-    compass_transform_point(0, 0, cw, ch, rot, flip, &tmp, &tmp, &ncw, &nch);
 
-    image_t *dst = image_create(nw, nh, ncw, nch);
+    image_t *dst = image_create_y(nw, nh, cw, ch);
     if (!dst) return -1;
 
-    size_t y_sz = (size_t)w * h;
-    size_t cb_sz = (size_t)cw * ch;
     const uint8_t *sy = src->data;
-    const uint8_t *scb = src->data + y_sz;
-    const uint8_t *scr = src->data + y_sz + cb_sz;
-
     uint8_t *dy = dst->data;
-    uint8_t *dcb = dst->data + (size_t)nw * nh;
-    uint8_t *dcr = dst->data + (size_t)nw * nh + (size_t)ncw * nch;
 
-    /* Y 平面 */
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             int nx, ny, nw2, nh2;
             compass_transform_point(x, y, w, h, rot, flip, &nx, &ny, &nw2, &nh2);
             dy[ny * nw + nx] = sy[y * w + x];
-        }
-    }
-    /* Cb/Cr 平面 */
-    for (int y = 0; y < ch; y++) {
-        for (int x = 0; x < cw; x++) {
-            int nx, ny, nw2, nh2;
-            compass_transform_point(x, y, cw, ch, rot, flip, &nx, &ny, &nw2, &nh2);
-            dcb[ny * ncw + nx] = scb[y * cw + x];
-            dcr[ny * ncw + nx] = scr[y * cw + x];
         }
     }
 

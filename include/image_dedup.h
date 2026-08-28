@@ -164,7 +164,9 @@ const method_desc_t *method_get_by_id(int method_id);
 
 /* JPEG 图像数据结构 (YCbCr 4:2:0 平面格式) */
 struct image_s {
-    uint8_t *data;          /* YCbCr 像素数据, 三平面连续存储:
+    uint8_t *data;          /* YCbCr 像素数据:
+                               y_only=1 时仅 Y 平面 [height * width];
+                               y_only=0 时三平面连续存储:
                                Y  [height * width]
                                Cb [chroma_height * chroma_width]
                                Cr [chroma_height * chroma_width] */
@@ -172,6 +174,7 @@ struct image_s {
     int      height;
     int      chroma_width;
     int      chroma_height;
+    uint8_t  y_only;        /* 1 = 仅亮度平面 (色度不解码, 像素差量已废除色度) */
 };
 
 /* DCT 系数数据结构 */
@@ -368,6 +371,7 @@ void pipe_write_cleanup(void);
  * ============================================================ */
 
 image_t *image_create(int width, int height, int chroma_width, int chroma_height);
+image_t *image_create_y(int width, int height, int chroma_width, int chroma_height);
 void image_destroy(image_t *img);
 dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3]);
 void dct_coeff_destroy(dct_coeff_t *dct);

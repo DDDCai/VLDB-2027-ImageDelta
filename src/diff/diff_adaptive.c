@@ -279,27 +279,23 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
     int chr_w = item->image->chroma_width;
     int chr_h = item->image->chroma_height;
 
-    size_t y_size  = (size_t)w * h;
-    size_t cb_size = (size_t)chr_w * chr_h;
+    size_t y_size = (size_t)w * h;
 
     item->diff.offset_x = offset_x_px;
     item->diff.offset_y = offset_y_px;
     item->diff.flags = 0;  /* CMP_FLAG_ADAPTIVE_DCT_SUB 未设置, 表示 SIGNED_QUANT 路径 */
 
-    /* 1. 计算 int16 像素差量 (共享函数) */
-    int16_t *y_s16 = NULL, *cb_s16 = NULL, *cr_s16 = NULL;
-    size_t y_s16_size, cb_s16_size, cr_s16_size;
-    int chroma_keep_all = 0;
+    /* 1. 计算 int16 像素差量 (共享函数, 仅 Y 平面; 色度差量已废除) */
+    int16_t *y_s16 = NULL;
+    size_t y_s16_size;
 
     int ret = selective_compute_pixel_diff_s16(item, base_item,
                                                 offset_x_px, offset_y_px,
-                                                &y_s16, &y_s16_size,
-                                                &cb_s16, &cb_s16_size,
-                                                &cr_s16, &cr_s16_size,
-                                                &chroma_keep_all);
+                                                &y_s16, &y_s16_size);
     if (ret < 0) return -1;
 
-    /* 2. 构建子图网格 + 分配 kept_bitmap */
+    /* 2. 构建子图网格 + 分配 kept_bitmap
+     * 色度段网格保留 (kept_jpeg/fill_kept 需按其定位色度块), 内容恒全 1 */
     int grid = SELECTIVE_SUBGRID_SIZE;
     int sg_y_cols  = (w + grid - 1) / grid;
     int sg_y_rows  = (h + grid - 1) / grid;
@@ -318,7 +314,7 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
 
     uint8_t *kept_bmp = g_malloc0(total_bmp_len);
     if (!kept_bmp) {
-        g_free(y_s16); g_free(cb_s16); g_free(cr_s16);
+        g_free(y_s16);
         return -1;
     }
 
@@ -328,87 +324,54 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
 
     /* 3. 确定 overlap 偏移参数 */
     const image_t *base_img = base_item->image;
-    int y_off_x, y_off_y, y_base_w, y_base_h;
-    int c_off_x, c_off_y, c_base_w, c_base_h;
+    int y_off_x = (int)offset_x_px;
+    int y_off_y = (int)offset_y_px;
+    int y_base_w = base_img->width;
+    int y_base_h = base_img->height;
 
-    y_off_x = (int)offset_x_px;
-    y_off_y = (int)offset_y_px;
-    y_base_w = base_img->width;
-    y_base_h = base_img->height;
-    c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
-    c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
-    c_base_w = base_img->chroma_width;
-    c_base_h = base_img->chroma_height;
-
-    /* 4. 扫描溢出子图 (|diff| > 127 → kept)
-     * 色度采样率与 base 不一致 → 色度不做差量压缩, 整分量标记 kept
-     * (恢复时全部从 cur 原生 DCT 恢复) */
+    /* 4. 扫描溢出子图 (|diff| > 127 → kept, 仅 Y)
+     * 色度整分量标记 kept (恢复时全部从 cur 原生 DCT 原样恢复) */
     scan_subgrid_overflow(y_s16, w, h, grid,
                           y_off_x, y_off_y, y_base_w, y_base_h,
                           bmp_y, sg_y_cols, sg_y_rows);
-    if (chroma_keep_all) {
-        memset(bmp_cb, 0xFF, bmp_cb_len);
-        memset(bmp_cr, 0xFF, bmp_cr_len);
-        DPRINTF("[diff:adaptive] 色度采样率与 base 不一致, 整分量保留 (cur:%dx%d chr %dx%d, base:%dx%d chr %dx%d)\n",
-               w, h, chr_w, chr_h, y_base_w, y_base_h, c_base_w, c_base_h);
-    } else {
-        scan_subgrid_overflow(cb_s16, chr_w, chr_h, grid,
-                              c_off_x, c_off_y, c_base_w, c_base_h,
-                              bmp_cb, sg_cb_cols, sg_cb_rows);
-        scan_subgrid_overflow(cr_s16, chr_w, chr_h, grid,
-                              c_off_x, c_off_y, c_base_w, c_base_h,
-                              bmp_cr, sg_cr_cols, sg_cr_rows);
-    }
+    memset(bmp_cb, 0xFF, bmp_cb_len);
+    memset(bmp_cr, 0xFF, bmp_cr_len);
 
-    /* 5. 分配 uint8 差量缓冲区 + 转换非 overflow 子图 （在此量化） */
-    item->diff.y_diff  = g_malloc0(y_size);
-    item->diff.cb_diff = g_malloc0(cb_size);
-    item->diff.cr_diff = g_malloc0(cb_size);
-    if (!item->diff.y_diff || !item->diff.cb_diff || !item->diff.cr_diff) {
-        g_free(item->diff.y_diff); g_free(item->diff.cb_diff); g_free(item->diff.cr_diff);
-        item->diff.y_diff = item->diff.cb_diff = item->diff.cr_diff = NULL;
-        g_free(y_s16); g_free(cb_s16); g_free(cr_s16);
+    /* 5. 分配 uint8 差量缓冲区 + 转换非 overflow 子图 （在此量化, 仅 Y） */
+    item->diff.y_diff = g_malloc0(y_size);
+    if (!item->diff.y_diff) {
+        g_free(y_s16);
         g_free(kept_bmp);
         return -1;
     }
 
     convert_non_kept_to_uint8(y_s16, item->diff.y_diff, w, h, grid,
                                bmp_y, sg_y_cols, sg_y_rows);
-    convert_non_kept_to_uint8(cb_s16, item->diff.cb_diff, chr_w, chr_h, grid,
-                               bmp_cb, sg_cb_cols, sg_cb_rows);
-    convert_non_kept_to_uint8(cr_s16, item->diff.cr_diff, chr_w, chr_h, grid,
-                               bmp_cr, sg_cr_cols, sg_cr_rows);
 
-    g_free(y_s16); g_free(cb_s16); g_free(cr_s16);
+    g_free(y_s16);
 
-    /* 6. 熵值分类 OR-merge */
+    /* 6. 熵值分类 OR-merge (仅 Y; 色度段已置全 1) */
     int kept_count = entropy_classify_subgrids_merge(item, w, h, chr_w, chr_h,
                                                       offset_x_px, offset_y_px,
                                                       base_item,
                                                       kept_bmp,
                                                       sg_y_cols, sg_y_rows,
-                                                      sg_cb_cols, sg_cb_rows,
-                                                      sg_cr_cols, sg_cr_rows,
                                                       bmp_y_len, bmp_cb_len, bmp_cr_len);
 
-    /* 7. 清零 kept 子图区域 */
+    /* 7. 清零 kept 子图区域 (仅 Y; 色度无差量流) */
     selective_zero_kept_regions(item->diff.y_diff, w, h, grid,
                                 bmp_y, sg_y_cols, sg_y_rows);
-    selective_zero_kept_regions(item->diff.cb_diff, chr_w, chr_h, grid,
-                                bmp_cb, sg_cb_cols, sg_cb_rows);
-    selective_zero_kept_regions(item->diff.cr_diff, chr_w, chr_h, grid,
-                                bmp_cr, sg_cr_cols, sg_cr_rows);
 
-    /* 8. 最终输出 */
+    /* 8. 最终输出 (色度差量流置空) */
     selective_finalize_output(item, kept_bmp, total_bmp_len,
                                sg_y_cols, sg_y_rows,
                                sg_cb_cols, sg_cb_rows,
                                sg_cr_cols, sg_cr_rows,
                                grid, kept_count,
-                               y_size, cb_size);
+                               y_size);
 
-    DPRINTF("[diff:adaptive] SIGNED_QUANT路径 (offset=%d,%d) Y:%zu Cb:%zu Cr:%zu kept:%d\n",
-           offset_x_px, offset_y_px, y_size, cb_size, cb_size, kept_count);
+    DPRINTF("[diff:adaptive] SIGNED_QUANT路径 (offset=%d,%d) Y:%zu 色度整分量kept kept:%d\n",
+           offset_x_px, offset_y_px, y_size, kept_count);
 
     return 0;
 }

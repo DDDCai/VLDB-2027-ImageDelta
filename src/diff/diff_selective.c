@@ -16,31 +16,6 @@
 #include <math.h>
 
 /* ============================================================
- *  色度采样模式分类 (轴级)
- * ============================================================ */
-
-/**
- * classify_axis_sampling - 判断单个轴上色度相对亮度的采样模式
- *
- * JPEG 子采样只产生整倍率, 色度长度 = ceil(luma/f)。裁剪图片会产生
- * 奇数边长, 使 ceil 取整与精确倍率出现 ±1 像素差; 若按"比率精确相等"
- * 判定, 同一子采样模式 (如都是 4:2:0) 但裁剪奇偶不同的两张图会被误判
- * 为采样率不同而放弃色度差量。故 HALF 模式同时接受 floor(luma/2) 与
- * ceil(luma/2) 两种取整结果。
- *
- * 返回: 0 = 全采样 (该轴无子采样), 1 = 半采样 (该轴 f=2),
- *       -1 = 其余罕见比例 (无法归类, 调用方保守处理)
- */
-static int classify_axis_sampling(int luma_len, int chroma_len)
-{
-    if (chroma_len == luma_len)
-        return 0;
-    if (chroma_len == luma_len / 2 || chroma_len == (luma_len + 1) / 2)
-        return 1;
-    return -1;
-}
-
-/* ============================================================
  *  熵值判定函数 (ENTROPY)
  * ============================================================ */
 
@@ -142,26 +117,23 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
 }
 
 /**
- * entropy_classify_subgrids_merge - 熵值分类 OR-merge 变体
+ * entropy_classify_subgrids_merge - 熵值分类 OR-merge 变体 (仅 Y 平面)
  *
  * 接受已有 bitmap (如 signed_quant 的 overflow scan 结果),
- * 对 item->diff 进行熵值分类后 OR 合并进去, 不覆盖已有位。
- * 返回 kept_count。
+ * 对 Y 平面差量做熵值分类后 OR 合并进去, 不覆盖已有位。
+ * 色度已废除差量压缩: 调用方需事先将 Cb/Cr 位图段置全 1 (整分量 kept),
+ * 本函数不再扫描色度平面。返回 kept_count (含色度全 kept 子图)。
  */
 int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
                                      int16_t offset_x_px, int16_t offset_y_px,
                                      const pipe_item_t *base_item,
                                      uint8_t *kept_bmp,
                                      int sg_y_cols, int sg_y_rows,
-                                     int sg_cb_cols, int sg_cb_rows,
-                                     int sg_cr_cols, int sg_cr_rows,
                                      size_t bmp_y_len, size_t bmp_cb_len, size_t bmp_cr_len)
 {
     int grid = SELECTIVE_SUBGRID_SIZE;
 
     size_t sg_y_count  = (size_t)sg_y_cols * sg_y_rows;
-    size_t sg_cb_count = (size_t)sg_cb_cols * sg_cb_rows;
-    size_t sg_cr_count = (size_t)sg_cr_cols * sg_cr_rows;
 
     uint8_t *bmp_y  = kept_bmp;
     uint8_t *bmp_cb = kept_bmp + bmp_y_len;
@@ -169,17 +141,10 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
 
     /* overlap offsets */
     const image_t *base_img = base_item->image;
-    int y_off_x, y_off_y, y_base_w, y_base_h;
-    int c_off_x, c_off_y, c_base_w, c_base_h;
-
-    y_off_x = (int)offset_x_px;
-    y_off_y = (int)offset_y_px;
-    y_base_w = base_img->width;
-    y_base_h = base_img->height;
-    c_off_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
-    c_off_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
-    c_base_w = base_img->chroma_width;
-    c_base_h = base_img->chroma_height;
+    int y_off_x = (int)offset_x_px;
+    int y_off_y = (int)offset_y_px;
+    int y_base_w = base_img->width;
+    int y_base_h = base_img->height;
 
     /* 动态阈值 */
     size_t total_pixels = (size_t)w * h + 2 * (size_t)chr_w * chr_h;
@@ -189,8 +154,7 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
 
     DPRINTF("[pipe_diff:signed_quant] 动态阈值=%.2f bits/symbol\n", threshold);
 
-    /* 对每个平面: 分配临时 bmp, 做熵分类, OR-merge */
-    /* Y plane */
+    /* Y plane: 熵分类 + OR-merge (色度平面无差量, 不扫描) */
     {
         size_t bmp_bytes = (sg_y_count + 7) / 8;
         uint8_t *tmp_bmp = g_malloc0(bmp_bytes);
@@ -209,45 +173,7 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
         g_free(y_hist); g_free(y_cnts); g_free(tmp_bmp);
     }
 
-    /* Cb plane */
-    {
-        size_t bmp_bytes = (sg_cb_count + 7) / 8;
-        uint8_t *tmp_bmp = g_malloc0(bmp_bytes);
-        uint32_t (*cb_hist)[256] = g_malloc(sg_cb_count * sizeof(uint32_t[256]));
-        int *cb_cnts = g_malloc(sg_cb_count * sizeof(int));
-
-        entropy_scan_plane(item->diff.cb_diff, chr_w, chr_h, grid,
-                            cb_hist, cb_cnts, &sg_cb_cols, &sg_cb_rows,
-                            c_off_x, c_off_y, c_base_w, c_base_h);
-        entropy_classify(cb_hist, cb_cnts, sg_cb_cols, sg_cb_rows, threshold * (1),
-                          tmp_bmp, c_off_x, c_off_y, c_base_w, c_base_h, grid);
-
-        for (size_t i = 0; i < bmp_bytes; i++)
-            bmp_cb[i] |= tmp_bmp[i];
-
-        g_free(cb_hist); g_free(cb_cnts); g_free(tmp_bmp);
-    }
-
-    /* Cr plane */
-    {
-        size_t bmp_bytes = (sg_cr_count + 7) / 8;
-        uint8_t *tmp_bmp = g_malloc0(bmp_bytes);
-        uint32_t (*cr_hist)[256] = g_malloc(sg_cr_count * sizeof(uint32_t[256]));
-        int *cr_cnts = g_malloc(sg_cr_count * sizeof(int));
-
-        entropy_scan_plane(item->diff.cr_diff, chr_w, chr_h, grid,
-                            cr_hist, cr_cnts, &sg_cr_cols, &sg_cr_rows,
-                            c_off_x, c_off_y, c_base_w, c_base_h);
-        entropy_classify(cr_hist, cr_cnts, sg_cr_cols, sg_cr_rows, threshold * (1),
-                          tmp_bmp, c_off_x, c_off_y, c_base_w, c_base_h, grid);
-
-        for (size_t i = 0; i < bmp_bytes; i++)
-            bmp_cr[i] |= tmp_bmp[i];
-
-        g_free(cr_hist); g_free(cr_cnts); g_free(tmp_bmp);
-    }
-
-    /* popcount */
+    /* popcount (色度段为调用方置的全 1, 计入 kept_count) */
     int kept_count = 0;
     for (size_t i = 0; i < bmp_y_len; i++)  kept_count += __builtin_popcount(bmp_y[i]);
     for (size_t i = 0; i < bmp_cb_len; i++) kept_count += __builtin_popcount(bmp_cb[i]);
@@ -354,94 +280,42 @@ int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item)
 }
 
 /**
- * selective_compute_pixel_diff_s16 - int16 版本像素域减法差量
+ * selective_compute_pixel_diff_s16 - int16 版本像素域减法差量 (仅 Y 平面)
  *
- * 与旧版 selective_compute_pixel_diff (uint8) 结构相同, 但输出 int16_t*
- * (保留符号), 供 compass 的 SIGNED_QUANT 路径等需要带符号差量的场景使用。
+ * 输出 int16_t* (保留符号), 供 compass 的 SIGNED_QUANT 路径使用。
  * 调用者负责释放返回的 int16_t 缓冲区。
  *
- * 色度策略: 仅当 cur/base 的采样率 (色度/亮度尺寸比) 完全一致时才计算
- * 色度差量; 否则不做上/下采样适配, cb/cr 差量置 0 并置
- * *out_chroma_keep_all = 1, 由调用方将色度所有子图标记为 kept
- * (恢复时整分量从 cur 原生 DCT 恢复)。
+ * 色度策略 (已彻底废除色度差量): 像素差量只处理 Y 平面, 色度不参与
+ * 差量压缩, 恢复时整分量从 cur 原生 DCT (kept_jpeg) 原样恢复。
+ * 原因: 色度 DCT 码流占原图比例低 (4:2:0 + 粗量化), 而独立编码的
+ * 量化抖动 + 块网格错位使色度差量场熵居高不下, 收益/成本比极差。
  */
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       const pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px,
-                                      int16_t **out_y_diff, size_t *out_y_size,
-                                      int16_t **out_cb_diff, size_t *out_cb_size,
-                                      int16_t **out_cr_diff, size_t *out_cr_size,
-                                      int *out_chroma_keep_all)
+                                      int16_t **out_y_diff, size_t *out_y_size)
 {
     const image_t *cur_img  = item->image;
     const image_t *base_img = base_item->image;
 
-    int w          = cur_img->width;
-    int h          = cur_img->height;
-    int chr_w      = cur_img->chroma_width;
-    int chr_h      = cur_img->chroma_height;
-    int base_w     = base_img->width;
-    int base_h     = base_img->height;
-    int base_chr_w = base_img->chroma_width;
-    int base_chr_h = base_img->chroma_height;
+    int w      = cur_img->width;
+    int h      = cur_img->height;
+    int base_w = base_img->width;
+    int base_h = base_img->height;
 
-    size_t y_size  = (size_t)w * h;
-    size_t cb_size = (size_t)chr_w * chr_h;
+    size_t y_size = (size_t)w * h;
 
-    int16_t *y_s16  = g_malloc_n(y_size, sizeof(int16_t));
-    int16_t *cb_s16 = g_malloc_n(cb_size, sizeof(int16_t));
-    int16_t *cr_s16 = g_malloc_n(cb_size, sizeof(int16_t));
-    if (!y_s16 || !cb_s16 || !cr_s16) {
-        g_free(y_s16); g_free(cb_s16); g_free(cr_s16);
+    int16_t *y_s16 = g_malloc_n(y_size, sizeof(int16_t));
+    if (!y_s16)
         return -1;
-    }
 
-    size_t cur_y_size  = (size_t)cur_img->width * cur_img->height;
-    size_t cur_cb_size = (size_t)cur_img->chroma_width * cur_img->chroma_height;
-    size_t base_y_size = (size_t)base_img->width * base_img->height;
-    size_t base_cb_size = (size_t)base_img->chroma_width * base_img->chroma_height;
-
-    const uint8_t *p_cur_y  = cur_img->data;
-    const uint8_t *p_cur_cb = cur_img->data + cur_y_size;
-    const uint8_t *p_cur_cr = cur_img->data + cur_y_size + cur_cb_size;
-    const uint8_t *p_base_y  = base_img->data;
-    const uint8_t *p_base_cb = base_img->data + base_y_size;
-    const uint8_t *p_base_cr = base_img->data + base_y_size + base_cb_size;
+    const uint8_t *p_cur_y  = cur_img->data;   /* y_only 图像: data 即 Y 平面 */
+    const uint8_t *p_base_y = base_img->data;
 
     compute_plane_sub_s16(p_cur_y, w, h, p_base_y, base_w, base_h,
                           offset_x_px, offset_y_px, y_s16);
 
-    /* 采样率一致性判定: 宽/高两轴分别比较采样模式 (全采样/半采样),
-     * 兼容裁剪产生的奇数边长取整差 (cur 为 base 的裁剪时尤其常见)。
-     * 任一轴无法归类 (-1) 则保守判定不一致 */
-    int cur_sx   = classify_axis_sampling(w, chr_w);
-    int cur_sy   = classify_axis_sampling(h, chr_h);
-    int base_sx  = classify_axis_sampling(base_w, base_chr_w);
-    int base_sy  = classify_axis_sampling(base_h, base_chr_h);
-    int chroma_same_sampling =
-        (cur_sx != -1 && cur_sx == base_sx) &&
-        (cur_sy != -1 && cur_sy == base_sy);
-
-    *out_chroma_keep_all = !chroma_same_sampling;
-
-    if (!chroma_same_sampling) {
-        /* 采样率不一致: 色度不做差量 (差量置 0), 整分量保留,
-         * 避免最近邻上/下采样的插值误差混入差量导致色彩失真 */
-        memset(cb_s16, 0, cb_size * sizeof(int16_t));
-        memset(cr_s16, 0, cb_size * sizeof(int16_t));
-    } else {
-        int chr_offset_x = (w > 0) ? (int)offset_x_px * chr_w / w : 0;
-        int chr_offset_y = (h > 0) ? (int)offset_y_px * chr_h / h : 0;
-
-        compute_plane_sub_s16(p_cur_cb, chr_w, chr_h, p_base_cb, base_chr_w, base_chr_h,
-                              chr_offset_x, chr_offset_y, cb_s16);
-        compute_plane_sub_s16(p_cur_cr, chr_w, chr_h, p_base_cr, base_chr_w, base_chr_h,
-                              chr_offset_x, chr_offset_y, cr_s16);
-    }
-
     *out_y_diff = y_s16;  *out_y_size = y_size;
-    *out_cb_diff = cb_s16; *out_cb_size = cb_size;
-    *out_cr_diff = cr_s16; *out_cr_size = cb_size;
     return 0;
 }
 
@@ -455,12 +329,14 @@ void selective_finalize_output(pipe_item_t *item,
                                         int sg_cb_cols, int sg_cb_rows,
                                         int sg_cr_cols, int sg_cr_rows,
                                         int grid, int kept_count,
-                                        size_t y_size, size_t cb_size)
+                                        size_t y_size)
 {
-    /* 设置输出 */
+    /* 设置输出 (色度差量已废除: cb/cr 差量流为空, 位图色度段为全 1) */
     item->diff.y_diff_len  = y_size;
-    item->diff.cb_diff_len = cb_size;
-    item->diff.cr_diff_len = cb_size;
+    item->diff.cb_diff     = NULL;
+    item->diff.cb_diff_len = 0;
+    item->diff.cr_diff     = NULL;
+    item->diff.cr_diff_len = 0;
     item->diff.kept_bitmap = kept_bmp;
     item->diff.kept_bitmap_len = total_bmp_len;
     item->diff.kept_jpeg  = NULL;
@@ -477,12 +353,10 @@ void selective_finalize_output(pipe_item_t *item,
     item->diff.compressed = NULL;
     item->diff.compressed_len = 0;
 
-    /* 累积差量直方图 (Y+Cb+Cr) - 使用 exp_stats 模块 */
+    /* 累积差量直方图 (仅 Y) - 使用 exp_stats 模块 */
     exp_stats_diff_hist_add(item->diff.y_diff, y_size);
-    exp_stats_diff_hist_add(item->diff.cb_diff, cb_size);
-    exp_stats_diff_hist_add(item->diff.cr_diff, cb_size);
     g_exp_stats.diff_file_count++;
 
-    DPRINTF("[pipe_diff] 选择性像素域差量计算完成 (match=%s, Y:%zu Cb:%zu Cr:%zu, kept_count:%d)\n",
-           item->match_filepath, y_size, cb_size, cb_size, kept_count);
+    DPRINTF("[pipe_diff] 选择性像素域差量计算完成 (match=%s, Y:%zu, 色度整分量 kept, kept_count:%d)\n",
+           item->match_filepath, y_size, kept_count);
 }

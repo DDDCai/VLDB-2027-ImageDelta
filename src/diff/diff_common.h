@@ -80,29 +80,24 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                       int base_w, int base_h,
                       int grid_size);
 
-/* entropy_classify_subgrids_merge - OR-merge 变体，供 compass SIGNED_QUANT 路径的已有 bmp 合并场景 */
+/* entropy_classify_subgrids_merge - OR-merge 变体，供 compass SIGNED_QUANT 路径
+ * 仅做 Y 平面熵分类; 色度位图段 (全 1, 整分量 kept) 由调用方事先置位 */
 int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
                                      int16_t offset_x_px, int16_t offset_y_px,
                                      const pipe_item_t *base_item,
                                      uint8_t *kept_bmp,
                                      int sg_y_cols, int sg_y_rows,
-                                     int sg_cb_cols, int sg_cb_rows,
-                                     int sg_cr_cols, int sg_cr_rows,
                                      size_t bmp_y_len, size_t bmp_cb_len, size_t bmp_cr_len);
 
-/* selective_compute_pixel_diff_s16 - int16 版像素差量计算 (signed_quant 用)
- * 色度仅在 cur/base 采样率完全一致时才计算差量; 不一致时 cb/cr 差量置 0,
- * *out_chroma_keep_all 置 1 (调用方需将色度所有子图标记为 kept) */
+/* selective_compute_pixel_diff_s16 - int16 版像素差量计算 (仅 Y 平面)
+ * 色度差量已废除: 调用方需将色度所有子图标记为 kept (位图全 1) */
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
                                       const pipe_item_t *base_item,
                                       int16_t offset_x_px, int16_t offset_y_px,
-                                      int16_t **out_y_diff, size_t *out_y_size,
-                                      int16_t **out_cb_diff, size_t *out_cb_size,
-                                      int16_t **out_cr_diff, size_t *out_cr_size,
-                                      int *out_chroma_keep_all);
+                                      int16_t **out_y_diff, size_t *out_y_size);
 
 /**
- * selective_finalize_output - 设置差量输出结构与统计
+ * selective_finalize_output - 设置差量输出结构与统计 (仅 Y 差量, 色度已废除)
  */
 void selective_finalize_output(pipe_item_t *item,
                                 uint8_t *kept_bmp, size_t total_bmp_len,
@@ -110,6 +105,6 @@ void selective_finalize_output(pipe_item_t *item,
                                 int sg_cb_cols, int sg_cb_rows,
                                 int sg_cr_cols, int sg_cr_rows,
                                 int grid, int kept_count,
-                                size_t y_size, size_t cb_size);
+                                size_t y_size);
 
 #endif /* DIFF_COMMON_H */

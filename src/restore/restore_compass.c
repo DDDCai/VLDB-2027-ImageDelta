@@ -58,43 +58,29 @@ static void compass_forward_point(int x, int y, int w, int h,
     *nx = tx; *ny = ty; *nw = tw; *nh = th;
 }
 
+/* 仅变换 Y 平面: 色度差量已废除, 恢复时色度全部从 kept_jpeg 原样填充,
+ * 变换后的 base 色度不再需要 */
 static image_t *compass_transform_base(const image_t *src, int rot, int flip)
 {
     if (!src) return NULL;
 
     int w = src->width, h = src->height;
     int cw = src->chroma_width, ch = src->chroma_height;
-    int nw, nh, ncw, nch, tmp;
+    int nw, nh, tmp;
 
     compass_forward_point(0, 0, w, h, rot, flip, &tmp, &tmp, &nw, &nh);
-    compass_forward_point(0, 0, cw, ch, rot, flip, &tmp, &tmp, &ncw, &nch);
 
-    image_t *dst = image_create(nw, nh, ncw, nch);
+    image_t *dst = image_create_y(nw, nh, cw, ch);
     if (!dst) return NULL;
 
-    size_t y_sz = (size_t)w * h;
-    size_t cb_sz = (size_t)cw * ch;
     const uint8_t *sy = src->data;
-    const uint8_t *scb = src->data + y_sz;
-    const uint8_t *scr = src->data + y_sz + cb_sz;
-
     uint8_t *dy = dst->data;
-    uint8_t *dcb = dst->data + (size_t)nw * nh;
-    uint8_t *dcr = dst->data + (size_t)nw * nh + (size_t)ncw * nch;
 
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             int nx, ny, nw2, nh2;
             compass_forward_point(x, y, w, h, rot, flip, &nx, &ny, &nw2, &nh2);
             dy[ny * nw + nx] = sy[y * w + x];
-        }
-    }
-    for (int y = 0; y < ch; y++) {
-        for (int x = 0; x < cw; x++) {
-            int nx, ny, nw2, nh2;
-            compass_forward_point(x, y, cw, ch, rot, flip, &nx, &ny, &nw2, &nh2);
-            dcb[ny * ncw + nx] = scb[y * cw + x];
-            dcr[ny * ncw + nx] = scr[y * cw + x];
         }
     }
     return dst;

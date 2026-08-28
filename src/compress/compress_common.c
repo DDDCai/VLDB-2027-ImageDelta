@@ -166,31 +166,3 @@ uint8_t *rle_decode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len)
     *dest_len = dest_idx;
     return result ? result : dest;
 }
-
-/* ============================================================
- *  对三个平面进行游程编码 (公共函数)
- * ============================================================ */
-
-int rle_encode_all_planes(pipe_item_t *item,
-                          uint8_t **y_rle_out, size_t *y_rle_len_out,
-                          uint8_t **cb_rle_out, size_t *cb_rle_len_out,
-                          uint8_t **cr_rle_out, size_t *cr_rle_len_out,
-                          const char *filename)
-{
-    *y_rle_out = rle_encode_zeros((const uint8_t *)item->diff.y_diff, item->diff.y_diff_len, y_rle_len_out);
-    *cb_rle_out = rle_encode_zeros((const uint8_t *)item->diff.cb_diff, item->diff.cb_diff_len, cb_rle_len_out);
-    *cr_rle_out = rle_encode_zeros((const uint8_t *)item->diff.cr_diff, item->diff.cr_diff_len, cr_rle_len_out);
-
-    if (!*y_rle_out || !*cb_rle_out || !*cr_rle_out) {
-        fprintf(stderr, "[pipe_compress] 游程编码失败: %s\n", filename);
-        g_free(*y_rle_out); g_free(*cb_rle_out); g_free(*cr_rle_out);
-        return -1;
-    }
-
-    DPRINTF("[pipe_compress] 游程编码完成: Y %zu->%zu (%.1f%%), Cb %zu->%zu (%.1f%%), Cr %zu->%zu (%.1f%%)\n",
-           item->diff.y_diff_len, *y_rle_len_out, 100.0 * *y_rle_len_out / item->diff.y_diff_len,
-           item->diff.cb_diff_len, *cb_rle_len_out, 100.0 * *cb_rle_len_out / item->diff.cb_diff_len,
-           item->diff.cr_diff_len, *cr_rle_len_out, 100.0 * *cr_rle_len_out / item->diff.cr_diff_len);
-
-    return 0;
-}

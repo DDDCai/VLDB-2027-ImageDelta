@@ -175,14 +175,8 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
     int off_x_px = (int)cmp->offset_x;
     int off_y_px = (int)cmp->offset_y;
     int cur_w = buf->w, cur_h = buf->h;
-    int cur_cw = buf->cw, cur_ch = buf->ch;
     int bw = base_img->width, bh = base_img->height;
-    int bcw = base_img->chroma_width, bch = base_img->chroma_height;
-    size_t base_y_sz = (size_t)bw * bh;
-    size_t base_cb_sz = (size_t)bcw * bch;
-    const uint8_t *by_ptr = base_img->data;
-    const uint8_t *bcb_ptr = base_img->data + base_y_sz;
-    const uint8_t *bcr_ptr = base_img->data + base_y_sz + base_cb_sz;
+    const uint8_t *by_ptr = base_img->data;   /* 仅使用 Y 平面 (色度差量已废除) */
 
     /* Y 分量 */
     if (off_x_px != 0 || off_y_px != 0) {
@@ -214,32 +208,9 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
         }
     }
 
-    /* Cb/Cr 分量
-     * 压缩端 (diff_selective.c) 仅在 cur/base 色度采样模式一致时才生成
-     * 色度差量; 不一致时色度所有子图 kept, 此处的加法结果会被
-     * fill_kept_pixels 全量覆盖。不做任何上/下采样适配。
-     */
-    int chr_off_x = (cur_w > 0) ? (int)cmp->offset_x * cur_cw / cur_w : 0;
-    int chr_off_y = (cur_h > 0) ? (int)cmp->offset_y * cur_ch / cur_h : 0;
-
-    for (int y = 0; y < cur_ch; y++)
-        memcpy(buf->cb + y * cur_cw, diff->cb + y * cur_cw, cur_cw);
-    for (int y = 0; y < cur_ch; y++)
-        memcpy(buf->cr + y * cur_cw, diff->cr + y * cur_cw, cur_cw);
-    for (int cy = 0; cy < cur_ch; cy++) {
-        int by = cy + chr_off_y;
-        if (by < 0 || by >= bch) continue;
-        for (int cx = 0; cx < cur_cw; cx++) {
-            int bx = cx + chr_off_x;
-            if (bx < 0 || bx >= bcw) continue;
-            buf->cb[cy * cur_cw + cx] = (uint8_t)(
-                (int16_t)(uint16_t)bcb_ptr[by * bcw + bx] +
-                (int16_t)(int8_t)diff->cb[cy * cur_cw + cx]);
-            buf->cr[cy * cur_cw + cx] = (uint8_t)(
-                (int16_t)(uint16_t)bcr_ptr[by * bcw + bx] +
-                (int16_t)(int8_t)diff->cr[cy * cur_cw + cx]);
-        }
-    }
+    /* Cb/Cr 分量: 色度差量已彻底废除 (signed_quant 不再产出色度差量,
+     * diff->cb/cr 为空), 色度像素全部由 fill_kept_pixels 从 cur 原生
+     * DCT (kept_jpeg) 原样填充, 此处不做任何色度加法。 */
 
     return 0;
 }

@@ -50,6 +50,7 @@ void write_cmp_header(uint8_t *combined, pipe_item_t *item,
 
 /**
  * write_cmp_diff_data - 写入 Y/Cb/Cr 压缩后的差量数据
+ * (像素差量模式下 cb/cr 恒为 0 长度: 色度差量已废除, 全部走 kept_jpeg)
  */
 void write_cmp_diff_data(uint8_t *combined,
                         uint8_t *y_comp, size_t y_comp_len,
@@ -58,11 +59,20 @@ void write_cmp_diff_data(uint8_t *combined,
                         size_t *offset)
 {
     write_u32_le(combined + *offset, (uint32_t)y_comp_len);  *offset += 4;
-    memcpy(combined + *offset, y_comp, y_comp_len);           *offset += y_comp_len;
+    if (y_comp_len > 0 && y_comp) {
+        memcpy(combined + *offset, y_comp, y_comp_len);
+        *offset += y_comp_len;
+    }
     write_u32_le(combined + *offset, (uint32_t)cb_comp_len); *offset += 4;
-    memcpy(combined + *offset, cb_comp, cb_comp_len);         *offset += cb_comp_len;
+    if (cb_comp_len > 0 && cb_comp) {
+        memcpy(combined + *offset, cb_comp, cb_comp_len);
+        *offset += cb_comp_len;
+    }
     write_u32_le(combined + *offset, (uint32_t)cr_comp_len); *offset += 4;
-    memcpy(combined + *offset, cr_comp, cr_comp_len);         *offset += cr_comp_len;
+    if (cr_comp_len > 0 && cr_comp) {
+        memcpy(combined + *offset, cr_comp, cr_comp_len);
+        *offset += cr_comp_len;
+    }
 }
 
 /**
