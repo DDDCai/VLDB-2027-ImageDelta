@@ -1058,16 +1058,30 @@ gpointer fp_feature_stage_thread(gpointer arg)
     DPRINTF("[pipeline] 阶段 %d (feature-pipe) 启动\n", idx);
     fp_pipeline_start();
 
-    /* feature 阶段墙钟: 首 item 入队 → 末 item 出队。
-     * 用墙钟而非 per-item 停留时间累加, 与其它单线程阶段的
-     * CPU 耗时同量纲 (per-item 累加会把流水线在途停留叠加虚高)。 */
+    /* feature 主行不记耗时: 阶段线程存活墙钟 ≈ 流水线总时长, 无区分度。
+     * 实际计算量由 S1~S5 子阶段统计 (内部 5 阶段并行, per-item 停留
+     * 累加会虚高), feat_count 供子阶段统计的 Item 列使用。 */
     uint32_t feat_count = 0;
-    uint64_t feat_t0 = (uint64_t)g_get_monotonic_time();
 
     for (;;) {
         pipe_item_t *item = (pipe_item_t *)pipe_queue_pop(in_q);
         if (item == PIPELINE_SENTINEL)
             break;
+        /* reload 打回机制的透传: DRAIN 标记与 reload item 不进内部流水线
+         * (reload cur 特征已在, reload base 由 search 恢复特征)。
+         * DRAIN 是屏障: 须先 flush 内部流水线 (保序), 否则 MARK 会越过
+         * 尚未完成的 item 先到 search, search 收敛退出后这些 item
+         * 将无人消费而丢失。 */
+        if (item == RELOAD_DRAIN_MARK) {
+            while (s_fp_submitted > 0)
+                pipe_queue_push(out_q, fp_pipeline_collect());
+            pipe_queue_push(out_q, item);
+            continue;
+        }
+        if (item->reload_state != RELOAD_NONE) {
+            pipe_queue_push(out_q, item);
+            continue;
+        }
         feat_count++;
         fp_pipeline_submit(item);
         /* 背压: 结果就绪就先收集, 保持下游流动 */
@@ -1079,8 +1093,6 @@ gpointer fp_feature_stage_thread(gpointer arg)
     while (s_fp_submitted > 0)
         pipe_queue_push(out_q, fp_pipeline_collect());
     pipe_queue_push(out_q, PIPELINE_SENTINEL);
-
-    exp_stats_pipe_record(idx, (uint64_t)g_get_monotonic_time() - feat_t0, feat_count);
 
     fp_pipeline_stop();
     /* join 完成后 5 阶段累计已就绪, 写入 exp_stats 子阶段统计 */

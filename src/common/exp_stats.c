@@ -180,6 +180,12 @@ void exp_stats_finish(void)
     fprintf(fp, "%-12s %10s %10s %10s\n", "Pipe", "耗时(秒)", "占比", "Item数");
     fprintf(fp, "%-12s %10s %10s %10s\n", "----", "--------", "----", "-------");
     for (int i = 0; i < EXP_PIPE_COUNT; i++) {
+        /* feature 主行无独立计时 (内部 5 阶段并行流水线, 线程存活墙钟
+         * ≈ 总时长无区分度), 实际开销见其 S1~S5 子阶段行, 跳过全零行 */
+        if (strcmp(g_exp_stats.pipe_timing[i].name, "feature") == 0 &&
+            g_exp_stats.pipe_timing[i].item_count == 0)
+            continue;
+
         double sec = g_exp_stats.pipe_timing[i].total_us / 1e6;
         double pct = (g_exp_stats.total_elapsed_us > 0)
                      ? 100.0 * g_exp_stats.pipe_timing[i].total_us / g_exp_stats.total_elapsed_us

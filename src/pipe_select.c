@@ -24,6 +24,10 @@ int pipe_select_process(pipe_item_t *item)
 {
     if (!item) return -1;
 
+    /* reload 打回的 item 跳过特征选择 (特征已在/由 search 恢复) */
+    if (item->reload_state != RELOAD_NONE)
+        return 0;
+
     /* feature 阶段无候选 (小图/失败): features 已置零, 直接跳过 */
     if (!item->candidates || item->cand_count <= 0)
         return 0;

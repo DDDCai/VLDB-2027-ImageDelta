@@ -266,7 +266,71 @@ struct pipe_item_s {
     size_t    orig_jpg_size;
     gint64    last_access;
     gint      ref_count;
+    int       reload_state;    /* reload_state_t: reload 打回机制状态 */
+
+    /* search 匹配成功时持有的 base 引用 (ref_count 已++, 防止 diff 前
+     * 被 LRU 逐出), 由 diff 阶段经 pipe_search_take_held_base 消费 */
+    struct pipe_item_s *held_base;
 };
+
+/* ============================================================
+ *  Reload 打回机制 (base 被 LRU 逐出后, 打回流水线头部重载)
+ *
+ *  search 发现匹配的 base 不在 g_item_table 时:
+ *    - 首个触发者: 发 BASE 请求 (base 路径), 并把自己作为 CUR 请求打回
+ *    - 后续触发者 (base 正在 reload): 只把自己作为 CUR 请求打回
+ *  打回的 cur 重走流水线, 到 search 重新查索引; base 未完成则再次打回,
+ *  完成则正常入库。BASE/CUR 在 decode/feature/select 阶段透传
+ *  (跳过重复读取/解码/特征计算), RELOAD_BASE 到 search 重新入库后终止。
+ * ============================================================ */
+
+typedef enum {
+    RELOAD_NONE = 0,   /* 正常首次流经 */
+    RELOAD_BASE,       /* 被 reload 的 base: read 重读文件, search 重新入库后终止 */
+    RELOAD_CUR         /* 被打回的 cur: 重走流水线 (read/decode/feature/select 透传),
+                        * 到 search 重新查索引; base 未完成则再次打回 */
+} reload_state_t;
+
+/* pipe 阶段 process 返回值: item 所有权已被本阶段转移 (打回 / 重载入库终止),
+ * 调用方不得 push 下游也不得释放 */
+#define PIPE_STAGE_CONSUMED  1
+
+/* reload 请求类型 (search → read 的反馈队列元素) */
+typedef enum {
+    RELOAD_REQ_BASE = 0,   /* base 重载请求: base_filepath 有效, cur = NULL */
+    RELOAD_REQ_CUR         /* cur 打回请求: cur 有效, 重新走流水线后重查 */
+} reload_req_type_t;
+
+/* reload 请求 (search → read)。base 与 cur 分开发送:
+ * 首个触发者先发 BASE 请求 (带路径) 再发 CUR 请求 (带 item),
+ * FIFO 保证 base 先被 read 处理、先于 cur 到达 search */
+typedef struct {
+    int          type;         /* reload_req_type_t */
+    char         base_filepath[MAX_PATH_LEN];  /* RELOAD_REQ_BASE: base 路径 */
+    pipe_item_t *cur;          /* RELOAD_REQ_CUR: 打回的 cur (所有权转移给 read) */
+} reload_request_t;
+
+/* 特殊队列元素 (取静态变量地址, 不会与 item 指针冲突) */
+extern const intptr_t g_reload_drain_mark_value;
+#define RELOAD_DRAIN_MARK ((gpointer)&g_reload_drain_mark_value)  /* read→…→search: 正常路径耗尽 */
+extern const intptr_t g_reload_end_token_value;
+#define RELOAD_END_TOKEN  ((gpointer)&g_reload_end_token_value)   /* search→read: 允许收尾 */
+
+/* reload 反馈队列容量。
+ *
+ * 内存说明: CUR 请求中的 cur 指向完整 item (image+DCT, MB 级), 但打回
+ * 不复制数据——item 从正向队列挪到本队列, 总量守恒。系统在途 item 总量
+ * 受 queues[1] 入口背压 (8 队列 × PIPE_QUEUE_LIMIT + 9 线程 ≈ 2057) 约束,
+ * 故本队列中的 item 峰值 ≤ 2057, 与正常流水线满载缓冲同量级, 不会额外
+ * 增长。BASE 请求仅含路径 (~530B)。
+ *
+ * 容量取 4096 > 2057 的作用是防死锁保险: 若 search push 阻塞, 它不再
+ * 消费输入队列, 正向链堵死 → read 堵在 push → 无法消费本队列 → 环死锁。
+ * 容量大于在途上界可保证 push 永不阻塞。 */
+#define RELOAD_QUEUE_LIMIT  (16 * PIPE_QUEUE_LIMIT)
+
+/* search → read 的 reload 反馈队列 (有界), 定义于 pipeline.c */
+extern pipe_queue_t *g_reload_feedback_queue;
 
 /* ============================================================
  *  Pipeline 框架
@@ -280,11 +344,13 @@ struct pipe_queue_s {
     GMutex       mutex;
     GCond        not_full;
     gint         size;
+    gint         capacity;   /* 队列容量 (默认 PIPE_QUEUE_LIMIT, reload 反馈队列更大) */
 };
 
-pipe_queue_t *pipe_queue_new(void);
+pipe_queue_t *pipe_queue_new(gint capacity);
 void pipe_queue_push(pipe_queue_t *pq, gpointer data);
 gpointer pipe_queue_pop(pipe_queue_t *pq);
+gpointer pipe_queue_try_pop(pipe_queue_t *pq);   /* 空时返回 NULL, 同步维护 size */
 void pipe_queue_free(pipe_queue_t *pq);
 
 /* 流水线结束哨兵 */
@@ -323,8 +389,8 @@ void pipeline_destroy(pipeline_t *pl);
  *  Pipe 阶段函数声明
  * ============================================================ */
 
-/* Pipe 1: read */
-int pipe_read_process(pipe_item_t *item);
+/* Pipe 1: read (自定义线程: 从路径队列/reload 请求队列取目标, reload 优先) */
+gpointer pipe_read_stage_thread(gpointer arg);
 int pipe_read_init(const char *input_dir);
 void pipe_read_cleanup(void);
 
@@ -344,11 +410,13 @@ int pipe_select_process(pipe_item_t *item);
 int pipe_select_init(void);
 void pipe_select_cleanup(void);
 
-/* Pipe 6: search */
+/* Pipe 6: search (自定义线程: 处理 reload 打回, 收尾同步 read) */
+gpointer pipe_search_stage_thread(gpointer arg);
 int pipe_search_process(pipe_item_t *item);
 int pipe_search_init(void);
 void pipe_search_cleanup(void);
 pipe_item_t *pipe_search_get_item(const char *filepath);
+pipe_item_t *pipe_search_take_held_base(pipe_item_t *cur);
 void pipe_search_put_item(pipe_item_t *item);
 
 /* Pipe 7: diff (通过方法注册表分发) */

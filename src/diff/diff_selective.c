@@ -251,7 +251,7 @@ int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item)
         return 0;
     }
 
-    pipe_item_t *base_item = pipe_search_get_item(item->match_filepath);
+    pipe_item_t *base_item = pipe_search_take_held_base(item);
     if (!base_item || !base_item->image) {
         fprintf(stderr, "[pipe_diff] 无法获取 base 图像: %s\n", item->match_filepath);
         pipe_search_put_item(base_item);

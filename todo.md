@@ -127,7 +127,7 @@ dct差量：高质量图以低质量图为base的时候出现反压缩。改为�
 放弃压缩的也要加回index
 imdedup的差量链条呢？
 
-正确的reload机制
+<!-- 正确的reload机制：现在的系统还有一个问题：当item_table满了的时候会产生驱逐，但当被驱逐图片再次被选作base时，又需要重新读取它并解码。现在的代码是直接在pipe_diff做，首先这里就非常不合理，应该在pipe_search里做。当匹配完成后，最大匹配次数大于阈值时，就应该检查base是否需要reload，如果需要就应该就地reload。这样会有新的问题：当数据集比较大的时候，后期会有较多reload发生，这些reload全部集中在pipe_search里，这非常不合理。我认为应该将reload打回到流水线中去。我的构想是这样的：当cur在pipe_search找到base并发现base需要reload时，就把base和cur依次传回给pipe_read，由pipe_read重新读其图片数据（base）、接着pipe_decode再解码（base），但是可以跳过feature阶段（base和cur），直到回到pipe_search阶段继续后面的流程（base什么也不做、直接在pipe_search结束；cur需要重新查找特征索引表，以防止在此期间有新的、更相似的图片被加入索引）。这过程中需要注意的是：pipe_search需要想办法记录下正在经历reload的图片，避免其在reload过程中被重复触发reload。可以将此时触发重复reload的图片也重新打回流水线，但不触发reload，确保其在reload完成后再进入pipe_search。这样还需要修改pipe_read的结构，pipe_read也需要从queue中读取目标进行处理，并且是两个queue，一个存的是正常的文件路径，另一个存的是包含reload的数据结构，且应该优先pop那个reload的queue。在pipe_search中，所有找到base的cur都应该在base被reload后（或base不需要被reload时）才被加入特征索引。 -->
 
 
 
@@ -145,5 +145,8 @@ future-work:1、缓存机制需要特别设计一下，缓存满了发生逐出�
 
 应该做的实验：
 
+做成一个可用工具！？
+增加只允许无损或有损的模式
+
 根据列表文件读图。列表文件需要用一个脚本生成，要随机打乱顺序
-不同链条长度：最长链条的恢复时长、质量（因为损失叠加），压缩率 （需要统计各个cmp所处的链条位置）
+不同链条长度：最长链条的恢复时长、质量（因为损失叠加），压缩率 （需要统计各个cmp所处的链条位置）；批量解压；

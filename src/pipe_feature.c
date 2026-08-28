@@ -23,6 +23,12 @@ void pipe_feature_cleanup(void)
 int pipe_feature_process(pipe_item_t *item)
 {
     if (!item) return -1;
+
+    /* reload 打回的 item 跳过特征计算:
+     * RELOAD_CUR 特征已在; RELOAD_BASE 由 search 从常驻副本恢复 */
+    if (item->reload_state != RELOAD_NONE)
+        return 0;
+
     if (g_method && g_method->feat_process)
         return g_method->feat_process(item);
     return -1;

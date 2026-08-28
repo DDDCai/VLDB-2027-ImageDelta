@@ -19,6 +19,13 @@ void pipe_item_destroy(pipe_item_t *item)
 {
     if (!item) return;
 
+    /* 防御: 未被 diff 消费的 held_base 引用 (正常流程不会发生) */
+    if (item->held_base) {
+        pipe_item_t *b = item->held_base;
+        item->held_base = NULL;
+        pipe_search_put_item(b);
+    }
+
     g_free(item->raw_data);
     if (item->image) image_destroy(item->image);
     if (item->dct)   dct_coeff_destroy(item->dct);
@@ -63,6 +70,11 @@ const char *g_pipeline_output_dir = NULL;
 /* 结束哨兵 (定义见 image_dedup.h, 供各阶段线程/自定义线程使用) */
 const intptr_t g_pipeline_sentinel_value = 0;
 
+/* ---- reload 打回机制共享元素/队列 ---- */
+const intptr_t g_reload_drain_mark_value = 0;
+const intptr_t g_reload_end_token_value  = 0;
+pipe_queue_t *g_reload_feedback_queue = NULL;  /* search → read 的 reload 请求 (有界, 大容量) */
+
 /* ============================================================
  *  有界异步队列 (单生产者-单消费者 + 背压)
  *
@@ -72,20 +84,21 @@ const intptr_t g_pipeline_sentinel_value = 0;
  *  (定义在 image_dedup.h, 供自定义阶段线程复用)
  * ============================================================ */
 
-pipe_queue_t *pipe_queue_new(void)
+pipe_queue_t *pipe_queue_new(gint capacity)
 {
     pipe_queue_t *pq = g_new0(pipe_queue_t, 1);
     pq->q = g_async_queue_new();
     g_mutex_init(&pq->mutex);
     g_cond_init(&pq->not_full);
     pq->size = 0;
+    pq->capacity = capacity > 0 ? capacity : PIPE_QUEUE_LIMIT;
     return pq;
 }
 
 void pipe_queue_push(pipe_queue_t *pq, gpointer data)
 {
     g_mutex_lock(&pq->mutex);
-    while (pq->size >= PIPE_QUEUE_LIMIT)
+    while (pq->size >= pq->capacity)
         g_cond_wait(&pq->not_full, &pq->mutex);
     g_async_queue_push(pq->q, data);
     pq->size++;
@@ -99,6 +112,18 @@ gpointer pipe_queue_pop(pipe_queue_t *pq)
     pq->size--;
     g_cond_signal(&pq->not_full);
     g_mutex_unlock(&pq->mutex);
+    return data;
+}
+
+gpointer pipe_queue_try_pop(pipe_queue_t *pq)
+{
+    gpointer data = g_async_queue_try_pop(pq->q);   /* 空时返回 NULL */
+    if (data) {
+        g_mutex_lock(&pq->mutex);
+        pq->size--;
+        g_cond_signal(&pq->not_full);
+        g_mutex_unlock(&pq->mutex);
+    }
     return data;
 }
 
@@ -117,76 +142,56 @@ static void *stage_thread_func(void *arg)
     pipeline_t *pl = ta->pl;
     int idx = ta->stage_idx;
     pipe_stage_t *stage = &pl->stages[idx];
-    gboolean is_first = (idx == 0);
     gboolean is_last  = (idx == pl->count - 1);
 
     DPRINTF("[pipeline] 阶段 %d (%s) 启动\n", idx, stage->name);
 
     while (1) {
-        pipe_item_t *item = NULL;
+        /* 从输入队列阻塞等待 (read/search 用各自的自定义线程, 不走此处) */
+        pipe_queue_t *in_queue = pl->queues[idx];
+        pipe_queue_t *out_queue = pl->queues[idx + 1];
 
-        if (is_first) {
-            /* read 阶段: 每次创建新 item, 调用 process */
-            item = pipe_item_create();
-            if (!item) {
-                fprintf(stderr, "[pipeline] item 分配失败\n");
-                break;
-            }
-
-            uint64_t start_us = exp_stats_pipe_start(idx);
-            int ret = stage->process(item);
-            exp_stats_pipe_end(idx, start_us);
-
-            if (ret != 0) {
-                /* 无更多文件, 正常结束 */
-                pipe_item_destroy(item);
-                DPRINTF("[pipeline] 阶段 %d (%s) 输入结束\n", idx, stage->name);
-                /* 向下游发送哨兵 */
-                if (pl->queues[idx + 1])
-                    pipe_queue_push(pl->queues[idx + 1], PIPELINE_SENTINEL);
-                break;
-            }
-        } else {
-            /* 非首阶段: 从输入队列阻塞等待 */
-            pipe_queue_t *in_queue = pl->queues[idx];
-            pipe_queue_t *out_queue = pl->queues[idx + 1];
-
-            item = (pipe_item_t *)pipe_queue_pop(in_queue);
-            if (item == PIPELINE_SENTINEL) {
-                /* 收到哨兵, 上游已结束 */
-                DPRINTF("[pipeline] 阶段 %d (%s) 收到结束信号\n", idx, stage->name);
-                /* 向下游传递哨兵 */
-                if (out_queue)
-                    pipe_queue_push(out_queue, PIPELINE_SENTINEL);
-                break;
-            }
-
-            /* 执行本阶段处理 */
-            uint64_t start_us = exp_stats_pipe_start(idx);
-            int ret = stage->process(item);
-            exp_stats_pipe_end(idx, start_us);
-
-            if (ret != 0) {
-                fprintf(stderr, "[pipeline] 阶段 %d (%s) 处理失败: %s\n",
-                        idx, stage->name, item->filepath);
-            }
-
-            if (is_last) {
-                /* 最后阶段 (write): 不再向下游传递。
-                 * 释放 pipeline 持有的引用, ref_count 从 2 降为 1
-                 * (仅 g_item_table 持有), 由 pipe_search 的 LRU 逐出
-                 * 机制在内存超限时真正销毁 item。
-                 * 若不释放, item 会堆积在无人消费的末端队列且
-                 * ref_count 恒为 2 导致 LRU 逐出失效, 内存无限增长。 */
-                pipe_search_put_item(item);
-            } else {
-                pipe_queue_push(out_queue, item);
-            }
+        pipe_item_t *item = (pipe_item_t *)pipe_queue_pop(in_queue);
+        if (item == PIPELINE_SENTINEL) {
+            /* 收到哨兵, 上游已结束 */
+            DPRINTF("[pipeline] 阶段 %d (%s) 收到结束信号\n", idx, stage->name);
+            /* 向下游传递哨兵 */
+            if (out_queue)
+                pipe_queue_push(out_queue, PIPELINE_SENTINEL);
+            break;
         }
 
-        if (is_first) {
-            /* read 阶段: 将 item push 到下一阶段 (有界队列, 满则背压阻塞) */
-            pipe_queue_push(pl->queues[1], item);
+        /* reload 打回机制的透传标记: 原样传给下游 (search 为其终点) */
+        if (item == RELOAD_DRAIN_MARK) {
+            if (out_queue)
+                pipe_queue_push(out_queue, item);
+            continue;
+        }
+
+        /* 执行本阶段处理 */
+        uint64_t start_us = exp_stats_pipe_start(idx);
+        int ret = stage->process(item);
+        exp_stats_pipe_end(idx, start_us);
+
+        if (ret == PIPE_STAGE_CONSUMED) {
+            /* item 所有权已被本阶段转移 (reload 打回/重载入库终止), 不 push 不释放 */
+            continue;
+        }
+        if (ret != 0) {
+            fprintf(stderr, "[pipeline] 阶段 %d (%s) 处理失败: %s\n",
+                    idx, stage->name, item->filepath);
+        }
+
+        if (is_last) {
+            /* 最后阶段 (write): 不再向下游传递。
+             * 释放 pipeline 持有的引用, ref_count 从 2 降为 1
+             * (仅 g_item_table 持有), 由 pipe_search 的 LRU 逐出
+             * 机制在内存超限时真正销毁 item。
+             * 若不释放, item 会堆积在无人消费的末端队列且
+             * ref_count 恒为 2 导致 LRU 逐出失效, 内存无限增长。 */
+            pipe_search_put_item(item);
+        } else {
+            pipe_queue_push(out_queue, item);
         }
     }
 
@@ -203,14 +208,15 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     pl->output_dir = output_dir;
     g_pipeline_output_dir = output_dir;
 
-    /* 注册管道阶段 (decode 拆为 dct_decode + pixel_decode 两 pipe) */
+    /* 注册管道阶段 (decode 拆为 dct_decode + pixel_decode 两 pipe)
+     * read/search 用自定义线程 (reload 打回机制: 双输入队列/统一打回/收尾同步) */
     static pipe_stage_t stages[] = {
-        { "read",          pipe_read_process,          NULL },
+        { "read",          NULL,                       pipe_read_stage_thread  },
         { "dct_decode",    pipe_decode_dct_process,    NULL },   /* 熵解码 → DCT 系数 */
         { "pixel_decode",  pipe_decode_pixel_process,  NULL },   /* DCT 系数 → 像素 (不需要时空走) */
         { "feature",       pipe_feature_process,       NULL },   /* thread_func 按方法设置 ↓ */
         { "select",        pipe_select_process,        NULL },   /* 统一线性变换选择 */
-        { "search",        pipe_search_process,        NULL },
+        { "search",        pipe_search_process,        pipe_search_stage_thread },
         { "diff",          pipe_diff_process,          NULL },
         { "compress",      pipe_compress_process,      NULL },
         { "write",         write_stage_wrapper,        NULL },
@@ -232,7 +238,7 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     /* 创建阶段间队列 (有界, 带背压) */
     pl->queues = malloc((count + 1) * sizeof(pipe_queue_t *));
     for (int i = 0; i <= count; i++) {
-        pl->queues[i] = pipe_queue_new();
+        pl->queues[i] = pipe_queue_new(PIPE_QUEUE_LIMIT);
     }
 
     return pl;
@@ -241,6 +247,9 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
 int pipeline_run(pipeline_t *pl)
 {
     if (!pl) return -1;
+
+    /* reload 打回机制共享队列 (容量须大于流水线在途 item 总量, 见 RELOAD_QUEUE_LIMIT) */
+    g_reload_feedback_queue = pipe_queue_new(RELOAD_QUEUE_LIMIT);
 
     /* 初始化各阶段 */
     pipe_read_init(pl->input_dir);
@@ -283,6 +292,10 @@ int pipeline_run(pipeline_t *pl)
     pipe_diff_cleanup();
     pipe_compress_cleanup();
     pipe_write_cleanup();
+
+    /* reload 打回机制队列清理 */
+    pipe_queue_free(g_reload_feedback_queue);
+    g_reload_feedback_queue = NULL;
 
     free(args);
     free(pl->threads);

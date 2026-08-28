@@ -358,7 +358,7 @@ int diff_imdedup_process(pipe_item_t *item)
         return 0;
     }
 
-    pipe_item_t *base_item = pipe_search_get_item(item->match_filepath);
+    pipe_item_t *base_item = pipe_search_take_held_base(item);
     if (!base_item || !base_item->dct) {
         fprintf(stderr, "[pipe_diff] 无法获取 base DCT 系数: %s\n", item->match_filepath);
         pipe_search_put_item(base_item);

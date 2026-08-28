@@ -34,8 +34,14 @@ int pipe_decode_init(void)
  */
 int pipe_decode_dct_process(pipe_item_t *item)
 {
-    if (!item || !item->raw_data || item->raw_size == 0) {
-        fprintf(stderr, "[pipe_dct_decode] 无效的原始数据\n");
+    if (!item) return -1;
+
+    /* reload 打回的 cur 数据完整 (dct 已在), 透传 */
+    if (item->reload_state == RELOAD_CUR)
+        return 0;
+
+    if (!item->raw_data || item->raw_size == 0) {
+        fprintf(stderr, "[pipe_dct_decode] 无效的原始数据: %s\n", item->filepath);
         return -1;
     }
 
@@ -96,6 +102,10 @@ int pipe_decode_dct_process(pipe_item_t *item)
 int pipe_decode_pixel_process(pipe_item_t *item)
 {
     if (!item) return -1;
+
+    /* reload 打回的 cur 像素已重建, 透传 */
+    if (item->reload_state == RELOAD_CUR)
+        return 0;
 
     const method_desc_t *m = method_get_current();
     int need_pixel = (m && (m->need_pixel_decode || m->diff_need_pixel));
