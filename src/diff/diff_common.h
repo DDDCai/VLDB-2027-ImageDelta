@@ -68,13 +68,16 @@ void selective_zero_kept_regions(uint8_t *diff, int plane_w, int plane_h,
                                   const uint8_t *kept_bmp,
                                   int sg_cols, int sg_rows);
 
-/* 熵值判定共享函数 (diff_selective.c 中定义, 供 compass 的 SIGNED_QUANT 路径使用) */
+/* 熵值判定共享函数 (diff_selective.c 中定义, 供 compass 的 SIGNED_QUANT 路径使用)
+ * skip_bmp: 调用方已提前标记 kept 的子图位图 (如溢出扫描结果), 命中的子图
+ *           跳过直方图/熵值计算 (必然保留, 判定无意义); 传 NULL 表示不跳过 */
 void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
                         int grid_size,
                         uint32_t (*histograms)[256], int *sg_counts,
                         int *subgrid_cols, int *subgrid_rows,
                         int offset_x, int offset_y,
-                        int base_w, int base_h);
+                        int base_w, int base_h,
+                        const uint8_t *skip_bmp);
 
 void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                       int sg_cols, int sg_rows,
@@ -82,7 +85,8 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                       uint8_t *kept_bmp,
                       int offset_x, int offset_y,
                       int base_w, int base_h,
-                      int grid_size);
+                      int grid_size,
+                      const uint8_t *skip_bmp);
 
 /* entropy_classify_subgrids_merge - OR-merge 变体，供 compass SIGNED_QUANT 路径
  * 仅做 Y 平面熵分类; 色度位图段 (全 1, 整分量 kept) 由调用方事先置位 */

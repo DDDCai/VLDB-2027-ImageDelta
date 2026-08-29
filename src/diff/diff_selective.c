@@ -9,7 +9,8 @@
  *   - selective_compute_pixel_diff_s16   int16 带符号像素差量计算
  *   - selective_zero_kept_regions        kept 子图区域差量清零
  *   - selective_finalize_output          组装输出 diff 结构与统计
- *   - entropy_scan_plane / entropy_classify   子图熵扫描与分类
+ *   - entropy_scan_plane / entropy_classify   子图熵扫描与分类 (支持 skip_bmp
+ *     跳过调用方已提前标记 kept 的子图, 如溢出扫描结果)
  *   - entropy_classify_subgrids_merge    熵分类 OR-merge 变体
  */
 #include "diff_common.h"
@@ -21,13 +22,18 @@
 
 /**
  * entropy_scan_plane - 扫描子图, 计算每个子图的256-bin直方图
+ *
+ * skip_bmp 非空时, 已被调用方提前标记 kept 的子图 (无论因 |diff|>127 溢出、
+ * 完全在重叠区外还是其他原因置 1) 直接跳过像素扫描: 这些子图必然保留,
+ * 熵值判定对其无意义。
  */
 void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
                                 int grid_size,
                                 uint32_t (*histograms)[256], int *sg_counts,
                                 int *subgrid_cols, int *subgrid_rows,
                                 int offset_x, int offset_y,
-                                int base_w, int base_h)
+                                int base_w, int base_h,
+                                const uint8_t *skip_bmp)
 {
     int sg_cols = (plane_w + grid_size - 1) / grid_size;
     int sg_rows = (plane_h + grid_size - 1) / grid_size;
@@ -43,6 +49,12 @@ void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
 
             int idx = sgy * sg_cols + sgx;
             memset(histograms[idx], 0, 256 * sizeof(uint32_t));
+
+            /* skip subgrids already marked kept by caller (overflow scan etc.) */
+            if (skip_bmp && (skip_bmp[idx / 8] & (1 << (idx % 8)))) {
+                sg_counts[idx] = 0;
+                continue;
+            }
 
             /* skip subgrids entirely outside the pixel overlap region */
             if (x1 + offset_x <= 0 || x0 + offset_x >= base_w ||
@@ -68,6 +80,9 @@ void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
  *
  * 对每个子图从直方图计算 Shannon 熵 H = -Σ p(x)*log2(p(x))
  * 熵值 > threshold → 保留该子图的原始 DCT 块
+ *
+ * skip_bmp 非空时, 已被调用方提前标记 kept 的子图跳过熵计算
+ * (不触碰 kept_bmp 对应位, 由调用方的 OR 合并保留其已有位)。
  */
 void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                               int sg_cols, int sg_rows,
@@ -75,13 +90,18 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
                               uint8_t *kept_bmp,
                               int offset_x, int offset_y,
                               int base_w, int base_h,
-                              int grid_size)
+                              int grid_size,
+                              const uint8_t *skip_bmp)
 {
     for (int sgy = 0; sgy < sg_rows; sgy++) {
         for (int sgx = 0; sgx < sg_cols; sgx++) {
             int idx = sgy * sg_cols + sgx;
             int byte_idx = idx / 8;
             int bit_idx  = idx % 8;
+
+            /* already marked kept by caller → OR-merge keeps the bit */
+            if (skip_bmp && (skip_bmp[byte_idx] & (1 << bit_idx)))
+                continue;
 
             /* subgrid entirely outside pixel overlap → must keep original DCT */
             {
@@ -121,6 +141,8 @@ void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
  *
  * 接受已有 bitmap (如 signed_quant 的 overflow scan 结果),
  * 对 Y 平面差量做熵值分类后 OR 合并进去, 不覆盖已有位。
+ * 已被提前标记 kept 的子图 (无论因 |diff|>127 溢出、完全在重叠区外还是
+ * 其他原因置 1) 跳过直方图扫描与熵计算——它们必然保留, 判定无意义。
  * 色度已废除差量压缩: 调用方需事先将 Cb/Cr 位图段置全 1 (整分量 kept),
  * 本函数不再扫描色度平面。返回 kept_count (含色度全 kept 子图)。
  */
@@ -154,7 +176,15 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
 
     DPRINTF("[pipe_diff:signed_quant] 动态阈值=%.2f bits/symbol\n", threshold);
 
-    /* Y plane: 熵分类 + OR-merge (色度平面无差量, 不扫描) */
+#if DEBUG_PRINTF
+    /* 提前被标记 kept 的 Y 子图数 (溢出扫描 / 重叠区外等, 在熵判定前统计) */
+    int y_pre_kept = 0;
+    for (size_t i = 0; i < bmp_y_len; i++)
+        y_pre_kept += __builtin_popcount(bmp_y[i]);
+#endif
+
+    /* Y plane: 熵分类 + OR-merge (色度平面无差量, 不扫描)
+     * bmp_y 即 skip_bmp: 提前被标记 kept 的子图不再进入熵判定 */
     {
         size_t bmp_bytes = (sg_y_count + 7) / 8;
         uint8_t *tmp_bmp = g_malloc0(bmp_bytes);
@@ -163,9 +193,11 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
 
         entropy_scan_plane(item->diff.y_diff, w, h, grid,
                             y_hist, y_cnts, &sg_y_cols, &sg_y_rows,
-                            y_off_x, y_off_y, y_base_w, y_base_h);
+                            y_off_x, y_off_y, y_base_w, y_base_h,
+                            bmp_y);
         entropy_classify(y_hist, y_cnts, sg_y_cols, sg_y_rows, threshold,
-                          tmp_bmp, y_off_x, y_off_y, y_base_w, y_base_h, grid);
+                          tmp_bmp, y_off_x, y_off_y, y_base_w, y_base_h, grid,
+                          bmp_y);
 
         for (size_t i = 0; i < bmp_bytes; i++)
             bmp_y[i] |= tmp_bmp[i];
@@ -184,8 +216,12 @@ int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, 
     size_t sg_cb_count = (size_t)bmp_cb_len * 8;
     size_t sg_cr_count = (size_t)bmp_cr_len * 8;
     int total_sg = (int)(sg_y_count + sg_cb_count + sg_cr_count);
-    DPRINTF("[pipe_diff:signed_quant] 子图统计: 保留 %d/%d (%.1f%%)\n",
-           kept_count, total_sg, total_sg > 0 ? 100.0 * kept_count / total_sg : 0);
+    int y_kept = 0;
+    for (size_t i = 0; i < bmp_y_len; i++)
+        y_kept += __builtin_popcount(bmp_y[i]);
+    DPRINTF("[pipe_diff:signed_quant] 子图统计: 保留 %d/%d (%.1f%%), Y提前kept %d + 熵值新增 %d\n",
+           kept_count, total_sg, total_sg > 0 ? 100.0 * kept_count / total_sg : 0,
+           y_pre_kept, y_kept - y_pre_kept);
 #endif
 
     return kept_count;
