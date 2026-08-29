@@ -3,9 +3,9 @@
  *
  * 核心思想: 不旋转 cur, 而是旋转 base。
  *
- *   1. 变换检测 (compass_detect_transform, 定义于 diff_common.c) 已在
- *      search 阶段预计算并存于 item->trans_* (检测仅依赖双方特征字段,
- *      输入在 search/diff 两时刻相同且只读), 本阶段直接消费。
+ *   1. 变换检测 (search_transform_detect, 定义于 search/search_transform.c)
+ *      已在 search 阶段预计算并存于 item->trans_* (检测仅依赖双方特征
+ *      字段, 输入在 search/diff 两时刻相同且只读), 本阶段直接消费。
  *   2. 路径选择:
  *        - rot=0, flip=0, 且 offset 为 8 的倍数 (DCT 块对齐)
  *            → DCT_SUB (字节级无损, 复用 diff_adaptive_dct_sub)

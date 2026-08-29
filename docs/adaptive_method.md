@@ -245,7 +245,7 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 
 ### 7.3 变换检测预计算（search 阶段）
 
-`compass_detect_transform`（已移入 `diff_common.c`）在 search 匹配成功并持有 `held_base` 引用后执行，结果存入 `item->trans_rot/flip/ox/oy`，diff 阶段直接消费做路径分派。
+`search_transform_detect`（`search/search_transform.c`，原 `compass_detect_transform`，随 search 模块化重组迁入）在 search 匹配成功并持有 `held_base` 引用后执行，结果存入 `item->trans_rot/flip/ox/oy`，diff 阶段直接消费做路径分派。
 
 - **为什么提前**：差量链条规则（"DCT_SUB 只以无损为 base"）要求选 base 时即判定候选 base 的链性质，判定必须在 search 闭合，等 diff 就晚了。
 - **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。base 被逐出时走 reload 打回，重查成功后 `image` 完整，宽高总是可用（无需给常驻特征副本加宽高字段）。

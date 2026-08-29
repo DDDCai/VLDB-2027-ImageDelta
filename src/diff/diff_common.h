@@ -10,6 +10,10 @@
 /* signed_quant / adaptive 共享: int16 差量溢出阈值 (|diff| > 127 无法存为 int8) */
 #define OVERFLOW_THRESHOLD 127
 
+/* 注: search 阶段的变换检测预计算 (search_transform_detect, 原
+ * compass_detect_transform) 已移入 src/search/search_transform.c,
+ * 由 pipe_search 调用, diff 端只消费 item->trans_* 预计算结果。 */
+
 /**
  * detect_crop_offset - 通过匹配特征的位置差检测裁剪偏移
  * 遍历 cur 的每个特征, 在 base 的特征中找 hash 相同的,
@@ -31,19 +35,6 @@ int detect_crop_offset(const pipe_item_t *cur, const pipe_item_t *base,
  * 调用方需自行释放 base_item 引用。
  */
 void diff_skip_as_base(pipe_item_t *item);
-
-/**
- * compass_detect_transform - 遍历 12 种 (rot, flip) 变换, 变换 base 特征
- * 坐标, 与 cur 特征坐标做差投票, 选出最优 (rot, flip, offset)。
- * 仅依赖双方特征字段与 base 宽高, 无需 DCT/像素数据。
- * 定义于 diff_common.c, 供 search 阶段预计算 (pipe_search) 与
- * diff 端 (路径分派) 共用。
- *
- * 返回: 最佳 (offset, rot, flip) 的得票数 (0 = 无匹配)。
- */
-int compass_detect_transform(const pipe_item_t *cur, const pipe_item_t *base,
-                             int *out_rot, int *out_flip,
-                             int16_t *out_ox, int16_t *out_oy);
 
 /**
  * compute_plane_sub_offset - 计算差量, base 平面按裁剪偏移对齐

@@ -77,6 +77,10 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/pipe_feature.c \
        $(SRC_DIR)/pipe_select.c \
        $(SRC_DIR)/pipe_search.c \
+       $(SRC_DIR)/search/search_item_table.c \
+       $(SRC_DIR)/search/search_index.c \
+       $(SRC_DIR)/search/search_reload.c \
+       $(SRC_DIR)/search/search_transform.c \
        $(SRC_DIR)/pipe_diff.c \
        $(SRC_DIR)/pipe_compress.c \
        $(SRC_DIR)/pipe_write.c \
@@ -117,7 +121,7 @@ iqa:
 	@exit 1
 
 dirs:
-	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common
+	mkdir -p $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/diff $(OBJ_DIR)/compress $(OBJ_DIR)/feature $(OBJ_DIR)/restore $(OBJ_DIR)/common $(OBJ_DIR)/search
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)

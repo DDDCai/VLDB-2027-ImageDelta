@@ -1,0 +1,134 @@
+#ifndef SEARCH_INTERNAL_H
+#define SEARCH_INTERNAL_H
+
+#include <stddef.h>
+#include <glib.h>
+#include "image_dedup.h"
+
+/* ============================================================
+ *  search 模块内部共享声明 (仅 src/search/ 与 pipe_search.c 使用)
+ *
+ *  模块划分 (pipe_search.c 为阶段骨架, 编排下列子模块):
+ *    search_item_table.c : g_item_table / 引用计数 / 内存估算 / LRU 逐出
+ *    search_index.c      : NUM_FEATURES 个特征索引表 + 常驻特征副本
+ *    search_reload.c     : reload 打回机制 (pending 集合/黑名单/在途计数)
+ *    search_transform.c  : 变换检测预计算 (12 种 rot/flip 投票)
+ *
+ *  锁约定: g_search_mutex 保护上述全部共享状态。
+ *  "要求持锁" 的函数在锁内调用; search_item_table_release 内部自行
+ *  加锁, 持锁期间不得调用 (非递归锁会自死锁)。
+ * ============================================================ */
+
+/* 全局互斥锁 (search_item_table.c 定义) */
+extern GMutex g_search_mutex;
+
+/* ============================================================
+ *  特征索引 + 常驻特征副本 (search_index.c)
+ * ============================================================ */
+
+/* 常驻特征副本: 与特征索引同生命周期, 永不逐出。
+ * g_feat_tables 的索引 (feature → GList<filepath>) 从不逐出, 但 diff
+ * 阶段的偏移/变换检测读的是 base item 结构体上的特征字段副本——该副本
+ * 随 item 被 LRU 逐出销毁而丢失, 而 reload 只恢复像素/DCT/JPEG 头
+ * (calloc 全零特征字段)。此处保存副本, reload 时查表恢复,
+ * 保证不同 ITEM_TABLE_MAX_MEMORY 下结果一致。 */
+typedef struct {
+    feature_t    features[NUM_FEATURES];
+    int16_t      feat_x[NUM_FEATURES];
+    int16_t      feat_y[NUM_FEATURES];
+    item_state_t state;      /* 压缩状态 (search 预判态, reload 恢复用) */
+} item_feature_record_t;
+
+int      search_index_init(void);
+void     search_index_cleanup(void);
+
+/* 特征投票匹配: 每个 feature 在对应索引表中独立匹配 (排除自身),
+ * 统计各 filepath 命中次数, 取最多者 (要求持锁)。
+ * 返回 best 的票数 (0 = 无匹配); best_filepath 恒被填写 (无匹配为空串)。 */
+int      search_index_vote_best(const pipe_item_t *item,
+                                char *best_filepath, size_t best_size);
+
+/* 入库配套: 特征加入全部索引表 + 保存常驻特征副本 (要求持锁) */
+void     search_index_publish(pipe_item_t *item);
+
+/* reload 后从常驻副本恢复 item 的特征字段 (要求持锁;
+ * 返回 FALSE = 副本缺失, 调用方告警) */
+gboolean search_index_record_restore(pipe_item_t *item);
+
+/* 调试辅助: 输出与 best_filepath 匹配的特征值 (16 进制) 与窗口位置
+ * (要求持锁; DEBUG_PRINTF=0 时为空操作) */
+void     search_index_debug_dump_matched(const pipe_item_t *item,
+                                         const char *best_filepath);
+
+/* ============================================================
+ *  item_table / 引用计数 / LRU (search_item_table.c)
+ * ============================================================ */
+
+int          search_item_table_init(void);
+void         search_item_table_cleanup(void);
+
+/* 查表 (要求持锁, 不加引用) */
+pipe_item_t *search_item_table_find(const char *filepath);
+
+/* 查表 + 引用++ + 刷新访问时间 (要求持锁); 不存在返回 NULL */
+pipe_item_t *search_item_table_hold(const char *filepath);
+
+/* item 正常入库: ref_count = 2 (表 + pipeline), 刷新访问时间,
+ * 计入内存统计, 超限则 LRU 逐出最近最少访问的 50% (要求持锁) */
+void         search_item_table_store(pipe_item_t *item);
+
+/* 查表并增加引用 (自行加锁; 供 diff 端 take_held_base 回退路径使用)。
+ * base 不在表中返回 NULL——reload 打回机制保证正常流程下 diff 到达时
+ * base 必已重新入库, NULL 由调用方按现有失败路径降级。 */
+pipe_item_t *search_item_table_acquire(const char *filepath);
+
+/* 释放引用, 降为 0 时销毁 (内部自行加锁, 不得持锁调用) */
+void         search_item_table_release(pipe_item_t *item);
+
+/* ============================================================
+ *  reload 打回机制 (search_reload.c)
+ * ============================================================ */
+
+int      search_reload_init(void);
+void     search_reload_cleanup(void);
+
+/* base 是否在 reload 失败黑名单 (要求持锁) */
+gboolean search_reload_base_failed(const char *filepath);
+
+/* cur 打回登记 (要求持锁):
+ * 首个触发者将 base 加入 pending 集合并返回 TRUE (调用方随后需依次发送
+ * RELOAD_REQ_BASE + RELOAD_REQ_CUR); 后续触发者 (base 正在 reload)
+ * 返回 FALSE (只发 CUR 请求)。同时把 cur 标记为 RELOAD_CUR 并计在途数。 */
+gboolean search_reload_kick_cur(pipe_item_t *cur, const char *base_filepath);
+
+/* 向 read 发送 reload 请求 (要求未持锁)。反馈队列容量远大于流水线在途
+ * item 总量 (见 RELOAD_QUEUE_LIMIT), push 不会阻塞, 不构成
+ * search(消费正向)/read(生产正向) 的环死锁。 */
+void     search_reload_send_request(int type, const char *base_filepath,
+                                    pipe_item_t *cur);
+
+/* RELOAD_BASE 分支: base 经 read 重读 + decode 回到 search。
+ * 成功 → 从"正在 reload"集合移除、恢复特征字段、重新入库, 终止流转;
+ * 失败 → 加入黑名单并销毁 item (打回重查的 cur 命中黑名单后视为
+ * 未匹配, 自动收敛)。返回 PIPE_STAGE_CONSUMED。 */
+int      search_reload_handle_base(pipe_item_t *item);
+
+/* 打回在途 cur 计数-- (要求持锁) */
+void     search_reload_inflight_dec(void);
+
+/* 收敛判断: 无未完成 reload 且无在途打回 cur (要求持锁) */
+gboolean search_reload_settled(void);
+
+/* ============================================================
+ *  变换检测预计算 (search_transform.c)
+ * ============================================================ */
+
+/* 遍历 12 种 (rot, flip) 变换, 变换 base 特征坐标与 cur 做差投票,
+ * 选出最优 (rot, flip, offset)。仅依赖双方特征字段与 base 宽高,
+ * 无需 DCT/像素数据——因此可在 search 阶段预计算, diff 端直接消费。
+ * 返回: 最佳 (offset, rot, flip) 的得票数 (0 = 无匹配)。 */
+int      search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
+                                 int *out_rot, int *out_flip,
+                                 int16_t *out_ox, int16_t *out_oy);
+
+#endif /* SEARCH_INTERNAL_H */
