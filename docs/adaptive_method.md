@@ -1,6 +1,6 @@
 # Compass 方法全解析
 
-> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。
+> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。在此之上，系统为每张图维护**压缩状态三态**（未压缩/无损/有损，宽松链策略下与链纯度一一对应，见 §7.4），并在 write 阶段做 **base_path 形态记录**（base 已压缩则 cmp 内记录其 cmp 路径，恢复端沿差量链递归消费，见 §7.5）。
 
 ---
 
@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TD
     subgraph Feature["① Feature 模块 (复用 feature_window)"]
-        A1["Y 平面像素 ÷QUANT_DIV=16"]
+        A1["Y 平面像素 ÷QUANT_DIV=2"]
         A2["64×64 窗口 → 8×8 子窗口 (SUB_WIN=8)"]
         A3["aHash: 子窗口和 > 均值 → 64-bit"]
         A4["8 组 (k,b) 线性变换取最大 → 8 特征 + 位置"]
@@ -18,12 +18,17 @@ flowchart TD
 
     subgraph Search["② Search 阶段 (pipe_search)"]
         B1["8 个独立哈希表, 投票选 base"]
-        B2["记录 match_filepath + base 的 image/dct/jpeg_head"]
+        B2["held_base 引用 (防 diff 前被逐出)"]
+        B2B["变换检测预计算: 12 变换投票 → trans_*<br/>votes<2 → 视为未匹配 (§7.3)"]
+        B2C["压缩状态三态预判 (§7.4)"]
+        B3["匹配到已逐出的 base → 打回流水线 reload"]
+        B1 --> B2 --> B2B --> B2C
+        B2C --> B3
     end
 
     subgraph Diff["③ Diff 模块 (diff_adaptive.c)"]
-        C0["detect_crop_offset 投票得偏移"]
-        C0 --> C1{"offset % 8 == 0 ?"}
+        C0["消费预计算结果: rot/flip/offset"]
+        C0 --> C1{"恒等变换 且 offset % 8 == 0 ?"}
         C1 -->|"是: DCT 块对齐"| DCTSUB["路径A: DCT_SUB 无损"]
         C1 -->|"否"| SQ["路径B: SIGNED_QUANT 有损"]
         DCTSUB --> F1["flag=ADAPTIVE_DCT_SUB"]
@@ -37,9 +42,11 @@ flowchart TD
     end
 
     subgraph Restore["⑤ Restore (restore_adaptive.c)"]
+        E0["base_path 指向 cmp → 先递归恢复 base (§7.5)"]
         E1{"flags 含 ADAPTIVE_DCT_SUB?"}
         E1 -->|"是"| R1["JPEG解码差量 + base_uni + 逐系数相加"]
         E1 -->|"否"| R2["zstd+RLE 解压 → signed反量化 → base+diff → fill kept"]
+        E0 --> E1
     end
 
     Feature --> Search --> Diff --> Compress --> Restore
@@ -53,8 +60,8 @@ flowchart TD
 
 ### 1.1 像素量化
 - 只取 **Y 平面**（色度不参与特征）。
-- 主管道解码为**仅亮度模式**（`image_t.y_only=1`）：`jpeg_decode_pixels_from_dct_coeffs` 与 reload 路径跳过色度块 IDCT、不分配色度平面——色度差量废除后的连带优化，见 §6。
-- `quant[i] = y_data[i] / QUANT_DIV`，`QUANT_DIV=16` → 动态范围压到 0~15，对噪声/小幅亮度波动鲁棒。
+- 主管道解码为**仅亮度模式**（`image_t.y_only=1`）：`jpeg_decode_pixels_from_dct_coeffs` 跳过色度块 IDCT、不分配色度平面——色度差量废除后的连带优化，见 §6。reload 打回的 base 走同一条解码管道，同样仅亮度。
+- `quant[i] = y_data[i] / QUANT_DIV`，`QUANT_DIV=2`（Makefile 默认，可调）→ 量化粒度 2，保留较细的亮度层级。
 
 ### 1.2 滑动窗口 aHash
 - 窗口 `FEATURE_WIN_SIZE=64`，切分成 **8×8 = 64 个子窗口**，每个子窗口 8×8 像素（`SUB_WIN = FEATURE_WIN_SIZE/8 = 8`）。
@@ -80,13 +87,14 @@ flowchart TD
 ## 2. Diff 模块（`diff_adaptive.c`）
 
 ### 2.0 入口检查 `diff_adaptive_process`
-1. `selective_init_check`：无 `match_filepath` → 作为 base 直接跳过差量；有则取 base_item。
+1. `selective_init_check`：无 `match_filepath` → 作为 base 直接跳过差量；有则经 `pipe_search_take_held_base` 取 base_item——优先消费 **search 匹配成功时持有的引用**（`item->held_base`，`ref_count` 已 ++，防止 cur 在 diff 前被 LRU 逐出 base），无持有引用时回退查表。
 2. 硬性要求：cur 有 dct、base 有 image 且 dct、双方都有 jpeg_head，缺一即失败。
+3. 变换检测已在 **search 阶段预计算**（`item->trans_rot/flip/ox/oy`，见 §7.3），本阶段直接消费做路径分派；变换投票 <2 的图不会到达这里（search 已按未匹配处理，清空 `match_filepath` 走第 1 条的跳过分支）。
 
 ### 2.1 裁剪偏移检测 `detect_crop_offset`
 - **按特征索引一一匹配**：只比较 `cur.features[i]` 与 `base.features[i]`（同一投影下的特征才可比），且要求双方都有位置信息。
 - 匹配上的特征 → 投一票 `offset = base_feat_pos − cur_feat_pos`（像素）。
-- 取**众数**（出现次数最多的 (ox,oy) 对）作为最终偏移；无匹配则 `(0,0)` 左上角对齐。
+- 取**众数**（出现次数最多的 (ox,oy) 对）作为最终偏移。**票数 < 2 时偏移不可靠 → `diff_skip_as_base`：不做差量压缩，按 base 保留**（compress 因 y_diff 为空跳过，write 按 base 统计）。
 
 ### 2.2 路径选择
 `dct_aligned = (offset_x_px % 8 == 0) && (offset_y_px % 8 == 0)`——8 是 DCT 块边长，对齐意味着 base 的 DCT 块边界与 cur 完全重合。
@@ -117,21 +125,20 @@ flowchart TD
 | # | 小设计 | 细节 |
 |---|--------|------|
 | B1 | int16 像素差量 | `selective_compute_pixel_diff_s16`：按偏移做 `cur − base`（s16 保留符号），越界区 `diff = cur`；**仅 Y 平面**（色度差量已废除，见 §6） |
-| B2 | 像素布局优化（可选） | 条件：`OPTIMIZE_PIXEL_LAYOUT` 开 && 偏移非 8 倍数 && 有 jpeg_head。用 `create_fitted_base_image`：把 base 重叠区像素放进 cur 尺寸缓冲区（非重叠区填 128 中性灰），再用 **cur 的 jpeg_head 做 DCT 往返**，使 base 经历与 cur 相同的量化 → 偏移归 0 后差量显著变小；成功则置 `CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED` |
-| B3 | 色度废除 | 像素差量**完全不处理色度**：cb/cr 差量流为空（`cb_diff/cr_diff = NULL, len=0`），cmp 文件中 cb/cr 差量段恒写 0 长度；色度所有子图强制 kept（位图色度段恒全 1），恢复时整分量从 cur 原生 DCT（kept_jpeg）原样填充。理由见 §6 |
-| B4 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三段网格结构保留（色度段供 kept_jpeg/fill_kept_pixels 定位色度块），位图 `bmp_len=⌈sg_count/8⌉` |
-| B5 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `|diff|>127`（int8 放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept；仅对 Y 执行 |
-| B6 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0**；仅 Y |
-| B7 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 Y diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果）。色度段为调用方预先置的全 1，不再扫描 |
-| B8 | 清零 kept 区域 | `selective_zero_kept_regions`：kept 子图的差量填 0，只留下"低熵、值得用像素差量表达"的区域，方便 RLE 压零；仅 Y |
-| B9 | 收尾 | `selective_finalize_output`：设置 diff 结构（kept_bitmap/sg 网格/kept_count 等）+ 累计差量直方图统计（仅 Y）；cb/cr 差量字段清空 |
-| B10 | 标志 | `flags = 0`（无 ADAPTIVE_DCT_SUB；若有布局优化则含 PIXEL_LAYOUT_OPTIMIZED） |
+| B2 | 色度废除 | 像素差量**完全不处理色度**：cb/cr 差量流为空（`cb_diff/cr_diff = NULL, len=0`），cmp 文件中 cb/cr 差量段恒写 0 长度；色度所有子图强制 kept（位图色度段恒全 1），恢复时整分量从 cur 原生 DCT（kept_jpeg）原样填充。理由见 §6 |
+| B3 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三段网格结构保留（色度段供 kept_jpeg/fill_kept_pixels 定位色度块），位图 `bmp_len=⌈sg_count/8⌉` |
+| B4 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `|diff|>127`（int8 放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept；仅对 Y 执行 |
+| B5 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0**；仅 Y |
+| B6 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 Y diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果）。色度段为调用方预先置的全 1，不再扫描 |
+| B7 | 清零 kept 区域 | `selective_zero_kept_regions`：kept 子图的差量填 0，只留下"低熵、值得用像素差量表达"的区域，方便 RLE 压零；仅 Y |
+| B8 | 收尾 | `selective_finalize_output`：设置 diff 结构（kept_bitmap/sg 网格/kept_count 等）+ 累计差量直方图统计（仅 Y）；cb/cr 差量字段清空 |
+| B9 | 标志 | `flags = 0`（无 ADAPTIVE_DCT_SUB；bit0 历史上为 PIXEL_LAYOUT_OPTIMIZED，该功能已移除，不再使用） |
 
 ---
 
 ## 3. Compress 模块（`compress_adaptive.c`）
 
-入口 `compress_adaptive_process` 按 `item->diff.flags` 分派。两者共同前置：`y_diff` 为空（新图/base）→ 跳过不压缩。
+入口 `compress_adaptive_process` 按 `item->diff.flags` 分派。两者共同前置：`y_diff` 为空（新图/base）→ 跳过不压缩。cmp 头中的 `base_path` 在本阶段写入 base 的**原始 jpg 路径**（`match_filepath`，占位）——base 的最终存储形态要到 write 才确定，届时可能被改写为 cmp 路径（见 §7.5）。
 
 ---
 
@@ -162,6 +169,16 @@ flowchart TD
 
 ## 4. Restore 模块（背景速览）
 
+### 4.0 base 加载（差量链递归，见 §7.5）
+
+`restore_single` 按指针语义确定 base 来源，**无试探**（失败即报错）：
+
+- `base_path` 指向 jpg → 直接解码 DCT；
+- 指向 cmp（base 已被压缩，write 阶段改写，见 §7.5）→ 先**递归恢复**该 cmp（深度上限 `MAX_RESTORE_DEPTH=64` 防引用环），以输出目录下同 rel 的重建 jpg 作为 base；
+- 解析出的实际可读路径**写回 `cmp.base_path`**——下游 `restore_by_adaptive` / `restore_by_compass` 读取 base 的 JPEG 头/像素时零改动兼容。
+
+### 4.1 方法分派
+
 `restore_by_adaptive` 按同一 flag 选路：
 
 - **DCT_SUB 恢复**：JPEG 解码 y_comp → delta_dct；对 base 系数做 `base_uni`（反量化→cur_Q 重量化，非重叠区填 0，即 diff 的逆）；`cur = delta + base_uni`；色度沿用 diff 阶段"保留原值"对应逻辑（尺寸/偏移不满足时 delta 即完整 cur）；最后 `encode_jpeg_from_dct`（用 cur 的 jpeg_head）。
@@ -173,15 +190,14 @@ flowchart TD
 
 | 参数 | 默认值 | 作用 | 定义处 |
 |------|--------|------|--------|
-| `QUANT_DIV` | 16 | 特征像素量化 | Makefile |
+| `QUANT_DIV` | 2 | 特征像素量化 | Makefile |
 | `FEATURE_WIN_SIZE` | 64 | 特征窗口边长 | Makefile |
 | `SELECTIVE_SUBGRID_SIZE` | 32 | 子图网格边长（像素） | Makefile |
 | `DELTA_QUANT_DIV` | 10 | signed 差量量化因子 | Makefile |
 | `SELECTIVE_THRESHOLD_FACTOR` | 1 | 熵阈值缩放因子 | Makefile |
-| `OPTIMIZE_PIXEL_LAYOUT` | 0 | 是否启用像素布局优化 | Makefile |
 | `CMP_FLAG_ADAPTIVE_DCT_SUB` | 0x0002 | 标记 DCT_SUB 路径 | image_dedup.h |
-| `CMP_FLAG_PIXEL_LAYOUT_OPTIMIZED` | 0x0001 | 标记布局优化 | image_dedup.h |
 | `OVERFLOW_THRESHOLD` | 127 | int8 溢出判定 | diff_common.h |
+| `MAX_RESTORE_DEPTH` | 64 | 恢复差量链递归深度上限（防引用环） | restore.c |
 
 ---
 
@@ -202,3 +218,65 @@ flowchart TD
 3. **出场也赢不了（格式成本不对称）**。像素差量是"每像素恒定 1 字节"的粗格式（32×32 色度子图 = 1024 字节原始），而同区域的色度 DCT 码流只有几百字节——DCT 对低频内容的稀疏表达比逐像素差量便宜一个量级。亮度能赢是因为高频纹理区 DCT 码流贵而差量量化后仍可压；色度恰好是 DCT 优势最大、差量格式优势最小的内容。
 
 **结论**：色度差量夹在中间没有生态位——块对齐场景有 DCT_SUB 的色度保护，非对齐场景整分量 kept。废除后系统更简单（解码省内存省 IDCT 时间、diff/compress/restore 三端删去全部色度差量分支），实测压缩率损失可忽略。
+
+---
+
+## 7. 管道级机制（影响方法行为的公共设施）
+
+以下机制不属于 adaptive 方法本身，但直接影响它的运行行为与统计口径。
+
+### 7.1 反压缩检查（write 阶段）
+
+write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`：**cmp 不小于原图 → 放弃写 cmp**（视为原样保留）。统计上视同 base：计入 `base_images`（并通过 `fallback_images` 单独计数），不进非base压缩率。被放弃的图在 search 阶段早已加入特征索引与 `g_item_table`，仍可作为后续图片的 base。压缩状态视角：被放弃的图在 write 时状态权威化为 `ITEM_UNCOMPRESSED`（见 §7.4）。
+
+### 7.2 base 的 reload 打回机制（search 阶段）
+
+**场景边界（设计决策）**：匹配/压缩仅支持**单次运行**——特征索引不持久化，运行内 jpg 永不删除（删除是运行结束后外部行为），故 reload 的重读目标（输入 jpg）在运行内必然存在；跨运行匹配与"从 cmp 递归 reload"明确不做，增量需求以"运行前物化"应对。下述打回机制只需面对运行内的 LRU 逐出。
+
+`g_item_table` 受 `ITEM_TABLE_MAX_MEMORY` 限制，超限按 LRU 逐出 50%（**特征索引与特征副本永不逐出**，被逐出的 base 仍可被匹配到）。当 cur 匹配到的 base 已被逐出时，不再在 diff 阶段就地重读文件，而是**打回流水线头部重载**：
+
+1. 首个触发者：向 read 发 BASE 请求（base 路径），并把自己作为 CUR 请求打回；后续触发者（base 正在 reload）只打回自己。
+2. read 优先消费 reload 请求：BASE 生成 `RELOAD_BASE` item 重读文件（走正常解码管道，跳过特征计算），CUR 为 `RELOAD_CUR` item 原样透传。
+3. 打回的 cur 回到 search 重新查索引（防止 reload 期间有更相似的图加入索引）；base 未完成则再次打回，完成则正常入库——**打回的 cur 在 base 重查成功前不加入特征索引**。
+4. base 到达 search：从常驻特征副本恢复特征字段、重新入 `g_item_table` 后终止流转。reload 失败（文件丢失/解码失败）的 base 进黑名单，命中黑名单的匹配视为未匹配，自动收敛。
+5. 在途打回计数（`g_recur_inflight`）保证收尾同步：正常路径耗尽且所有 reload 收敛后，search 才通知 read 结束。
+
+配套的 `held_base`（见 §2.0）把"使用中防逐出"的保护窗口从 diff 提前到 search 匹配成功时，避免 base 在 cur 流向 diff 的间隙被逐出。
+
+### 7.3 变换检测预计算（search 阶段）
+
+`compass_detect_transform`（已移入 `diff_common.c`）在 search 匹配成功并持有 `held_base` 引用后执行，结果存入 `item->trans_rot/flip/ox/oy`，diff 阶段直接消费做路径分派。
+
+- **为什么提前**：差量链条规则（"DCT_SUB 只以无损为 base"）要求选 base 时即判定候选 base 的链性质，判定必须在 search 闭合，等 diff 就晚了。
+- **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。base 被逐出时走 reload 打回，重查成功后 `image` 完整，宽高总是可用（无需给常驻特征副本加宽高字段）。
+- **votes < 2**（变换投票不足）：在 search 即按未匹配处理——清 `match_filepath`、状态记未压缩、正常入库。**base 引用必须在锁外释放**：`pipe_search_put_item` 内部会加 `g_db_mutex`，锁内调用即非递归锁自死锁（search 全程持锁）。
+- **回归性质**：检测输入在两个时刻相同且只读，迁移前后 diff 路径分布应逐图一致（可用于回归比对）。
+
+### 7.4 压缩状态三态（宽松链策略）
+
+```c
+typedef enum {
+    ITEM_UNCOMPRESSED = 0,   /* 未压缩: 原图保留 (calloc 默认值) */
+    ITEM_LOSSLESS     = 1,   /* 无损压缩: DCT_SUB 且 base 非有损链 */
+    ITEM_LOSSY        = 2,   /* 有损压缩: SIGNED_QUANT/旋转翻转 或 base 链有损 */
+} item_state_t;
+```
+
+- **预判（search）**：未匹配/黑名单/变换检测 votes<2 → 未压缩；恒等变换且 DCT 对齐且 base 非有损链 → 无损；否则降级 SIGNED_QUANT → 有损。
+- **权威化（write）**：反压缩放弃或无差量 → 强制未压缩。预判偏差方向单一（只会"更无损"：diff 内部失败、反压缩都退回原图），无损链纯度不被破坏——因此 search 预判可直接用于链判定，write 权威值仅用于统计。
+- **与链纯度的对应**：宽松策略下 `state != ITEM_LOSSY ⟺ 该图处于纯无损链`（恢复可承诺字节级一致）。将来"DCT_SUB 只以无损为 base"的判定即 `base->state != ITEM_LOSSY`；无损候选挂有损 base 不拒绝匹配，降级 SIGNED_QUANT 记有损（宽松）。"换次优无损 base"为后续增量方向，暂不做。
+- **统计口径**：write 权威三桶——未压缩 = `base_images`（与 fallback 统计不矛盾），另计 `lossless_images / lossy_images`（正常落盘时计数）。
+- **reload 恢复**：`g_feat_records` 存 search 预判态，reload 重新入库时恢复——预判与实际的偏差只会是"更无损"，链判定不受影响。
+
+### 7.5 base_path 形态记录与恢复端递归
+
+**形态记录（write 阶段，`rewrite_base_path_to_cmp`）**：compress 序列化的 `base_path` 是 base 的原始 jpg 路径占位（`match_filepath`）；write 落盘前从其剥离 `g_pipeline_input_dir` 前缀得 base 的 rel_path，stat `output_dir/<rel>.cmp`：
+
+- **存在** → base 已压缩（其 jpg 将来可能被删除）→ 将变长 `base_path` 字段改写为 base 的 cmp 路径（重组 buffer、更新 `base_path_len`，显式小端写，base_path 之后各段整体搬移）；
+- **不存在** → base 保留 jpg（base 图 / 反压缩放弃 / write IO 失败）→ 保持 jpg 路径不动。
+
+正确性依赖 **write 单线程 FIFO**：base 的落盘决定先于其引用者的检查（同队列 FIFO），stat 到的是既成事实——**无需回退表**。反压缩放弃与无差量两个分支天然被"文件不存在"覆盖。
+
+**恢复端递归**（§4.0）：`base_path` 指什么读什么，失败即报错——**无试探**。实验中不删 jpg，试探路径永远无法被测试覆盖，因此设计上不引入；"jpg 不在则找 cmp"类约定式回退同理不采用。
+
+**不变量**：运行结束时，每个已落盘 cmp 的 `base_path` 指向的文件必然存在（jpg 或 cmp）。将来工具化后"压缩成功 → 删除原图"的流程以此为安全前提（删除前校验 cmp 完整落盘），jpg 删除后恢复仍沿 cmp 链可达。

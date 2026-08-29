@@ -59,13 +59,14 @@ extern int feature_window_init(void);
 /* write 阶段的 wrapper: 将 (pipe_item_t*, const char*) 签名适配为 (pipe_item_t*) */
 static int write_stage_wrapper(pipe_item_t *item)
 {
-    /* output_dir 通过 pipeline 全局传递 */
-    extern const char *g_pipeline_output_dir;
+    /* output_dir 通过 pipeline 全局传递 (image_dedup.h 声明) */
     return pipe_write_process(item, g_pipeline_output_dir);
 }
 
 /* 全局 output_dir, 供 write wrapper 使用 */
 const char *g_pipeline_output_dir = NULL;
+/* 全局 input_dir, 供 write 阶段剥离 base rel_path (base_path 形态改写) */
+const char *g_pipeline_input_dir = NULL;
 
 /* 结束哨兵 (定义见 image_dedup.h, 供各阶段线程/自定义线程使用) */
 const intptr_t g_pipeline_sentinel_value = 0;
@@ -207,6 +208,7 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     pl->input_dir  = input_dir;
     pl->output_dir = output_dir;
     g_pipeline_output_dir = output_dir;
+    g_pipeline_input_dir = input_dir;
 
     /* 注册管道阶段 (decode 拆为 dct_decode + pixel_decode 两 pipe)
      * read/search 用自定义线程 (reload 打回机制: 双输入队列/统一打回/收尾同步) */

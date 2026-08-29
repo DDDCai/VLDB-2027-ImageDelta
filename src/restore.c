@@ -24,7 +24,17 @@
  *  恢复单个 .cmp 文件
  * ============================================================ */
 
-static int restore_single(const char *cmp_path, const char *rel_path, const char *output_dir)
+/* 链深上限 (防引用环; 正常压缩顺序保证无环, 此为防御) */
+#define MAX_RESTORE_DEPTH 64
+
+/* restore_run 保存的恢复输入目录, 供递归时从 base_path (绝对路径)
+ * 推导 base 的相对路径 (输出命名用) */
+static char g_restore_input_dir[MAX_PATH_LEN];
+
+static int is_cmp_file(const char *name);
+
+static int restore_single(const char *cmp_path, const char *rel_path,
+                          const char *output_dir, int depth)
 {
     /* 解析 cmp 文件。
      * 零初始化保证 cmp_parse 早期失败(如文件过大/内存不足, 尚未 memset cmp)时,
@@ -48,10 +58,63 @@ static int restore_single(const char *cmp_path, const char *rel_path, const char
         return -1;
     }
 
-    /* 解码 base JPG 的 DCT 系数 */
+    /* base 加载: base_path 指 jpg → 直接解码; 指 cmp (base 已被压缩,
+     * 见 pipe_write.c 的 rewrite_base_path_to_cmp) → 先递归恢复 base,
+     * 用其重建 jpg 作为 base。无试探: 按指针语义确定, 失败即报错。 */
+    char base_load_path[MAX_PATH_LEN * 2];
+    const char *use_base = cmp.base_path;
+    if (is_cmp_file(cmp.base_path)) {
+        if (depth >= MAX_RESTORE_DEPTH) {
+            fprintf(stderr, "[restore] 链深超限 (%d), 疑似引用环: %s\n",
+                    depth, cmp_path);
+            cmp_data_free(&cmp);
+            return -1;
+        }
+
+        /* base 的相对路径: base_path 剥恢复输入目录前缀 */
+        char base_rel[MAX_PATH_LEN];
+        {
+            const char *p = cmp.base_path;
+            size_t ilen = strlen(g_restore_input_dir);
+            if (ilen && strncmp(p, g_restore_input_dir, ilen) == 0) {
+                p += ilen;
+                while (*p == '/') p++;
+            }
+            snprintf(base_rel, sizeof(base_rel), "%s", p);
+        }
+
+        if (restore_single(cmp.base_path, base_rel, output_dir, depth + 1) != 0) {
+            fprintf(stderr, "[restore] base 恢复失败 (差量链): %s\n", cmp.base_path);
+            cmp_data_free(&cmp);
+            return -1;
+        }
+
+        /* base 的重建 jpg: 输出目录下同 rel (扩展名 .cmp → .jpg) */
+        char base_rel_jpg[MAX_PATH_LEN];
+        {
+            size_t rlen = strlen(base_rel);
+            const char *dot = strrchr(base_rel, '.');
+            if (dot && strcasecmp(dot, ".cmp") == 0)
+                rlen = (size_t)(dot - base_rel);
+            if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+            memcpy(base_rel_jpg, base_rel, rlen);
+            memcpy(base_rel_jpg + rlen, ".jpg", 5);
+        }
+        snprintf(base_load_path, sizeof(base_load_path),
+                 "%s/%s", output_dir, base_rel_jpg);
+        use_base = base_load_path;
+
+        /* 写回: 下游 restore_by_xxx 从 cmp.base_path 读取 base 的 JPEG 头 /
+         * 像素 (restore_adaptive/restore_compass), 必须指向解析后的
+         * 实际可读路径 (原 jpg 或链上重建 jpg) */
+        snprintf(cmp.base_path, sizeof(cmp.base_path), "%.*s",
+                 (int)sizeof(cmp.base_path) - 1, use_base);
+    }
+
+    /* 解码 base 的 DCT 系数 */
     dct_coeff_t *base_dct = NULL;
-    if (jpeg_decode_dct_from_file(cmp.base_path, &base_dct) != 0) {
-        fprintf(stderr, "[restore] base DCT 解码失败: %s\n", cmp.base_path);
+    if (jpeg_decode_dct_from_file(use_base, &base_dct) != 0) {
+        fprintf(stderr, "[restore] base DCT 解码失败: %s\n", use_base);
         cmp_data_free(&cmp);
         return -1;
     }
@@ -185,6 +248,7 @@ static void rdir_cleanup(void)
 int restore_run(const char *input_dir, const char *output_dir)
 {
     DPRINTF("[restore] 恢复模式启动, 输入: %s, 输出: %s\n", input_dir, output_dir);
+    snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), "%s", input_dir);
 
     /* 初始化目录栈并打开根目录 */
     g_rstack_top = -1;
@@ -235,7 +299,7 @@ int restore_run(const char *input_dir, const char *output_dir)
 
             DPRINTF("[restore] 处理: %s\n", full_path);
 
-            if (restore_single(full_path, rel, output_dir) != 0) {
+            if (restore_single(full_path, rel, output_dir, 0) != 0) {
                 fprintf(stderr, "[restore] 恢复失败: %s\n", full_path);
                 errors++;
             } else {

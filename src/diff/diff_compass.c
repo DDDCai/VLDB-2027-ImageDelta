@@ -3,8 +3,9 @@
  *
  * 核心思想: 不旋转 cur, 而是旋转 base。
  *
- *   1. 对 base 的特征坐标做 12 种 (rot, flip) 变换,
- *      与 cur 特征坐标做差并投票, 选出最优变换与偏移。
+ *   1. 变换检测 (compass_detect_transform, 定义于 diff_common.c) 已在
+ *      search 阶段预计算并存于 item->trans_* (检测仅依赖双方特征字段,
+ *      输入在 search/diff 两时刻相同且只读), 本阶段直接消费。
  *   2. 路径选择:
  *        - rot=0, flip=0, 且 offset 为 8 的倍数 (DCT 块对齐)
  *            → DCT_SUB (字节级无损, 复用 diff_adaptive_dct_sub)
@@ -75,46 +76,6 @@ static void compass_transform_point(int x, int y, int w, int h,
 }
 
 /**
- * compass_transform_feature_point - 特征窗口左上角 (x,y) 的旋转/翻转。
- *
- * 特征窗口是 win×win 的正方形, 变换时以窗口整体为单位:
- *   - rot90: 窗口 [x,x+win)×[y,y+win) → [h-win-y, h-y)×[x, x+win),
- *     新左上角 (h-win-y, x)
- *   - flipH: → (w-win-x, y)
- * 输出变换后坐标 (nx,ny) 及变换后图像尺寸 (nw,nh)。
- */
-static void compass_transform_feature_point(int x, int y, int w, int h, int win,
-                                            int rot, int flip,
-                                            int *nx, int *ny, int *nw, int *nh)
-{
-    int tx = x, ty = y, tw = w, th = h;
-    switch (rot) {
-        case 1: /* 顺时针90° */
-            tx = h - win - y; ty = x; tw = h; th = w;
-            break;
-        case 2: /* 180° */
-            tx = w - win - x; ty = h - win - y;
-            break;
-        case 3: /* 270° */
-            tx = y; ty = w - win - x; tw = h; th = w;
-            break;
-        default:
-            break;
-    }
-    switch (flip) {
-        case 1: /* 水平翻转 */
-            tx = tw - win - tx;
-            break;
-        case 2: /* 垂直翻转 */
-            ty = th - win - ty;
-            break;
-        default:
-            break;
-    }
-    *nx = tx; *ny = ty; *nw = tw; *nh = th;
-}
-
-/**
  * compass_transform_image - 将 image 按 (rot, flip) 变换生成新图
  * 仅处理 Y 平面: 像素差量已废除色度, 色度恢复时直接从 cur 原生
  * DCT (kept_jpeg) 取得, 变换后的 base 色度不再需要。
@@ -150,95 +111,6 @@ static int compass_transform_image(const image_t *src, int rot, int flip,
 }
 
 /* ============================================================
- *  变换检测: 变换 base 特征坐标, 遍历 12 种情况投票
- * ============================================================ */
-
-static int best_vote(int16_t *votes_x, int16_t *votes_y, int nv,
-                     int16_t *out_ox, int16_t *out_oy)
-{
-    *out_ox = 0;
-    *out_oy = 0;
-    if (nv <= 0) return 0;
-    int best_idx = 0, best_count = 0;
-    for (int i = 0; i < nv && best_count < (nv+1)/2; i++) {
-        int count = 0;
-        for (int j = 0; j < nv; j++) {
-            if (votes_x[i] == votes_x[j] && votes_y[i] == votes_y[j])
-                count++;
-        }
-        if (count > best_count) {
-            best_count = count;
-            best_idx = i;
-        }
-    }
-    *out_ox = votes_x[best_idx];
-    *out_oy = votes_y[best_idx];
-    return best_count;
-}
-
-/**
- * compass_detect_transform - 遍历 12 种情况, 变换 base 特征坐标,
- * 与 cur 特征坐标做差投票, 选出最优 (rot, flip, offset)。
- *
- * 返回得票数 (0 表示无匹配)。
- */
-static int compass_detect_transform(const pipe_item_t *cur, const pipe_item_t *base,
-                                    int *out_rot, int *out_flip,
-                                    int16_t *out_ox, int16_t *out_oy)
-{
-    int base_w = base->image->width;
-    int base_h = base->image->height;
-
-    int best_votes = 0;
-    int best_rot = 0, best_flip = 0;
-    int16_t best_ox = 0, best_oy = 0;
-
-    for (int rot = 0; rot < 4; rot++) {
-        for (int flip = 0; flip < 3; flip++) {
-            int16_t votes_x[NUM_FEATURES], votes_y[NUM_FEATURES];
-            int nv = 0;
-
-            for (int i = 0; i < NUM_FEATURES; i++) {
-                if (cur->feat_x[i] < 0 || cur->feat_y[i] < 0) continue;
-                if (base->feat_x[i] < 0 || base->feat_y[i] < 0) continue;
-                if (!feature_equal(&cur->features[i], &base->features[i])) continue;
-
-                /* 将 base 特征坐标按当前情况变换 (特征窗口左上角语义) */
-                int nx, ny, nw, nh;
-                compass_transform_feature_point(base->feat_x[i], base->feat_y[i],
-                                                base_w, base_h, FEATURE_WIN_SIZE,
-                                                rot, flip,
-                                                &nx, &ny, &nw, &nh);
-                /* offset 语义与 detect_crop_offset 一致:
-                 * 特征点相同 → cur 坐标 + offset = base_t 坐标,
-                 * 即 offset = base_t - cur = nx - cur_feat。 */
-                int16_t ox = (int16_t)(nx - cur->feat_x[i]);
-                int16_t oy = (int16_t)(ny - cur->feat_y[i]);
-                votes_x[nv] = ox;
-                votes_y[nv] = oy;
-                nv++;
-            }
-
-            int16_t ox, oy;
-            int cnt = best_vote(votes_x, votes_y, nv, &ox, &oy);
-            if (cnt > best_votes) {
-                best_votes = cnt;
-                best_rot = rot;
-                best_flip = flip;
-                best_ox = ox;
-                best_oy = oy;
-            }
-        }
-    }
-
-    *out_rot = best_rot;
-    *out_flip = best_flip;
-    *out_ox = best_ox;
-    *out_oy = best_oy;
-    return best_votes;
-}
-
-/* ============================================================
  *  diff_compass_process - 主入口
  * ============================================================ */
 
@@ -261,22 +133,16 @@ int diff_compass_process(pipe_item_t *item)
         return -1;
     }
 
-    /* 1. 变换检测: 变换 base 特征坐标, 12 种情况投票 */
-    int rot = 0, flip = 0;
-    int16_t offset_x_px = 0, offset_y_px = 0;
-    int votes = compass_detect_transform(item, base_item,
-                                         &rot, &flip,
-                                         &offset_x_px, &offset_y_px);
+    /* 1. 变换检测: search 阶段已预计算 (item->trans_*), 此处直接消费。
+     * votes 不足的 cur 在 search 已按未匹配处理 (match 清空),
+     * 走 selective_init_check 的跳过分支, 不会到达这里。 */
+    int rot = item->trans_rot;
+    int flip = item->trans_flip;
+    int16_t offset_x_px = item->trans_ox;
+    int16_t offset_y_px = item->trans_oy;
 
-    if (votes < 2) {
-        diff_skip_as_base(item);
-        DPRINTF("[diff:compass] 变换检测不可靠 (票数=%d), 不做差量压缩, 按 base 保留\n", votes);
-        pipe_search_put_item(base_item);
-        return 0;
-    }
-
-    DPRINTF("[diff:compass] 变换检测: rot=%d flip=%d offset=(%d,%d), 票数=%d\n",
-           rot, flip, offset_x_px, offset_y_px, votes);
+    DPRINTF("[diff:compass] 变换检测 (search 预判): rot=%d flip=%d offset=(%d,%d)\n",
+           rot, flip, offset_x_px, offset_y_px);
 
     /* 2. 恒等变换 → 复用 adaptive 双路径 */
     if (rot == 0 && flip == 0) {

@@ -28,6 +28,7 @@
 #include <jpeglib.h>
 #include "image_dedup.h"
 #include "common/image_utils.h"
+#include "diff/diff_common.h"
 
 /* NUM_FEATURES 个独立哈希表: 每个 feature 索引一个表 */
 static GHashTable *g_feat_tables[NUM_FEATURES];  /* 每个 feature 独立索引 */
@@ -67,6 +68,7 @@ typedef struct {
     feature_t features[NUM_FEATURES];
     int16_t   feat_x[NUM_FEATURES];
     int16_t   feat_y[NUM_FEATURES];
+    item_state_t state;         /* 压缩状态 (search 预判态, reload 重新入库时恢复) */
 } item_feature_record_t;
 
 static GHashTable *g_feat_records;   /* filepath → item_feature_record_t* (常驻) */
@@ -373,6 +375,7 @@ static void settle_item_locked(pipe_item_t *item)
     memcpy(rec->features, item->features, sizeof(rec->features));
     memcpy(rec->feat_x,   item->feat_x,   sizeof(rec->feat_x));
     memcpy(rec->feat_y,   item->feat_y,   sizeof(rec->feat_y));
+    rec->state = item->state;
     g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
 
     /* 将当前 item 存入 g_item_table (保留数据供后续 diff 使用) */
@@ -420,6 +423,7 @@ static int handle_reload_base(pipe_item_t *item)
         memcpy(item->features, rec->features, sizeof(item->features));
         memcpy(item->feat_x,   rec->feat_x,   sizeof(item->feat_x));
         memcpy(item->feat_y,   rec->feat_y,   sizeof(item->feat_y));
+        item->state = rec->state;
     } else {
         fprintf(stderr, "[pipe_search] base reload: 特征副本缺失: %s\n", item->filepath);
     }
@@ -538,6 +542,44 @@ int pipe_search_process(pipe_item_t *item)
             item->held_base = (pipe_item_t *)g_hash_table_lookup(g_item_table, best_filepath);
             item->held_base->ref_count++;
             item->held_base->last_access = ++g_access_counter;
+
+            /* 变换检测提前到 search: 与 diff 端原判定逐条一致 (检测仅依赖
+             * 双方特征字段, 两时刻输入相同且只读)。votes 不足 → 视为未匹配,
+             * match 清空, diff 端经 selective_init_check 跳过差量 */
+            int rot = 0, flip = 0;
+            int16_t tox = 0, toy = 0;
+            int votes = compass_detect_transform(item, item->held_base,
+                                                 &rot, &flip, &tox, &toy);
+            if (votes < 2) {
+                DPRINTF("[pipe_search] %s → 变换检测不可靠 (票数=%d), 视为未匹配, 按 base 保留\n",
+                        item->filepath, votes);
+                item->match_filepath[0] = '\0';
+                item->state = ITEM_UNCOMPRESSED;   /* 原图保留: 未压缩 */
+                /* base 引用挪到锁外释放: pipe_search_put_item 内部会加
+                 * g_db_mutex, 锁内调用 = 非递归锁自死锁 */
+                pipe_item_t *dropped_base = item->held_base;
+                item->held_base = NULL;
+                settle_item_locked(item);
+                g_mutex_unlock(&g_db_mutex);
+                pipe_search_put_item(dropped_base);
+                return 0;
+            }
+
+            item->trans_rot  = (int8_t)rot;
+            item->trans_flip = (int8_t)flip;
+            item->trans_ox   = tox;
+            item->trans_oy   = toy;
+
+            /* 压缩状态预判 (宽松链策略): 无损路径 (恒等变换 + DCT 对齐) 且
+             * base 非有损链 → 无损压缩; 否则降级走 SIGNED_QUANT, 记有损。
+             * 预判偏差 (diff 失败/反压缩) 只会向"未压缩"修正 (write 权威化) */
+            int lossless_path = (rot == 0 && flip == 0 &&
+                                 tox % 8 == 0 && toy % 8 == 0);
+            if (lossless_path && item->held_base->state != ITEM_LOSSY)
+                item->state = ITEM_LOSSLESS;
+            else
+                item->state = ITEM_LOSSY;
+
             settle_item_locked(item);
             g_mutex_unlock(&g_db_mutex);
             return 0;
@@ -548,6 +590,7 @@ int pipe_search_process(pipe_item_t *item)
             DPRINTF("[pipe_search] 匹配的 base 曾 reload 失败, 视为未匹配: %s\n",
                     best_filepath);
             item->match_filepath[0] = '\0';
+            item->state = ITEM_UNCOMPRESSED;
             settle_item_locked(item);
             g_mutex_unlock(&g_db_mutex);
             return 0;
@@ -577,6 +620,7 @@ int pipe_search_process(pipe_item_t *item)
     }
 
     item->match_filepath[0] = '\0';
+    item->state = ITEM_UNCOMPRESSED;
     DPRINTF("[pipe_search] 当前图: %s → 未找到可靠相似图片 (匹配特征数=%d, 阈值=%d), 作为 base 入库\n",
            item->filepath, best_count, SEARCH_MATCH_THRESHOLD);
 

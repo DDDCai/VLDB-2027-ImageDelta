@@ -214,6 +214,12 @@ void exp_stats_finish(void)
     fprintf(fp, "总图片数:           %u\n", g_exp_stats.total_images);
     fprintf(fp, "Base图片数:         %u\n", g_exp_stats.base_images);
     fprintf(fp, "非Base图片数:       %u\n", g_exp_stats.nonbase_images);
+    fprintf(fp, "未压缩图片数:       %u (原图保留, =Base图片数)\n",
+            g_exp_stats.base_images);
+    fprintf(fp, "无损压缩图片数:     %u (DCT_SUB纯链, write口径)\n",
+            g_exp_stats.lossless_images);
+    fprintf(fp, "有损压缩图片数:     %u (SIGNED_QUANT/旋转翻转/有损base)\n",
+            g_exp_stats.lossy_images);
     if (g_exp_stats.fallback_images > 0) {
         fprintf(fp, "放弃压缩图片数:     %u (cmp不小于原图, 按原样保留, 已计入Base数)\n",
                 g_exp_stats.fallback_images);
@@ -241,6 +247,9 @@ void exp_stats_finish(void)
     /* 同时输出到 stdout，方便脚本解析 */
     fprintf(stdout, "总图片数:   %u (base: %u, 非base: %u)\n",
             g_exp_stats.total_images, g_exp_stats.base_images, g_exp_stats.nonbase_images);
+    fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u / 有损 %u\n",
+            g_exp_stats.base_images,
+            g_exp_stats.lossless_images, g_exp_stats.lossy_images);
     if (g_exp_stats.fallback_images > 0) {
         fprintf(stdout, "放弃压缩:   %u (计入base)\n", g_exp_stats.fallback_images);
     }

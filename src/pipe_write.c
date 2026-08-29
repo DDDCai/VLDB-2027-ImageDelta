@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include "image_dedup.h"
 
@@ -44,12 +45,98 @@ static void diff_clear_all(pipe_item_t *item)
 int pipe_write_init(void) { return 0; }
 void pipe_write_cleanup(void) { g_output_dir = NULL; }
 
+/* cmp 头布局: magic(4) + version(2) + method_id(2) + compress_method_id(2)
+ * + base_path_len(4, 偏移10, LE) + base_path(偏移14, 变长) + ... */
+#define CMP_HDR_BASE_PATH_LEN_OFF 10
+#define CMP_HDR_BASE_PATH_OFF     14
+
+static inline void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/**
+ * rewrite_base_path_to_cmp - 形态记录: base 已写成 cmp 时改写 cur 的 base_path
+ *
+ * write 阶段单线程 FIFO 保证 base 先于其引用者被本阶段处理, 因此此处
+ * stat base 的 cmp 落盘路径即可确定 base 的最终形态, 无需回退表:
+ *   - base 的 cmp 存在 → base 已压缩, 其 jpg 将来可能被删除 → cur 的
+ *     base_path 改写为 base 的 cmp 路径 (恢复端据此先恢复 base 再恢复 cur);
+ *   - 不存在 → base 保留 jpg (base图/反压缩放弃/write IO失败) → 保持
+ *     compress 阶段写入的原始 jpg 路径 (match_filepath) 不动。
+ *
+ * base_path 是变长字段, 改写需重组 buffer (base_path 之后各段整体搬移),
+ * base_path_len 同步更新。改写失败 (内存不足) 不致命: base_path 仍指 jpg,
+ * 实验场景下 jpg 存在, 恢复不受影响。
+ */
+static void rewrite_base_path_to_cmp(pipe_item_t *item, const char *odir)
+{
+    if (!item->diff.compressed || item->diff.compressed_len == 0) return;
+    if (item->match_filepath[0] == '\0') return;
+    if (!odir || !g_pipeline_input_dir) return;
+
+    uint8_t *buf = item->diff.compressed;
+    size_t total = item->diff.compressed_len;
+    if (total < CMP_HDR_BASE_PATH_OFF ||
+        memcmp(buf, CMP_MAGIC, CMP_MAGIC_LEN) != 0)
+        return;
+
+    /* base 的 rel_path: match_filepath 剥离 input_dir 前缀 */
+    const char *rel = item->match_filepath;
+    size_t ilen = strlen(g_pipeline_input_dir);
+    if (strncmp(rel, g_pipeline_input_dir, ilen) == 0) {
+        rel += ilen;
+        while (*rel == '/') rel++;
+    }
+
+    /* base 的 cmp 落盘路径: rel 的 .jpg/.jpeg → .cmp, 前缀输出目录 */
+    char base_cmp[MAX_PATH_LEN * 2];
+    {
+        size_t rlen = strlen(rel);
+        const char *dot = strrchr(rel, '.');
+        if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
+            rlen = (size_t)(dot - rel);
+        int n = snprintf(base_cmp, sizeof(base_cmp), "%s/%.*s.cmp",
+                         odir, (int)rlen, rel);
+        if (n < 0 || (size_t)n >= sizeof(base_cmp)) return;
+    }
+
+    struct stat st;
+    if (stat(base_cmp, &st) != 0)
+        return;   /* base 未写成 cmp (保留 jpg), base_path 不动 */
+
+    uint32_t old_len;
+    memcpy(&old_len, buf + CMP_HDR_BASE_PATH_LEN_OFF, 4);   /* LE 读 */
+    if ((size_t)CMP_HDR_BASE_PATH_OFF + old_len > total) return;  /* 防御 */
+
+    uint32_t new_len = (uint32_t)strlen(base_cmp);
+    size_t tail = total - CMP_HDR_BASE_PATH_OFF - old_len;
+    size_t new_total = CMP_HDR_BASE_PATH_OFF + (size_t)new_len + tail;
+
+    uint8_t *nb = g_malloc(new_total);
+    if (!nb) return;
+    memcpy(nb, buf, CMP_HDR_BASE_PATH_LEN_OFF);
+    put_u32_le(nb + CMP_HDR_BASE_PATH_LEN_OFF, new_len);
+    memcpy(nb + CMP_HDR_BASE_PATH_OFF, base_cmp, new_len);
+    memcpy(nb + CMP_HDR_BASE_PATH_OFF + new_len,
+           buf + CMP_HDR_BASE_PATH_OFF + old_len, tail);
+    g_free(buf);
+    item->diff.compressed = nb;
+    item->diff.compressed_len = new_total;
+
+    DPRINTF("[pipe_write] base 已压缩为 cmp, base_path 改写: %s\n", base_cmp);
+}
+
 int pipe_write_process(pipe_item_t *item, const char *output_dir)
 {
     if (!item) return -1;
 
     /* base 图片 (无差量): 不写输出文件, 但仍计入统计数据 */
     if (!item->diff.compressed || item->diff.compressed_len == 0) {
+        item->state = ITEM_UNCOMPRESSED;   /* write 权威化 (search 预判为压缩态的不会到这) */
         g_exp_stats.orig_total   += item->orig_jpg_size;
         g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
         g_exp_stats.base_images++;
@@ -69,6 +156,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
                 get_filename_from_path(item->filepath));
         /* 统计上视同 base: 保持原样、不产生 cmp 输出, 计入 base 图片数,
          * 不计入非base压缩率 (避免同一张图既算 base 又算非base) */
+        item->state = ITEM_UNCOMPRESSED;   /* write 权威化: 预判压缩但实际放弃 */
         g_exp_stats.orig_total   += item->orig_jpg_size;
         g_exp_stats.output_total += item->orig_jpg_size;
         g_exp_stats.base_images++;
@@ -86,6 +174,9 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         fprintf(stderr, "[pipe_write] 无输出目录\n");
         return -1;
     }
+
+    /* 形态记录: base 已写成 cmp 时把 cur 的 base_path 改写为 base 的 cmp 路径 */
+    rewrite_base_path_to_cmp(item, odir);
 
     char out_path[MAX_PATH_LEN];
     int n = snprintf(out_path, sizeof(out_path), "%s/%s", odir, item->output_path);
@@ -126,6 +217,12 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
     g_exp_stats.nonbase_output += item->diff.compressed_len;
     g_exp_stats.nonbase_images++;
     g_exp_stats.total_images++;
+
+    /* 压缩状态统计 (write 权威口径): 未压缩图已计入 base_images */
+    if (item->state == ITEM_LOSSY)
+        g_exp_stats.lossy_images++;
+    else
+        g_exp_stats.lossless_images++;
 
     DPRINTF("[pipe_write] 已写入: %s (%zu bytes)\n", out_path, written);
 

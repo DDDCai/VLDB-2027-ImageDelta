@@ -51,6 +51,10 @@ typedef struct {
     uint32_t base_images;
     uint32_t fallback_images;           /* 放弃压缩数 (cmp 不小于原图, 未写输出) */
 
+    /* (4b) 压缩状态三态统计 (write 权威口径): 未压缩图 = base_images */
+    uint32_t lossless_images;
+    uint32_t lossy_images;
+
     /* (5) 总耗时 */
     uint64_t total_elapsed_us;          /* 总耗时 (微秒) */
 

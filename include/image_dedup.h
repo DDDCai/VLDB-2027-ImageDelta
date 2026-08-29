@@ -238,6 +238,17 @@ typedef struct {
     size_t   compressed_len;
 } diff_t;
 
+/* 图片压缩状态 (三态)。
+ * search 阶段预判, write 阶段权威化: 预判压缩但反压缩放弃 (或无差量)
+ * → 实际 ITEM_UNCOMPRESSED。宽松链策略下与链纯度一一对应:
+ * state != ITEM_LOSSY ⟺ 该图处于纯无损链 (可承诺字节级恢复),
+ * 故链规则 ("DCT_SUB 只以无损为 base") 判定用 state != ITEM_LOSSY。 */
+typedef enum {
+    ITEM_UNCOMPRESSED = 0,   /* 未压缩: 原图保留 (无差量; calloc 默认值) */
+    ITEM_LOSSLESS     = 1,   /* 无损压缩: DCT_SUB 且 base 链无损 */
+    ITEM_LOSSY        = 2,   /* 有损压缩: SIGNED_QUANT/旋转翻转 或 base 链有损 */
+} item_state_t;
+
 /* 管道中传递的条目 */
 struct pipe_item_s {
     char      filepath[MAX_PATH_LEN];
@@ -271,6 +282,21 @@ struct pipe_item_s {
     /* search 匹配成功时持有的 base 引用 (ref_count 已++, 防止 diff 前
      * 被 LRU 逐出), 由 diff 阶段经 pipe_search_take_held_base 消费 */
     struct pipe_item_s *held_base;
+
+    /* compass 变换检测: search 阶段预计算, diff 阶段直接消费。
+     * 约定: match_filepath 非空时有效 (未匹配/votes 不足时 match 被清空)。
+     * 检测输入 (双方特征字段) 在 search/diff 两时刻相同且只读, 预计算无损。 */
+    int8_t   trans_rot;      /* 0/1/2/3 = 顺时针 0°/90°/180°/270° */
+    int8_t   trans_flip;     /* 0=无, 1=水平, 2=垂直 */
+    int16_t  trans_ox;       /* base_t - cur 像素偏移 */
+    int16_t  trans_oy;
+
+    /* 压缩状态 (三态): search 阶段预判, write 阶段权威化 (预判压缩但
+     * 反压缩放弃 → ITEM_UNCOMPRESSED)。统计在 write 计数 (权威口径);
+     * 链规则判定用 state != ITEM_LOSSY (见 item_state_t 注释)。
+     * g_feat_records 存的是 search 预判态, 供 reload 恢复: 预判与实际的
+     * 偏差只会是"更无损" (LOSSLESS→UNCOMPRESSED), 链判定不受影响。 */
+    item_state_t state;
 };
 
 /* ============================================================
@@ -451,6 +477,12 @@ const char *get_filename_from_path(const char *path);
 /* ============================================================
  *  恢复模式
  * ============================================================ */
+
+/* pipeline 全局目录 (pipeline_run 赋值)。write 阶段按 input_dir 剥离
+ * base 的 rel_path、按 output_dir 定位 base 的 cmp 落盘路径,
+ * 用于 cmp 头中 base_path 的形态改写 (rewrite_base_path_to_cmp) */
+extern const char *g_pipeline_input_dir;
+extern const char *g_pipeline_output_dir;
 
 int restore_run(const char *input_dir, const char *output_dir);
 
