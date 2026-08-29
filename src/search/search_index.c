@@ -184,6 +184,58 @@ void search_index_cleanup(void)
     }
 }
 
+gboolean search_candidate_better(const base_quality_info_t *a,
+                                 const base_quality_info_t *b)
+{
+    /* 1. 压缩状态: 未压缩(0) > 无损(1) > 有损(2), 数值小者优 */
+    if (a->state != b->state)
+        return a->state < b->state;
+    /* 2. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高 */
+    if (a->lum_quant_sum != b->lum_quant_sum)
+        return a->lum_quant_sum < b->lum_quant_sum;
+    /* 3. 尺寸: Y 像素面积 (w×h) 越大越优先 (裁剪场景下大 base
+     *    覆盖冗余更大); 不用文件字节数, 它混入压缩质量因素 */
+    if (a->pixel_count != b->pixel_count)
+        return a->pixel_count > b->pixel_count;
+    return FALSE;   /* 全部相等: 保持先到先得 */
+}
+
+/**
+ * pixel_area - Y 像素尺寸 (width × height); 无像素数据返回 0
+ */
+static uint64_t pixel_area(const image_t *img)
+{
+    return img ? (uint64_t)img->width * (uint64_t)img->height : 0;
+}
+
+/**
+ * lookup_candidate_info - 取候选者的优选比较信息 (要求持锁)
+ * 优先取表中 item 的实时值 (state 经 write 权威化); item 已被 LRU
+ * 逐出时回退常驻特征副本 (state 为 search 预判态, 偏差只会"更无损")。
+ * 返回 FALSE = 两处均无 (异常), 调用方按最差处理。
+ */
+static gboolean lookup_candidate_info(const char *filepath,
+                                      base_quality_info_t *out)
+{
+    const pipe_item_t *item = search_item_table_find(filepath);
+    if (item) {
+        out->state = item->state;
+        out->lum_quant_sum = item->lum_quant_sum;
+        out->pixel_count = pixel_area(item->image);
+        return TRUE;
+    }
+
+    const item_feature_record_t *rec =
+        (const item_feature_record_t *)g_hash_table_lookup(g_feat_records, filepath);
+    if (rec) {
+        out->state = rec->state;
+        out->lum_quant_sum = rec->lum_quant_sum;
+        out->pixel_count = rec->pixel_count;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 int search_index_vote_best(const pipe_item_t *item,
                            char *best_filepath, size_t best_size)
 {
@@ -201,16 +253,40 @@ int search_index_vote_best(const pipe_item_t *item,
                          item->filepath, match_counter);
     }
 
-    /* 找出现次数最多的 filepath */
+    /* 第一遍: 找最高票数 */
     int best_count = 0;
     GHashTableIter iter;
     gpointer key, value;
     g_hash_table_iter_init(&iter, match_counter);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         int cnt = *(int *)value;
-        if (cnt > best_count) {
+        if (cnt > best_count)
             best_count = cnt;
-            strncpy(best_filepath, (const char *)key, best_size - 1);
+    }
+
+    /* 第二遍: 最高票并列者中按 (未压缩>无损>有损, 高质量, 大尺寸)
+     * tie-break 选优。先到者保底填入 (信息缺失时保持确定性),
+     * 后续更优者覆盖。 */
+    gboolean have_best = FALSE;
+    base_quality_info_t best_q = { ITEM_LOSSY, UINT64_MAX, 0 };
+
+    g_hash_table_iter_init(&iter, match_counter);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (*(int *)value != best_count)
+            continue;
+        const char *fp = (const char *)key;
+        if (!have_best) {
+            strncpy(best_filepath, fp, best_size - 1);
+            best_filepath[best_size - 1] = '\0';
+            lookup_candidate_info(fp, &best_q);   /* 失败则按最差值参与比较 */
+            have_best = TRUE;
+            continue;
+        }
+        base_quality_info_t q;
+        if (lookup_candidate_info(fp, &q) &&
+            search_candidate_better(&q, &best_q)) {
+            best_q = q;
+            strncpy(best_filepath, fp, best_size - 1);
             best_filepath[best_size - 1] = '\0';
         }
     }
@@ -226,12 +302,15 @@ void search_index_publish(pipe_item_t *item)
         insert_feature(g_feat_tables[i], &item->features[i], item->filepath);
     }
 
-    /* 保存特征副本 (常驻, 永不逐出): reload 恢复 item 特征字段用 */
+    /* 保存特征副本 (常驻, 永不逐出): reload 恢复 item 特征字段 +
+     * 并列候选 tie-break 比较用 */
     item_feature_record_t *rec = g_new(item_feature_record_t, 1);
     memcpy(rec->features, item->features, sizeof(rec->features));
     memcpy(rec->feat_x,   item->feat_x,   sizeof(rec->feat_x));
     memcpy(rec->feat_y,   item->feat_y,   sizeof(rec->feat_y));
     rec->state = item->state;
+    rec->lum_quant_sum = item->lum_quant_sum;
+    rec->pixel_count = pixel_area(item->image);
     g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
 }
 

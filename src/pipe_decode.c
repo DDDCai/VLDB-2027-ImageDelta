@@ -131,6 +131,23 @@ int pipe_decode_pixel_process(pipe_item_t *item)
         return -1;
     }
 
+    /* 亮度分量量化表总和 (base 优选依据, 见 pipe_item_t.lum_quant_sum):
+     * 量化值总和越大 = 量化越狠 = 质量越低。cinfo 在此已就绪,
+     * 直接读分量 0 (Y) 引用的量化表求和, 无需再解析 jpeg_head。 */
+    {
+        int tbl_no = cinfo.comp_info[0].quant_tbl_no;
+        const JQUANT_TBL *tbl = (tbl_no >= 0 && tbl_no < NUM_QUANT_TBLS)
+                              ? cinfo.quant_tbl_ptrs[tbl_no] : NULL;
+        uint64_t sum = 0;
+        if (tbl) {
+            for (int i = 0; i < 64; i++)
+                sum += tbl->quantval[i];
+        } else {
+            fprintf(stderr, "[pipe_pixel_decode] 亮度量化表缺失: %s\n", item->filepath);
+        }
+        item->lum_quant_sum = sum;
+    }
+
     int ret = jpeg_decode_pixels_from_dct_coeffs(&cinfo, item->dct, &item->image);
 
     jpeg_destroy_decompress(&cinfo);

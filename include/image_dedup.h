@@ -279,6 +279,11 @@ struct pipe_item_s {
     gint      ref_count;
     int       reload_state;    /* reload_state_t: reload 打回机制状态 */
 
+    /* 亮度分量量化表总和 (pixel_decode 阶段从 jpeg_head 采集)。
+     * 总和越大 = 量化越狠 = 质量越低。search 阶段用于 base 优选:
+     * 并列候选 tie-break 与 base/cur 角色交换的"高质量"比较。 */
+    uint64_t  lum_quant_sum;
+
     /* search 匹配成功时持有的 base 引用 (ref_count 已++, 防止 diff 前
      * 被 LRU 逐出), 由 diff 阶段经 pipe_search_take_held_base 消费 */
     struct pipe_item_s *held_base;
