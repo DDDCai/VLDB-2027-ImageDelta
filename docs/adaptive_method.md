@@ -1,6 +1,6 @@
 # Compass 方法全解析
 
-> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。在此之上，系统为每张图维护**压缩状态三态**（未压缩/无损/有损，宽松链策略下与链纯度一一对应，见 §7.4），并在 write 阶段做 **base_path 形态记录**（base 已压缩则 cmp 内记录其 cmp 路径，恢复端沿差量链递归消费，见 §7.5）。
+> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。在此之上，系统为每张图维护**压缩状态三态**（未压缩/无损/有损，宽松链策略下与链纯度一一对应，见 §7.4）与**差量链层数**（第 M 层不得再当 base，见 §7.7），并在 write 阶段做 **base_path 形态记录**（base 已压缩则 cmp 内记录其 cmp 路径，恢复端沿差量链递归消费，见 §7.5）。
 
 ---
 
@@ -21,9 +21,10 @@ flowchart TD
         B2["held_base 引用 (防 diff 前被逐出)"]
         B2B["变换检测预计算: 12 变换投票 → trans_*<br/>votes<2 → 视为未匹配 (§7.3)"]
         B2C["压缩状态三态预判 (§7.4)"]
+        B2D["差量链层数 = base层数+1 (§7.7)<br/>第 M 层不入索引/不入表"]
         B3["匹配到已逐出的 base → 打回流水线 reload"]
-        B1 --> B2 --> B2B --> B2C
-        B2C --> B3
+        B1 --> B2 --> B2B --> B2C --> B2D
+        B2D --> B3
     end
 
     subgraph Diff["③ Diff 模块 (diff_adaptive.c)"]
@@ -197,6 +198,7 @@ flowchart TD
 | `SELECTIVE_THRESHOLD_FACTOR` | 1 | 熵阈值缩放因子 | Makefile |
 | `CMP_FLAG_ADAPTIVE_DCT_SUB` | 0x0002 | 标记 DCT_SUB 路径 | image_dedup.h |
 | `OVERFLOW_THRESHOLD` | 127 | int8 溢出判定 | diff_common.h |
+| `CHAIN_MAX_DEPTH` | 8 | 差量链最大层数 M（第 M 层不入特征索引，见 §7.7） | image_dedup.h |
 | `MAX_RESTORE_DEPTH` | 64 | 恢复差量链递归深度上限（防引用环） | restore.c |
 
 ---
@@ -286,11 +288,35 @@ typedef enum {
 特征索引投票可能出现**多个候选票数并列最高**——此时选谁原本取决于哈希表迭代顺序（不确定）。现按以下优先级逐级比较选优（`search_candidate_better`，`search_index.c`）：
 
 1. **压缩状态**：未压缩 > 无损 > 有损（`item_state_t` 数值序）；
-2. **质量**：亮度量化表总和越小越优——总和越大说明量化越狠、质量越差。总和在 `pixel_decode` 阶段采集（`item->lum_quant_sum`，直接读 cinfo 中 Y 分量引用的量化表求和，无需再解析 jpeg_head）；
-3. **尺寸**：Y 像素面积（width × height）越大越优先——大图做 base 对裁剪变体的覆盖冗余更大；不用文件字节数，它混入了压缩质量因素（与第 2 级重复）。
+2. **差量链层数**：层数小者优先——有损链的损失放大与恢复端递归代价都随层数增长，同状态候选间先保证链最短（§7.7）；
+3. **质量**：亮度量化表总和越小越优——总和越大说明量化越狠、质量越差。总和在 `pixel_decode` 阶段采集（`item->lum_quant_sum`，直接读 cinfo 中 Y 分量引用的量化表求和，无需再解析 jpeg_head）；
+4. **尺寸**：Y 像素面积（width × height）越大越优先——大图做 base 对裁剪变体的覆盖冗余更大；不用文件字节数，它混入了压缩质量因素（与第 3 级重复）。
 
 全部相等时保持先到先得（结果确定）。
 
-比较信息的数据来源：候选仍在 `g_item_table` 中 → 取 item 实时值（state 已被 write 权威化）；候选已被 LRU 逐出 → 回退**常驻特征副本**（`item_feature_record_t` 已扩展 `lum_quant_sum / pixel_count` 字段，state 为 search 预判态，偏差方向只会"更无损"，对排序无实质影响）。特征索引永不逐出，被逐出者仍可被匹配到，故副本通道是必需的。
+比较信息的数据来源：候选仍在 `g_item_table` 中 → 取 item 实时值（state/层数已被 write 权威化）；候选已被 LRU 逐出 → 回退**常驻特征副本**（`item_feature_record_t` 已扩展 `chain_depth / lum_quant_sum / pixel_count` 字段，state 为 search 预判态，偏差方向只会"更无损"，层数偏差只会虚高，对排序均无实质影响）。特征索引永不逐出，被逐出者仍可被匹配到，故副本通道是必需的。
 
 **曾经考虑后否决的方案**：base/cur 角色交换（cur 质量更优时取代未压缩 base）——未压缩 base 可能已被其他图引用（其 jpg 可能已被复制或将被引用者经 base_path 引用），交换会使既有引用关系失效，否决。
+
+### 7.7 差量链条层数（chain depth，上限 M）
+
+**动机**：cur 引用 base，cur 又被后续的 cur 当作 base，形成长长的差量链条。链条的危害有二：恢复单张图片时须沿链递归，长链恢复代价高；有损链的损失层层传递、放大。为此给系统引入**差量链层数**并设上限 `CHAIN_MAX_DEPTH`（M）：
+
+**层数定义与传播**
+
+- 未压缩原图 = 第 1 层；以第 n 层图为 base 的图 = 第 n+1 层。
+- 层数在 **search 阶段**即可判定：`item->chain_depth = base->chain_depth + 1`（与 §7.3 同款"判定必须在 search 闭合"）。base 在表中的 item 层数可能已被 write 权威化（见下），取到的是当前最新值；若 base 的 write 尚未发生，记录层数只会虚高（保守方向）。
+- **上限规则**：位于第 M 层的图**不得加入特征索引**，因此也不必存入 `g_item_table`（不会被任何 cur 匹配/查表，省内存；item 由 write 末尾的 release 回收）——它不允许再被当作 base。由于索引成员的层数恒 < M，匹配产生的层数取值恒为 1..M，不存在超配。
+- 未匹配 / votes<2 / 黑名单命中 → 未压缩 → 第 1 层。
+
+**write 权威化与层数回退（`search_write_fallback_publish` / `search_write_fix_depth`）**
+
+write 阶段放弃压缩（反压缩 / 无差量）的图实际是未压缩原图，层数权威化为 1：
+
+- **原为第 M 层**（search 阶段未入索引/未入表）→ write 阶段以第 1 层身份**补入**特征索引 + 常驻特征副本 + `g_item_table`（ref_count=2，write 末尾 release 后归 1），重新获得 base 资格。它此前从未进过索引、不存在引用它的图，补入是干净的。
+- **原层数 < M**（search 阶段已入库）→ 无需补入（已在索引），仅同步 item 与常驻副本的层数为 1，并把副本 state 权威化为未压缩（供给 tie-break 与 reload 恢复）。
+- **直系子代修正**：write 阶段所有成功落盘的图都检查 base 的 cmp 是否存在（`locate_base_cmp`，与 §7.5 形态改写共用同一 stat 判定）：不存在说明 base 回退为原图（第 1 层），自身真实层数必为 2，记录层数不为 2 则权威化修正为 2（"所有 write 阶段的图片都要检查其 base 是否是 cmp 文件"）。
+
+**已知缺陷（接受）**：层数修正**不回溯传播**——以"层数错误的 cur"为 base 的孙代图层数无法纠正（无回引追踪）。由不变量"记录层数 ≥ 真实层数"（回退只改小层数、修正传播天然滞后）保证：M 始终是链长的硬上界，层数虚高只会让"低层数优选/入库判定"偏保守，损失的是部分压缩机会而非正确性——不会导致链超限或恢复错误。
+
+**imdedup**：共用同一套层数记录与"第 M 层不入索引"前置（匹配到的 base 永远满足层数要求）；选 base 主逻辑保持"最多匹配"不变，并列 tie-break 仍走统一的 `search_candidate_better`（含低层数级）。另修一处既有回归：变换检测预计算（§7.3）读取 `base->image` 宽高，而 imdedup 不解码像素（`need_pixel_decode=0`，`base->image=NULL`）导致段错误——现对无像素数据的 base 跳过检测与 votes 门控（`trans_*` 保持 0，`diff_imdedup` 本就不消费），匹配逻辑回归纯粹的"最多匹配"。

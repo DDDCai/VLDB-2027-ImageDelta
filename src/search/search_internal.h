@@ -33,7 +33,7 @@ extern GMutex g_search_mutex;
  * (calloc 全零特征字段)。此处保存副本, reload 时查表恢复,
  * 保证不同 ITEM_TABLE_MAX_MEMORY 下结果一致。
  *
- * 同时保存 base 优选比较字段 (state/lum_quant_sum/pixel_count):
+ * 同时保存 base 优选比较字段 (state/chain_depth/lum_quant_sum/pixel_count):
  * 并列最优候选 tie-break 时, 被 LRU 逐出的候选 (item 不在表中)
  * 也能从副本取得比较信息。 */
 typedef struct {
@@ -41,6 +41,7 @@ typedef struct {
     int16_t      feat_x[NUM_FEATURES];
     int16_t      feat_y[NUM_FEATURES];
     item_state_t state;          /* 压缩状态 (search 预判态, reload 恢复用) */
+    int          chain_depth;    /* 差量链层数 (write 权威化同步, §7.7) */
     uint64_t     lum_quant_sum;  /* 亮度量化表总和 (小 = 质量高) */
     uint64_t     pixel_count;    /* Y 像素尺寸 width×height (大 = 优先) */
 } item_feature_record_t;
@@ -48,12 +49,14 @@ typedef struct {
 /* base 候选优劣比较信息 (item 在表中的实时值, 或被逐出者的常驻副本) */
 typedef struct {
     item_state_t state;
+    int          chain_depth;    /* 差量链层数 (小 = 链短 = 优先, §7.7) */
     uint64_t     lum_quant_sum;
     uint64_t     pixel_count;
 } base_quality_info_t;
 
 /* 候选优劣比较: 返回 TRUE = a 优于 b。
  * 规则 (逐级比较): 压缩状态 (未压缩 > 无损 > 有损) →
+ * 差量链层数 (小者优先, 保证有损链/恢复链最短, §7.7) →
  * 质量 (亮度量化表总和越小质量越高) → 尺寸 (Y 像素面积 w×h 越大越
  * 优先——大图做 base 对裁剪变体的覆盖冗余更大; 不用文件字节数,
  * 它混入了压缩质量因素)。
@@ -66,7 +69,7 @@ void     search_index_cleanup(void);
 
 /* 特征投票匹配 (要求持锁): 每个 feature 在对应索引表中独立匹配
  * (排除自身), 统计各 filepath 命中次数, 取最多者; 最高票并列时按
- * search_candidate_better 规则选优 (未压缩 > 无损 > 有损 > 高质量 >
+ * search_candidate_better 规则选优 (未压缩 > 无损 > 低层数 > 高质量 >
  * 大尺寸), 被逐出的候选经常驻特征副本参与比较。
  * 返回 best 的票数 (0 = 无匹配); best_filepath 恒被填写 (无匹配为空串)。 */
 int      search_index_vote_best(const pipe_item_t *item,

@@ -142,9 +142,14 @@ int search_reload_handle_base(pipe_item_t *item)
 
     /* 恢复特征字段 (查常驻 g_feat_records; diff 的偏移/变换检测依赖,
      * 不恢复则 calloc 全零 → 检测失败 → 误按 base 保留) */
-    if (!search_index_record_restore(item))
+    if (!search_index_record_restore(item)) {
         fprintf(stderr, "[pipe_search] base reload: 特征副本缺失: %s\n",
                 item->filepath);
+        /* 防御 (§7.7): 层数缺失按最高层处理——保持"记录层数 ≥ 真实
+         * 层数"的上界性质, 防止链长突破 M (calloc 的 0 会被当成第 1 层,
+         * 其子代层数被低估) */
+        item->chain_depth = CHAIN_MAX_DEPTH;
+    }
 
     /* 重新入表 (ref_count=2, 计内存, 超限则 LRU 逐出) */
     search_item_table_store(item);

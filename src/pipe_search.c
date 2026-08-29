@@ -33,13 +33,23 @@
 /**
  * settle_item_locked - 将 item 正常入库 (要求持有 g_search_mutex)
  *
- * 1. 特征加入 NUM_FEATURES 个索引哈希表 + 保存常驻特征副本 (永不逐出)
- * 2. 存入 g_item_table (ref_count=2: 表 + pipeline), 超限则 LRU 逐出
+ * 1. 差量链限制 (§7.7): 层数 < M 才入库——特征加入 NUM_FEATURES 个
+ *    索引哈希表 + 保存常驻特征副本 (永不逐出), 存入 g_item_table
+ *    (ref_count=2: 表 + pipeline), 超限则 LRU 逐出。
+ *    第 M 层的图不允许再被当作 base: 不加入特征索引 (不会成为任何
+ *    候选), 也无需存入 g_item_table (不会被匹配/查表, 省内存); item
+ *    由 write 末尾的 release 回收 (ref_count 0 → 销毁)。若 write 阶段
+ *    放弃压缩, 经 search_write_fallback_publish 以第 1 层身份补入库。
  */
 static void settle_item_locked(pipe_item_t *item)
 {
-    search_index_publish(item);
-    search_item_table_store(item);
+    if (item->chain_depth < CHAIN_MAX_DEPTH) {
+        search_index_publish(item);
+        search_item_table_store(item);
+    } else {
+        DPRINTF("[pipe_search] %s 已达差量链最高层 (%d), 不加入特征索引\n",
+                item->filepath, item->chain_depth);
+    }
 }
 
 /**
@@ -66,26 +76,39 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
 
     /* 变换检测预计算: 检测仅依赖双方特征字段, 与 diff 端原判定逐条一致;
      * votes 不足 → 视为未匹配, match 清空, diff 端经 selective_init_check
-     * 跳过差量 */
+     * 跳过差量。
+     * 检测依赖 base 宽高 (base->image): 不解码像素的方法 (IMDEDUP,
+     * need_pixel_decode=0) 无 image → 跳过检测与 votes 门控, 视为全部
+     * 投票有效——其选 base 逻辑就是"最多匹配" (trans_* 字段保持 0,
+     * diff_imdedup 不消费)。 */
     int rot = 0, flip = 0;
     int16_t tox = 0, toy = 0;
-    int votes = search_transform_detect(item, item->held_base,
+    int votes = NUM_FEATURES;
+    if (item->held_base->image) {
+        votes = search_transform_detect(item, item->held_base,
                                         &rot, &flip, &tox, &toy);
-    if (votes < 2) {
-        DPRINTF("[pipe_search] %s → 变换检测不可靠 (票数=%d), 视为未匹配, 按 base 保留\n",
-                item->filepath, votes);
-        item->match_filepath[0] = '\0';
-        item->state = ITEM_UNCOMPRESSED;   /* 原图保留: 未压缩 */
-        *dropped_base_out = item->held_base;
-        item->held_base = NULL;
-        settle_item_locked(item);
-        return;
+        if (votes < 2) {
+            DPRINTF("[pipe_search] %s → 变换检测不可靠 (票数=%d), 视为未匹配, 按 base 保留\n",
+                    item->filepath, votes);
+            item->match_filepath[0] = '\0';
+            item->state = ITEM_UNCOMPRESSED;   /* 原图保留: 未压缩 */
+            item->chain_depth = 1;             /* 未压缩: 第 1 层 */
+            *dropped_base_out = item->held_base;
+            item->held_base = NULL;
+            settle_item_locked(item);
+            return;
+        }
     }
 
     item->trans_rot  = (int8_t)rot;
     item->trans_flip = (int8_t)flip;
     item->trans_ox   = tox;
     item->trans_oy   = toy;
+
+    /* 差量链层数 (§7.7): base 层数 + 1。base 的层数可能已被 write 阶段
+     * 权威化 (回退修正), 此处取到的是当前最新值; 若 base 的 write 尚未
+     * 发生, 记录层数只会虚高 (保守, 见文档 §7.7 已知缺陷) */
+    item->chain_depth = item->held_base->chain_depth + 1;
 
     /* 压缩状态预判 (宽松链策略): 无损路径 (恒等变换 + DCT 对齐) 且
      * base 非有损链 → 无损压缩; 否则降级走 SIGNED_QUANT, 记有损。
@@ -146,6 +169,7 @@ int pipe_search_process(pipe_item_t *item)
     if (best_count < SEARCH_MATCH_THRESHOLD) {
         item->match_filepath[0] = '\0';
         item->state = ITEM_UNCOMPRESSED;
+        item->chain_depth = 1;             /* 未压缩: 第 1 层 (§7.7) */
         DPRINTF("[pipe_search] 当前图: %s → 未找到可靠相似图片 (匹配特征数=%d, 阈值=%d), 作为 base 入库\n",
                item->filepath, best_count, SEARCH_MATCH_THRESHOLD);
         settle_item_locked(item);
@@ -176,6 +200,7 @@ int pipe_search_process(pipe_item_t *item)
                 best_filepath);
         item->match_filepath[0] = '\0';
         item->state = ITEM_UNCOMPRESSED;
+        item->chain_depth = 1;             /* 未压缩: 第 1 层 (§7.7) */
         settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
         return 0;

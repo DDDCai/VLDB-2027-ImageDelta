@@ -36,6 +36,14 @@
 #define ITEM_TABLE_MAX_MEMORY  (64ULL * 1024 * 1024 * 1024)
 #endif
 
+/* 差量链最大层数 M (§7.7): 未压缩原图 = 第 1 层, 以第 n 层为 base 的
+ * 图 = 第 n+1 层。第 M 层的图不得加入特征索引 (不允许再被当作 base,
+ * 因此也不必存入 g_item_table)。层数记录只会虚高不会虚低 (write 回退
+ * 修正滞后传播), 故 M 始终是链长的硬上界。 */
+#ifndef CHAIN_MAX_DEPTH
+#define CHAIN_MAX_DEPTH  8
+#endif
+
 /* 运行模式 */
 typedef enum {
     MODE_COMPRESS = 0,
@@ -302,6 +310,12 @@ struct pipe_item_s {
      * g_feat_records 存的是 search 预判态, 供 reload 恢复: 预判与实际的
      * 偏差只会是"更无损" (LOSSLESS→UNCOMPRESSED), 链判定不受影响。 */
     item_state_t state;
+
+    /* 差量链层数 (§7.7): 未压缩 = 第 1 层, 以第 n 层为 base = 第 n+1 层。
+     * search 阶段赋值 (base 层数+1), 第 M 层不入特征索引/item_table;
+     * write 阶段权威化: 放弃压缩 → 1, base 回退为未压缩 → 2。
+     * 修正只改小、不回溯传播, 记录值 ≥ 真实值, M 仍为链长硬上界。 */
+    int       chain_depth;
 };
 
 /* ============================================================
@@ -464,6 +478,13 @@ void pipe_compress_cleanup(void);
 int pipe_write_process(pipe_item_t *item, const char *output_dir);
 int pipe_write_init(void);
 void pipe_write_cleanup(void);
+
+/* 差量链 write 阶段回调 (§7.7, search 模块实现, 内部自行加锁):
+ * fallback_publish: 放弃压缩 → 层数权威化为 1; 原第 M 层者 (search 阶段
+ *   未入索引/未入表) 以第 1 层身份补入特征索引 + 常驻副本 + g_item_table;
+ * fix_depth: base 回退为未压缩 (其 cmp 不存在) → 层数权威化为 depth (2)。 */
+void search_write_fallback_publish(pipe_item_t *item);
+void search_write_fix_depth(pipe_item_t *item, int depth);
 
 /* ============================================================
  *  辅助工具

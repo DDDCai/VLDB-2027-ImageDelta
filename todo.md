@@ -126,15 +126,16 @@ png数据集存在冗余source图
 <!-- 还是要区分无损压缩和不压缩
 write回退则其压缩状态应该变回不压缩 -->
 
-差量链条：
-如果引入差量链条，大于链条限制的就不应该加入index
-放弃压缩的也要加回index
-选base：质量优的优先、尺寸大的优先、链条短的优先
+<!-- 差量链条： -->
+<!-- 如果引入差量链条，达到链条限制的就不应该加入index -->
+<!-- 放弃压缩的也要加回index -->
+<!-- 选base：质量优的优先、尺寸大的优先、链条短的优先 -->
 <!-- DCT差量模式只能以无损的作为base -->
-imdedup的差量链条呢？
+<!-- imdedup的差量链条呢？ -->
 
 <!-- 正确的reload机制：现在的系统还有一个问题：当item_table满了的时候会产生驱逐，但当被驱逐图片再次被选作base时，又需要重新读取它并解码。现在的代码是直接在pipe_diff做，首先这里就非常不合理，应该在pipe_search里做。当匹配完成后，最大匹配次数大于阈值时，就应该检查base是否需要reload，如果需要就应该就地reload。这样会有新的问题：当数据集比较大的时候，后期会有较多reload发生，这些reload全部集中在pipe_search里，这非常不合理。我认为应该将reload打回到流水线中去。我的构想是这样的：当cur在pipe_search找到base并发现base需要reload时，就把base和cur依次传回给pipe_read，由pipe_read重新读其图片数据（base）、接着pipe_decode再解码（base），但是可以跳过feature阶段（base和cur），直到回到pipe_search阶段继续后面的流程（base什么也不做、直接在pipe_search结束；cur需要重新查找特征索引表，以防止在此期间有新的、更相似的图片被加入索引）。这过程中需要注意的是：pipe_search需要想办法记录下正在经历reload的图片，避免其在reload过程中被重复触发reload。可以将此时触发重复reload的图片也重新打回流水线，但不触发reload，确保其在reload完成后再进入pipe_search。这样还需要修改pipe_read的结构，pipe_read也需要从queue中读取目标进行处理，并且是两个queue，一个存的是正常的文件路径，另一个存的是包含reload的数据结构，且应该优先pop那个reload的queue。在pipe_search中，所有找到base的cur都应该在base被reload后（或base不需要被reload时）才被加入特征索引。 -->
 
+<!-- read的时间总是等于总时长 -->
 
 
 
@@ -147,6 +148,7 @@ libjpeg使用了SIMD。开源代码的时候，怎么编译是否需要写一下
 future-work:1、缓存机制需要特别设计一下，缓存满了发生逐出后reload走什么路经？
 还能适用的一些场景：用简单线性方法改变图像明暗，例如同时加上或减去一个常数值，或者乘以一个系数，或者底片/反色（新值=255-原值）
 以delta为base会造成损失叠加
+当在write阶段发生回退时，差量链没有向孙辈传播。可能有孙辈的层数虚高
 
 
 应该做的实验：

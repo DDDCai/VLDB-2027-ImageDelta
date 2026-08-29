@@ -190,10 +190,14 @@ gboolean search_candidate_better(const base_quality_info_t *a,
     /* 1. 压缩状态: 未压缩(0) > 无损(1) > 有损(2), 数值小者优 */
     if (a->state != b->state)
         return a->state < b->state;
-    /* 2. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高 */
+    /* 2. 差量链层数 (§7.7): 低者优——有损链的损失放大与恢复端递归
+     *    代价都随层数增长, 同状态候选间先保证链最短 */
+    if (a->chain_depth != b->chain_depth)
+        return a->chain_depth < b->chain_depth;
+    /* 3. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高 */
     if (a->lum_quant_sum != b->lum_quant_sum)
         return a->lum_quant_sum < b->lum_quant_sum;
-    /* 3. 尺寸: Y 像素面积 (w×h) 越大越优先 (裁剪场景下大 base
+    /* 4. 尺寸: Y 像素面积 (w×h) 越大越优先 (裁剪场景下大 base
      *    覆盖冗余更大); 不用文件字节数, 它混入压缩质量因素 */
     if (a->pixel_count != b->pixel_count)
         return a->pixel_count > b->pixel_count;
@@ -220,6 +224,7 @@ static gboolean lookup_candidate_info(const char *filepath,
     const pipe_item_t *item = search_item_table_find(filepath);
     if (item) {
         out->state = item->state;
+        out->chain_depth = item->chain_depth;
         out->lum_quant_sum = item->lum_quant_sum;
         out->pixel_count = pixel_area(item->image);
         return TRUE;
@@ -229,6 +234,7 @@ static gboolean lookup_candidate_info(const char *filepath,
         (const item_feature_record_t *)g_hash_table_lookup(g_feat_records, filepath);
     if (rec) {
         out->state = rec->state;
+        out->chain_depth = rec->chain_depth;
         out->lum_quant_sum = rec->lum_quant_sum;
         out->pixel_count = rec->pixel_count;
         return TRUE;
@@ -264,11 +270,11 @@ int search_index_vote_best(const pipe_item_t *item,
             best_count = cnt;
     }
 
-    /* 第二遍: 最高票并列者中按 (未压缩>无损>有损, 高质量, 大尺寸)
-     * tie-break 选优。先到者保底填入 (信息缺失时保持确定性),
+    /* 第二遍: 最高票并列者中按 (未压缩>无损>有损, 低层数, 高质量,
+     * 大尺寸) tie-break 选优。先到者保底填入 (信息缺失时保持确定性),
      * 后续更优者覆盖。 */
     gboolean have_best = FALSE;
-    base_quality_info_t best_q = { ITEM_LOSSY, UINT64_MAX, 0 };
+    base_quality_info_t best_q = { ITEM_LOSSY, CHAIN_MAX_DEPTH, UINT64_MAX, 0 };
 
     g_hash_table_iter_init(&iter, match_counter);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
@@ -309,6 +315,7 @@ void search_index_publish(pipe_item_t *item)
     memcpy(rec->feat_x,   item->feat_x,   sizeof(rec->feat_x));
     memcpy(rec->feat_y,   item->feat_y,   sizeof(rec->feat_y));
     rec->state = item->state;
+    rec->chain_depth = item->chain_depth;
     rec->lum_quant_sum = item->lum_quant_sum;
     rec->pixel_count = pixel_area(item->image);
     g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
@@ -323,6 +330,7 @@ gboolean search_index_record_restore(pipe_item_t *item)
     memcpy(item->feat_x,   rec->feat_x,   sizeof(item->feat_x));
     memcpy(item->feat_y,   rec->feat_y,   sizeof(item->feat_y));
     item->state = rec->state;
+    item->chain_depth = rec->chain_depth;
     return TRUE;
 }
 
@@ -335,4 +343,77 @@ void search_index_debug_dump_matched(const pipe_item_t *item,
     (void)item;
     (void)best_filepath;
 #endif
+}
+
+/* ============================================================
+ *  write 阶段差量链回调 (§7.7; pipe_write.c 调用, 内部自行加锁)
+ * ============================================================ */
+
+/**
+ * search_write_fallback_publish - 放弃压缩 → 层数权威化为 1 + 回退入库
+ *
+ * write 阶段放弃压缩 (反压缩/无差量) 的图实际是未压缩原图 = 第 1 层:
+ *   - 原为第 M 层 (search 阶段未入索引/未入表): 以第 1 层身份补入特征
+ *     索引 + 常驻特征副本 + g_item_table (ref_count=2, write 末尾
+ *     release 后归 1), 重新获得被当作 base 的资格——它此前从未进过
+ *     索引, 不存在引用它的图, 补入是干净的;
+ *   - 原层数 < M (search 阶段已入库): 仅同步 item 与常驻副本的层数,
+ *     并把副本 state 权威化为未压缩 (供给 tie-break 与 reload 恢复)。
+ *
+ * 层数回退不回溯传播: 以本图为 base 的子代层数由其各自 write 阶段的
+ * "base 非 cmp → 层数=2" 修正, 孙代不纠 (已知缺陷, 见文档 §7.7)。
+ */
+void search_write_fallback_publish(pipe_item_t *item)
+{
+    if (!item) return;
+
+    g_mutex_lock(&g_search_mutex);
+
+    gboolean was_unindexed = (item->chain_depth >= CHAIN_MAX_DEPTH);
+    item->chain_depth = 1;
+
+    if (was_unindexed) {
+        search_index_publish(item);
+        search_item_table_store(item);
+        DPRINTF("[pipe_write] 放弃压缩的最高层图回退为第 1 层, 补入索引: %s\n",
+                item->filepath);
+    } else {
+        item_feature_record_t *rec =
+            (item_feature_record_t *)g_hash_table_lookup(g_feat_records,
+                                                         item->filepath);
+        if (rec) {
+            rec->chain_depth = 1;
+            rec->state = ITEM_UNCOMPRESSED;
+        }
+    }
+
+    g_mutex_unlock(&g_search_mutex);
+}
+
+/**
+ * search_write_fix_depth - base 回退为未压缩时权威化自身层数 (§7.7)
+ *
+ * write 阶段判定 base 未写成 cmp (保留原图 = 第 1 层) → 自身真实层数
+ * 必为 2; 记录层数不为 2 说明 base 是回退图 (search 时记录的是回退前
+ * 的层数), 权威化为 depth (2)。同步常驻副本 (若存在; 第 M 层图无副本)。
+ * 只改小不回溯: 以本图为 base 的子代层数不再修正 (已知缺陷, 见文档 §7.7)。
+ */
+void search_write_fix_depth(pipe_item_t *item, int depth)
+{
+    if (!item) return;
+
+    g_mutex_lock(&g_search_mutex);
+
+    if (item->chain_depth != depth) {
+        DPRINTF("[pipe_write] base 已回退为未压缩, 层数修正 %d → %d: %s\n",
+                item->chain_depth, depth, item->filepath);
+        item->chain_depth = depth;
+        item_feature_record_t *rec =
+            (item_feature_record_t *)g_hash_table_lookup(g_feat_records,
+                                                         item->filepath);
+        if (rec)
+            rec->chain_depth = depth;
+    }
+
+    g_mutex_unlock(&g_search_mutex);
 }

@@ -59,30 +59,19 @@ static inline void put_u32_le(uint8_t *p, uint32_t v)
 }
 
 /**
- * rewrite_base_path_to_cmp - 形态记录: base 已写成 cmp 时改写 cur 的 base_path
+ * locate_base_cmp - 计算 base 的 cmp 落盘路径并检查其存在性
  *
- * write 阶段单线程 FIFO 保证 base 先于其引用者被本阶段处理, 因此此处
- * stat base 的 cmp 落盘路径即可确定 base 的最终形态, 无需回退表:
- *   - base 的 cmp 存在 → base 已压缩, 其 jpg 将来可能被删除 → cur 的
- *     base_path 改写为 base 的 cmp 路径 (恢复端据此先恢复 base 再恢复 cur);
- *   - 不存在 → base 保留 jpg (base图/反压缩放弃/write IO失败) → 保持
- *     compress 阶段写入的原始 jpg 路径 (match_filepath) 不动。
- *
- * base_path 是变长字段, 改写需重组 buffer (base_path 之后各段整体搬移),
- * base_path_len 同步更新。改写失败 (内存不足) 不致命: base_path 仍指 jpg,
- * 实验场景下 jpg 存在, 恢复不受影响。
+ * write 阶段单线程 FIFO 保证 base 先于其引用者被本阶段处理, 因此 stat
+ * base 的 cmp 落盘路径即可确定 base 的最终形态, 无需回退表。
+ * 返回 TRUE = base 的 cmp 已存在 (base 已压缩); FALSE = base 保留 jpg
+ * (base图/反压缩放弃/write IO失败) 或路径信息缺失。
+ * 供 base_path 形态改写与差量链层数修正 (§7.7) 共用。
  */
-static void rewrite_base_path_to_cmp(pipe_item_t *item, const char *odir)
+static gboolean locate_base_cmp(pipe_item_t *item, const char *odir,
+                                char *base_cmp, size_t cap)
 {
-    if (!item->diff.compressed || item->diff.compressed_len == 0) return;
-    if (item->match_filepath[0] == '\0') return;
-    if (!odir || !g_pipeline_input_dir) return;
-
-    uint8_t *buf = item->diff.compressed;
-    size_t total = item->diff.compressed_len;
-    if (total < CMP_HDR_BASE_PATH_OFF ||
-        memcmp(buf, CMP_MAGIC, CMP_MAGIC_LEN) != 0)
-        return;
+    if (item->match_filepath[0] == '\0') return FALSE;
+    if (!odir || !g_pipeline_input_dir) return FALSE;
 
     /* base 的 rel_path: match_filepath 剥离 input_dir 前缀 */
     const char *rel = item->match_filepath;
@@ -93,19 +82,41 @@ static void rewrite_base_path_to_cmp(pipe_item_t *item, const char *odir)
     }
 
     /* base 的 cmp 落盘路径: rel 的 .jpg/.jpeg → .cmp, 前缀输出目录 */
-    char base_cmp[MAX_PATH_LEN * 2];
-    {
-        size_t rlen = strlen(rel);
-        const char *dot = strrchr(rel, '.');
-        if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
-            rlen = (size_t)(dot - rel);
-        int n = snprintf(base_cmp, sizeof(base_cmp), "%s/%.*s.cmp",
-                         odir, (int)rlen, rel);
-        if (n < 0 || (size_t)n >= sizeof(base_cmp)) return;
-    }
+    size_t rlen = strlen(rel);
+    const char *dot = strrchr(rel, '.');
+    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
+        rlen = (size_t)(dot - rel);
+    int n = snprintf(base_cmp, cap, "%s/%.*s.cmp", odir, (int)rlen, rel);
+    if (n < 0 || (size_t)n >= cap) return FALSE;
 
     struct stat st;
-    if (stat(base_cmp, &st) != 0)
+    return stat(base_cmp, &st) == 0;
+}
+
+/**
+ * rewrite_base_path_to_cmp - 形态记录: base 已写成 cmp 时改写 cur 的 base_path
+ *
+ * base 的 cmp 存在 → base 已压缩, 其 jpg 将来可能被删除 → cur 的
+ * base_path 改写为 base 的 cmp 路径 (恢复端据此先恢复 base 再恢复 cur);
+ * 不存在 → base 保留 jpg → 保持 compress 阶段写入的原始 jpg 路径
+ * (match_filepath) 不动。
+ *
+ * base_path 是变长字段, 改写需重组 buffer (base_path 之后各段整体搬移),
+ * base_path_len 同步更新。改写失败 (内存不足) 不致命: base_path 仍指 jpg,
+ * 实验场景下 jpg 存在, 恢复不受影响。
+ */
+static void rewrite_base_path_to_cmp(pipe_item_t *item, const char *odir)
+{
+    if (!item->diff.compressed || item->diff.compressed_len == 0) return;
+
+    uint8_t *buf = item->diff.compressed;
+    size_t total = item->diff.compressed_len;
+    if (total < CMP_HDR_BASE_PATH_OFF ||
+        memcmp(buf, CMP_MAGIC, CMP_MAGIC_LEN) != 0)
+        return;
+
+    char base_cmp[MAX_PATH_LEN * 2];
+    if (!locate_base_cmp(item, odir, base_cmp, sizeof(base_cmp)))
         return;   /* base 未写成 cmp (保留 jpg), base_path 不动 */
 
     uint32_t old_len;
@@ -137,6 +148,8 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
     /* base 图片 (无差量): 不写输出文件, 但仍计入统计数据 */
     if (!item->diff.compressed || item->diff.compressed_len == 0) {
         item->state = ITEM_UNCOMPRESSED;   /* write 权威化 (search 预判为压缩态的不会到这) */
+        /* 差量链层数权威化 (§7.7): 未压缩 = 第 1 层; 原第 M 层者补入索引 */
+        search_write_fallback_publish(item);
         g_exp_stats.orig_total   += item->orig_jpg_size;
         g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
         g_exp_stats.base_images++;
@@ -149,7 +162,8 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
 
     /* 反压缩检查: 生成 cmp 后、写入前比较 cmp 与原图大小,
      * 若 cmp 不小于原图则放弃压缩, 不写输出文件 (视为原样保留)。
-     * item 在 search 阶段已加入 g_item_table, 放弃压缩不影响其作为 base 候选。 */
+     * 层数 < M 的图 search 阶段已入索引/表, 放弃压缩不影响其作为
+     * base 候选 (层数权威化为 1); 第 M 层图在此回退补入库 (§7.7)。 */
     if (item->diff.compressed_len >= item->orig_jpg_size) {
         DPRINTF("[pipe_write] cmp (%zu bytes) >= 原图 (%zu bytes), 放弃压缩: %s\n",
                 item->diff.compressed_len, item->orig_jpg_size,
@@ -157,6 +171,9 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         /* 统计上视同 base: 保持原样、不产生 cmp 输出, 计入 base 图片数,
          * 不计入非base压缩率 (避免同一张图既算 base 又算非base) */
         item->state = ITEM_UNCOMPRESSED;   /* write 权威化: 预判压缩但实际放弃 */
+        /* 差量链层数权威化 (§7.7): 放弃压缩 = 未压缩 = 第 1 层;
+         * 原第 M 层者 (search 未入索引) 在此以第 1 层身份补入索引/表 */
+        search_write_fallback_publish(item);
         g_exp_stats.orig_total   += item->orig_jpg_size;
         g_exp_stats.output_total += item->orig_jpg_size;
         g_exp_stats.base_images++;
@@ -209,6 +226,16 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         fprintf(stderr, "[pipe_write] 写入不完整: %s (%zu/%zu)\n",
                 out_path, written, item->diff.compressed_len);
         return -1;
+    }
+
+    /* 差量链层数修正 (§7.7): base 未写成 cmp (回退保留原图 = 第 1 层)
+     * → 自身真实层数必为 2; 记录层数不为 2 说明 base 是回退图,
+     * 权威化修正 (只改小, 孙代层数不回溯——已知缺陷, 见文档 §7.7)。
+     * base 已压缩 (cmp 存在) 时层数不变, 无需修正。 */
+    {
+        char base_cmp[MAX_PATH_LEN * 2];
+        if (!locate_base_cmp(item, odir, base_cmp, sizeof(base_cmp)))
+            search_write_fix_depth(item, 2);
     }
 
     g_exp_stats.orig_total += item->orig_jpg_size;

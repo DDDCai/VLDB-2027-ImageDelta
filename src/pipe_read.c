@@ -206,7 +206,9 @@ static int read_path_into_item(pipe_item_t *item, const char *path)
     return 0;
 }
 
-/* 处理单个 reload 请求 (按类型分派: base 重读 / cur 透传) */
+/* 处理单个 reload 请求 (按类型分派: base 重读 / cur 透传)。
+ * 计时只包住实际读取; push 的背压阻塞不计入 (与正常路径及其他
+ * 阶段 "process 计时、push 在外" 的口径一致) */
 static void handle_reload_request(reload_request_t *req, pipe_queue_t *out_q)
 {
     if (req->type == RELOAD_REQ_BASE) {
@@ -214,14 +216,18 @@ static void handle_reload_request(reload_request_t *req, pipe_queue_t *out_q)
         DPRINTF("[pipe_read] reload 请求: 重读 base=%s\n", req->base_filepath);
         pipe_item_t *base = pipe_item_create();
         base->reload_state = RELOAD_BASE;
-        if (read_path_into_item(base, req->base_filepath) != 0) {
+        uint64_t t = exp_stats_pipe_start(0);
+        int ret = read_path_into_item(base, req->base_filepath);
+        exp_stats_pipe_end(0, t);
+        if (ret != 0) {
             /* 读失败也 push 下游: decode 将失败, search 据此拉黑该 base,
              * 打回的 cur 重查时命中黑名单, 视为未匹配, 自动收敛 */
             fprintf(stderr, "[pipe_read] base 重读失败: %s\n", req->base_filepath);
         }
         pipe_queue_push(out_q, base);
     } else if (req->cur) {
-        /* cur: 原样透传 (数据完整, 跳过读取/解码/特征), 回 search 重查 */
+        /* cur: 原样透传 (数据完整, 跳过读取/解码/特征), 回 search 重查。
+         * 无 IO, 不计时 */
         DPRINTF("[pipe_read] reload 请求: cur 打回透传 %s\n", req->cur->filepath);
         req->cur->reload_state = RELOAD_CUR;
         pipe_queue_push(out_q, req->cur);
@@ -253,19 +259,21 @@ gpointer pipe_read_stage_thread(gpointer arg)
             /* 无 reload 请求: 消费正常路径队列 */
             char *path = (char *)g_async_queue_try_pop(g_path_queue);
             if (path) {
-                /* per-item 计时: 只统计实际读取工作, 不含队列空闲等待,
-                 * 与其他阶段的 CPU 耗时可比较 */
-                uint64_t t = exp_stats_pipe_start(0);
+                /* per-item 计时: 只统计实际读取工作; 背压 push 的阻塞
+                 * 不计时——read 是最快阶段, 输出队列几乎恒满, push 阻塞
+                 * ≈ 下游消费耗时, 计入会让 read ≈ 总时长 (与其他阶段
+                 * process 计时、push 在外的口径一致) */
                 pipe_item_t *item = pipe_item_create();
+                uint64_t t = exp_stats_pipe_start(0);
                 int ret = read_path_into_item(item, path);
                 g_free(path);
+                exp_stats_pipe_end(0, t);
                 if (ret == 0) {
                     pipe_queue_push(out_q, item);
                 } else {
                     /* 单文件失败: 跳过, 不终止整个流水线 */
                     pipe_item_destroy(item);
                 }
-                exp_stats_pipe_end(0, t);
                 continue;
             }
 
@@ -285,9 +293,7 @@ gpointer pipe_read_stage_thread(gpointer arg)
             break;
         }
 
-        uint64_t t = exp_stats_pipe_start(0);
         handle_reload_request(req, out_q);
-        exp_stats_pipe_end(0, t);
     }
 
     DPRINTF("[pipeline] 阶段 0 (read) 结束\n");

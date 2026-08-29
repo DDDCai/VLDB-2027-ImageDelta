@@ -21,6 +21,10 @@ QUANT_DIV ?= 2
 FEATURE_WIN_SIZE ?= 64
 SEARCH_MATCH_THRESHOLD ?= 2
 
+# 差量链最大层数 M (§7.7): 未压缩 = 第 1 层, 以第 n 层为 base = 第 n+1 层;
+# 第 M 层的图不入特征索引 (不允许再被当作 base)
+CHAIN_MAX_DEPTH ?= 8
+
 # 选择性差量参数
 SELECTIVE_THRESHOLD_FACTOR ?= 1
 SELECTIVE_ENTROPY_THRESHOLD ?= 0.1 # useless
@@ -53,6 +57,7 @@ CFLAGS += -DMETHOD=$(METHOD) \
             -DQUANT_DIV=$(QUANT_DIV) \
             -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE) \
             -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD) \
+            -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
 
 ifeq ($(USE_OPENMP),1)
@@ -160,6 +165,7 @@ clangd:
 	  echo "    - -DQUANT_DIV=$(QUANT_DIV)"; \
 	  echo "    - -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE)"; \
 	  echo "    - -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD)"; \
+	  echo "    - -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH)"; \
 	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \
 	  echo "    - -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)"; \
 	} > .clangd
