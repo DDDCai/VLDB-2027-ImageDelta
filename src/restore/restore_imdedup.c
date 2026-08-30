@@ -15,7 +15,9 @@ extern uint8_t *cmp_decompress_plane(const uint8_t *src, size_t src_len,
                                       size_t *dest_len);
 
 int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
-                       const dct_coeff_t *base_dct, const int cur_bw[3], const int cur_bh[3])
+                       const restore_product_t *base,
+                       const int cur_bw[3], const int cur_bh[3],
+                       dct_coeff_t **out_dct)
 {
     /* 1. 解压指令流 */
     if (!cmp->cmds_comp || cmp->cmds_comp_len == 0) {
@@ -64,8 +66,8 @@ int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
     /* base 的分量偏移 */
     int base_comp_offsets[3];
     base_comp_offsets[0] = 0;
-    base_comp_offsets[1] = base_dct->blocks_w[0] * base_dct->blocks_h[0];
-    base_comp_offsets[2] = base_comp_offsets[1] + base_dct->blocks_w[1] * base_dct->blocks_h[1];
+    base_comp_offsets[1] = base->dct->blocks_w[0] * base->dct->blocks_h[0];
+    base_comp_offsets[2] = base_comp_offsets[1] + base->dct->blocks_w[1] * base->dct->blocks_h[1];
 
     int total_blocks_cur = cur_comp_offsets[2] + cur_bw[2] * cur_bh[2];
 
@@ -109,13 +111,13 @@ int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
                 } else if ((int)base_offset >= base_comp_offsets[1]) {
                     bc = 1; base_in_comp = (int)base_offset - base_comp_offsets[1];
                 }
-                int base_row = base_in_comp / base_dct->blocks_w[bc];
-                int base_col = base_in_comp % base_dct->blocks_w[bc];
+                int base_row = base_in_comp / base->dct->blocks_w[bc];
+                int base_col = base_in_comp % base->dct->blocks_w[bc];
 
                 /* 复制 (匹配保证 c == bc) */
                 if (cur_row < cur_bh[c] && cur_col < cur_bw[c] &&
-                    base_row < base_dct->blocks_h[bc] && base_col < base_dct->blocks_w[bc]) {
-                    int16_t *src = &base_dct->coeffs[c][((size_t)base_row * base_dct->blocks_w[c] + base_col) * 64];
+                    base_row < base->dct->blocks_h[bc] && base_col < base->dct->blocks_w[bc]) {
+                    int16_t *src = &base->dct->coeffs[c][((size_t)base_row * base->dct->blocks_w[c] + base_col) * 64];
                     int16_t *dst = &cur_dct->coeffs[c][((size_t)cur_row * cur_bw[c] + cur_col) * 64];
                     memcpy(dst, src, 64 * sizeof(int16_t));
                 }
@@ -163,13 +165,20 @@ int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
     DPRINTF("[restore:imdedup] 指令执行完成: copy=%d, unique=%d, total=%d\n",
            copy_count, unique_count, cur_pos);
 
-    /* 4. 编码为 JPG */
-    int ret = encode_jpeg_from_dct(output_path, cur_dct,
-                                   cmp->jpeg_head, cmp->jpeg_head_len,
-                                   cmp->base_path);
+    /* 4. 编码为 JPG (中间图不落盘时 output_path 为 NULL, 仅产出内存产物) */
+    int ret = 0;
+    if (output_path)
+        ret = encode_jpeg_from_dct(output_path, cur_dct,
+                                   cmp->jpeg_head, cmp->jpeg_head_len);
+
+    /* 产物外传: DCT 所有权移交父层, 免去落盘后重解码 */
+    if (ret == 0 && out_dct) {
+        *out_dct = cur_dct;
+        cur_dct = NULL;
+    }
 
     /* 清理资源 */
-    dct_coeff_destroy(cur_dct);
+    if (cur_dct) dct_coeff_destroy(cur_dct);
     if (unique_dct) dct_coeff_destroy(unique_dct);
     g_free(cmds);
 

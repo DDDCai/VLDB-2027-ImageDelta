@@ -79,8 +79,9 @@ static void compute_base_uni_plane_aligned(const int16_t *base_coeffs,
  * y_comp 是完整 JPEG, 直接解码得到 DCT 差量。
  */
 static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *cmp,
-                                     const dct_coeff_t *base_dct,
-                                     const int cur_bw[3], const int cur_bh[3])
+                                     const restore_product_t *base,
+                                     const int cur_bw[3], const int cur_bh[3],
+                                     dct_coeff_t **out_dct)
 {
     int ret = -1;
     dct_coeff_t *delta_dct = NULL;
@@ -107,26 +108,15 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
         }
     }
 
-    /* 3. 提取 base 量化表 */
+    /* 3. 提取 base 量化表 (链上内存产物自带 head, 免重读 base jpg 文件) */
     uint16_t base_Q[3][64];
-    {
-        uint8_t *base_head = NULL;
-        size_t  base_head_len = 0;
-        if (jpeg_extract_head_from_file(cmp->base_path, &base_head, &base_head_len) != 0) {
-            fprintf(stderr, "[restore:adaptive] 提取 base JPEG 头部失败: %s\n", cmp->base_path);
+    for (int c = 0; c < 3; c++) {
+        if (jpeg_get_component_quant_table(base->head, base->head_len,
+                                            c, base_Q[c]) != 0) {
+            fprintf(stderr, "[restore:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
             dct_coeff_destroy(delta_dct);
             return -1;
         }
-        for (int c = 0; c < 3; c++) {
-            if (jpeg_get_component_quant_table(base_head, base_head_len,
-                                                c, base_Q[c]) != 0) {
-                fprintf(stderr, "[restore:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
-                g_free(base_head);
-                dct_coeff_destroy(delta_dct);
-                return -1;
-            }
-        }
-        g_free(base_head);
     }
 
     /* 4. 计算块级偏移 */
@@ -143,8 +133,8 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
     /* 6. 对每个分量: cur = delta_dct + base_uni (kept 块直接用 delta_dct) */
     for (int c = 0; c < 3; c++) {
         if (c >= 1) {
-            int chroma_same_size = (cur_bw[c] == base_dct->blocks_w[c] &&
-                                    cur_bh[c] == base_dct->blocks_h[c]);
+            int chroma_same_size = (cur_bw[c] == base->dct->blocks_w[c] &&
+                                    cur_bh[c] == base->dct->blocks_h[c]);
             int chroma_no_offset = (offset_bx == 0 && offset_by == 0);
             if (!chroma_same_size || !chroma_no_offset) {
                 /* 色度保留原始值: 全部块直接用 delta_dct (含原始 cur 系数) */
@@ -154,10 +144,10 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
             }
         }
 
-        compute_base_uni_plane_aligned(base_dct->coeffs[c],
+        compute_base_uni_plane_aligned(base->dct->coeffs[c],
                                         base_Q[c], cur_Q[c],
                                         cur_bw[c], cur_bh[c],
-                                        base_dct->blocks_w[c], base_dct->blocks_h[c],
+                                        base->dct->blocks_w[c], base->dct->blocks_h[c],
                                         offset_bx, offset_by,
                                         restored_dct->coeffs[c]);
 
@@ -186,12 +176,20 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
 
     dct_coeff_destroy(delta_dct);
 
-    /* 7. 编码为 JPG */
-    ret = encode_jpeg_from_dct(output_path, restored_dct,
-                                cmp->jpeg_head, cmp->jpeg_head_len,
-                                cmp->base_path);
+    /* 7. 编码为 JPG (中间图不落盘时 output_path 为 NULL, 仅产出内存产物) */
+    if (output_path)
+        ret = encode_jpeg_from_dct(output_path, restored_dct,
+                                   cmp->jpeg_head, cmp->jpeg_head_len);
+    else
+        ret = 0;
 
-    dct_coeff_destroy(restored_dct);
+    /* 产物外传: DCT 所有权移交父层, 免去落盘后重解码 */
+    if (ret == 0 && out_dct) {
+        *out_dct = restored_dct;
+        restored_dct = NULL;
+    }
+
+    if (restored_dct) dct_coeff_destroy(restored_dct);
     return ret;
 }
 
@@ -206,10 +204,10 @@ static void dequantize_diff_signed(uint8_t *diff, size_t len)
 }
 
 static int restore_adaptive_signed_quant(const char *output_path, const cmp_data_t *cmp,
-                                          const dct_coeff_t *base_dct,
-                                          const int cur_bw[3], const int cur_bh[3])
+                                          const restore_product_t *base,
+                                          const int cur_bw[3], const int cur_bh[3],
+                                          image_t **out_img)
 {
-    (void)base_dct;
 
     pixel_diff_t diff = {NULL, NULL, NULL, 0, 0, 0};
     cur_pixel_buf_t cur_buf = {NULL, NULL, NULL, 0, 0, 0, 0};
@@ -228,8 +226,12 @@ static int restore_adaptive_signed_quant(const char *output_path, const cmp_data
     dequantize_diff_signed(diff.cr, diff.cr_len);
     DPRINTF("[restore:adaptive/sq] signed反量化完成 (Q=%d)\n", DELTA_QUANT_DIV);
 
-    /* 3. base+diff 恢复像素 + fill kept 像素 */
-    if (jpeg_decode_file_to_pixels(cmp->base_path, &base_img) != 0) goto cleanup;
+    /* 3. base Y 像素: 链上内存产物直取/反演, 免重读 base jpg 文件;
+     *    base+diff 恢复像素 + fill kept 像素 */
+    if (restore_base_y_pixels(base, &base_img) != 0) {
+        fprintf(stderr, "[restore:adaptive/sq] base 像素获取失败\n");
+        goto cleanup;
+    }
     if (init_cur_pixel_buf(cmp, cur_bw, cur_bh, &cur_buf) != 0) goto cleanup;
 
     if (apply_base_plus_diff_signed(cmp, base_img, &diff, &cur_buf) != 0) goto cleanup;
@@ -237,11 +239,31 @@ static int restore_adaptive_signed_quant(const char *output_path, const cmp_data
     if (decode_kept_jpeg(cmp, &kept) != 0) goto cleanup;
     fill_kept_pixels(cmp, &kept, &cur_buf);
 
-    /* 4. 用像素编码为 JPEG */
-    ret = encode_jpeg_pixels_with_head_replace(output_path,
-                                                cur_buf.y, cur_buf.cb, cur_buf.cr,
-                                                cur_buf.w, cur_buf.h, cur_buf.cw, cur_buf.ch,
-                                                cmp->jpeg_head, cmp->jpeg_head_len);
+    /* 4. 用像素编码为 JPEG (中间图不落盘时跳过) */
+    if (output_path) {
+        ret = encode_jpeg_pixels_with_head_replace(output_path,
+                                                    cur_buf.y, cur_buf.cb, cur_buf.cr,
+                                                    cur_buf.w, cur_buf.h, cur_buf.cw, cur_buf.ch,
+                                                    cmp->jpeg_head, cmp->jpeg_head_len);
+    } else {
+        ret = 0;
+    }
+
+    /* 产物外传: 重建像素移交父层 (拷贝整像避免 glib/libc 分配器混用;
+     * 三平面完整保留, 供父层在有损链下反演 base DCT) */
+    if (ret == 0 && out_img) {
+        image_t *im = image_create(cur_buf.w, cur_buf.h, cur_buf.cw, cur_buf.ch);
+        if (!im) {
+            ret = -1;
+        } else {
+            size_t y_sz = (size_t)cur_buf.w * cur_buf.h;
+            size_t c_sz = (size_t)cur_buf.cw * cur_buf.ch;
+            memcpy(im->data, cur_buf.y, y_sz);
+            memcpy(im->data + y_sz, cur_buf.cb, c_sz);
+            memcpy(im->data + y_sz + c_sz, cur_buf.cr, c_sz);
+            *out_img = im;
+        }
+    }
 
 cleanup:
     if (kept.dct) dct_coeff_destroy(kept.dct);
@@ -258,15 +280,16 @@ cleanup:
  * ============================================================ */
 
 int restore_by_adaptive(const char *output_path, const cmp_data_t *cmp,
-                        const dct_coeff_t *base_dct,
-                        const int cur_bw[3], const int cur_bh[3])
+                        const restore_product_t *base,
+                        const int cur_bw[3], const int cur_bh[3],
+                        dct_coeff_t **out_dct, image_t **out_img)
 {
     /* 根据 flags 判断使用哪个恢复路径 */
     if (cmp->flags & CMP_FLAG_ADAPTIVE_DCT_SUB) {
         DPRINTF("[restore:adaptive] DCT_SUB恢复路径\n");
-        return restore_adaptive_dct_sub(output_path, cmp, base_dct, cur_bw, cur_bh);
+        return restore_adaptive_dct_sub(output_path, cmp, base, cur_bw, cur_bh, out_dct);
     } else {
         DPRINTF("[restore:adaptive] SIGNED_QUANT恢复路径\n");
-        return restore_adaptive_signed_quant(output_path, cmp, base_dct, cur_bw, cur_bh);
+        return restore_adaptive_signed_quant(output_path, cmp, base, cur_bw, cur_bh, out_img);
     }
 }

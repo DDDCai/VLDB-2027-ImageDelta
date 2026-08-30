@@ -6,10 +6,11 @@
  *   1. 变换检测 (search_transform_detect, 定义于 search/search_transform.c)
  *      已在 search 阶段预计算并存于 item->trans_* (检测仅依赖双方特征
  *      字段, 输入在 search/diff 两时刻相同且只读), 本阶段直接消费。
- *   2. 路径选择:
- *        - rot=0, flip=0, 且 offset 为 8 的倍数 (DCT 块对齐)
+ *   2. 路径选择: 以 search 预判的 item->state 为准 (§7.4)
+ *        - state=LOSSLESS (rot=0, flip=0, offset 为 8 的倍数, base 非有损链)
  *            → DCT_SUB (字节级无损, 复用 diff_adaptive_dct_sub)
- *        - 否则 → SIGNED_QUANT (复用 diff_adaptive_signed_quant;
+ *        - state=LOSSY (旋转/翻转、非对齐、或 base 有损 — 宽松链降级)
+ *          → SIGNED_QUANT (复用 diff_adaptive_signed_quant;
  *          非恒等时传入局部 base_copy, 其 image 指向旋转/翻转后的 base_t)
  *   3. 好处: cur 图像保持原样, kept 子图直接用 cur 的原始 DCT
  *      (selective_encode_kept_dct), 恢复时 decode_kept_jpeg +
@@ -144,10 +145,12 @@ int diff_compass_process(pipe_item_t *item)
     DPRINTF("[diff:compass] 变换检测 (search 预判): rot=%d flip=%d offset=(%d,%d)\n",
            rot, flip, offset_x_px, offset_y_px);
 
-    /* 2. 恒等变换 → 复用 adaptive 双路径 */
+    /* 2. 恒等变换 → 复用 adaptive 双路径。路径分派以 search 预判的
+     * item->state 为准 (§7.4): LOSSLESS (恒等 + DCT 对齐 + base 非有损链)
+     * → DCT_SUB (字节级无损); LOSSY (非对齐, 或 base 有损 — 宽松链降级)
+     * → SIGNED_QUANT。state 与落盘 flags 一一对应, 链纯度可静态判定 */
     if (rot == 0 && flip == 0) {
-        int dct_aligned = (offset_x_px % 8 == 0) && (offset_y_px % 8 == 0);
-        if (dct_aligned) {
+        if (item->state == ITEM_LOSSLESS) {
             ret = diff_adaptive_dct_sub(item, base_item, offset_x_px, offset_y_px);
         } else {
             ret = diff_adaptive_signed_quant(item, base_item, offset_x_px, offset_y_px);

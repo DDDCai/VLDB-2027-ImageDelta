@@ -6,6 +6,11 @@
  *   2. 读取 base JPG, 解码得到 DCT 系数
  *   3. 解压差量, XOR 恢复 cur DCT 系数
  *   4. 用 JPEG 头 + 恢复的 DCT 系数重新编码为 JPG
+ *
+ * 输入可为目录 (递归收集全部 .cmp, 按 mtime 新→旧排序处理) 或单个
+ * .cmp 文件 (仅恢复该图, 链上 base 照常递归重建且不落盘)。链上
+ * base 以内存产物 (DCT/像素/head) 直传父层, 消除 "编码 jpg → 父层
+ * 重解码" 往返; run 内维护已恢复集合: 同一 cmp 至多完整恢复一次。
  */
 #include <stdio.h>
 #include <string.h>
@@ -33,9 +38,126 @@ static char g_restore_input_dir[MAX_PATH_LEN];
 
 static int is_cmp_file(const char *name);
 
-static int restore_single(const char *cmp_path, const char *rel_path,
-                          const char *output_dir, int depth)
+/* ============================================================
+ *  run 内已恢复集合 (rel_path 去重)
+ *  同一 cmp 可能既被目录遍历命中, 又被差量链递归恢复; 集合保证
+ *  每个 cmp 在一次 restore run 内至多完整恢复一次, 后续命中直接
+ *  复用输出目录中已重建的 jpg。恢复失败不入集合, 同 run 内后续
+ *  引用可重试。仅本 run 有效, run 结束销毁。
+ * ============================================================ */
+#define RSET_INIT_BUCKETS 1024
+
+typedef struct rset_node {
+    char *rel;
+    struct rset_node *next;
+} rset_node_t;
+
+static rset_node_t **g_rset       = NULL;
+static size_t         g_rset_bkts = 0;
+
+static unsigned long rset_hash(const char *s)
 {
+    unsigned long h = 1469598103934665603UL;  /* FNV-1a 64-bit offset */
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211UL;                 /* FNV prime */
+    }
+    return h;
+}
+
+static void rset_init(void)
+{
+    g_rset = calloc(RSET_INIT_BUCKETS, sizeof(rset_node_t *));
+    g_rset_bkts = g_rset ? RSET_INIT_BUCKETS : 0;
+    if (!g_rset)
+        fprintf(stderr, "[restore] 已恢复集合初始化失败, 去重退化关闭 (仅损失性能)\n");
+}
+
+static void rset_destroy(void)
+{
+    if (!g_rset) return;
+    for (size_t i = 0; i < g_rset_bkts; i++) {
+        rset_node_t *n = g_rset[i];
+        while (n) {
+            rset_node_t *nx = n->next;
+            free(n->rel);
+            free(n);
+            n = nx;
+        }
+    }
+    free(g_rset);
+    g_rset      = NULL;
+    g_rset_bkts = 0;
+}
+
+/* 已恢复过返回 1; 未恢复返回 0 (不插入) */
+static int rset_contains(const char *rel)
+{
+    if (!g_rset || !rel || !*rel) return 0;
+    size_t idx = rset_hash(rel) % g_rset_bkts;
+    for (rset_node_t *n = g_rset[idx]; n; n = n->next)
+        if (strcmp(n->rel, rel) == 0) return 1;
+    return 0;
+}
+
+/* 插入 rel (已存在则忽略)。分配失败仅丢失该条去重信息, 不影响正确性 */
+static void rset_add(const char *rel)
+{
+    if (!g_rset || !rel || !*rel || rset_contains(rel)) return;
+    rset_node_t *n = malloc(sizeof(*n));
+    if (!n) return;
+    n->rel = strdup(rel);
+    if (!n->rel) { free(n); return; }
+    size_t idx = rset_hash(rel) % g_rset_bkts;
+    n->next = g_rset[idx];
+    g_rset[idx] = n;
+}
+
+/* 目录模式: 链上中间 cmp 也是恢复目标, 递归恢复时照样落盘 jpg;
+ * 单文件模式: 仅请求的根图落盘, 中间图只产出内存产物 */
+static int g_write_intermediates = 1;
+
+/* 从 jpg 文件构建内存产物 (base 为原始 jpg, 或目录模式下 rset 命中的
+ * 已恢复输出 jpg)。产物含 DCT + jpeg head; 像素惰性反演 */
+static restore_product_t *product_from_jpeg_file(const char *path)
+{
+    restore_product_t *p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    if (jpeg_decode_dct_from_file(path, &p->dct) != 0) {
+        fprintf(stderr, "[restore] base DCT 解码失败: %s\n", path);
+        free(p);
+        return NULL;
+    }
+    if (jpeg_extract_head_from_file(path, &p->head, &p->head_len) != 0) {
+        fprintf(stderr, "[restore] base JPEG 头部提取失败: %s\n", path);
+        dct_coeff_destroy(p->dct);
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+
+static void product_free(restore_product_t *p)
+{
+    if (!p) return;
+    if (p->dct) dct_coeff_destroy(p->dct);
+    if (p->img) image_destroy(p->img);
+    free(p->head);
+    free(p);
+}
+
+static int restore_single_ex(const char *cmp_path, const char *rel_path,
+                             const char *output_dir, int depth,
+                             int write_jpg, restore_product_t **out_product)
+{
+    /* run 内去重: 该 cmp 已在本 run 恢复过 (排序遍历命中或链上 base)
+     * → 跳过。返回 1 与"本次新恢复"(0) 区分; 目录模式下其重建 jpg
+     * 必已落盘, 父层可从输出 jpg 走文件回退通道构建 base 产物 */
+    if (rset_contains(rel_path)) {
+        DPRINTF("[restore] 本 run 已恢复, 跳过: %s\n", cmp_path);
+        return 1;
+    }
+
     /* 解析 cmp 文件。
      * 零初始化保证 cmp_parse 早期失败(如文件过大/内存不足, 尚未 memset cmp)时,
      * 下面失败分支调用 cmp_data_free 也不会误 free 野指针。 */
@@ -58,11 +180,11 @@ static int restore_single(const char *cmp_path, const char *rel_path,
         return -1;
     }
 
-    /* base 加载: base_path 指 jpg → 直接解码; 指 cmp (base 已被压缩,
-     * 见 pipe_write.c 的 rewrite_base_path_to_cmp) → 先递归恢复 base,
-     * 用其重建 jpg 作为 base。无试探: 按指针语义确定, 失败即报错。 */
-    char base_load_path[MAX_PATH_LEN * 2];
-    const char *use_base = cmp.base_path;
+    /* base 加载: base_path 指 jpg → 文件构建产物; 指 cmp (base 已被压缩,
+     * 见 pipe_write.c 的 rewrite_base_path_to_cmp) → 递归恢复取内存产物,
+     * 全程不经 "落盘 jpg → 父层重解码" 往返。无试探: 按指针语义确定,
+     * 失败即报错。 */
+    restore_product_t *base_prod = NULL;
     if (is_cmp_file(cmp.base_path)) {
         if (depth >= MAX_RESTORE_DEPTH) {
             fprintf(stderr, "[restore] 链深超限 (%d), 疑似引用环: %s\n",
@@ -83,40 +205,56 @@ static int restore_single(const char *cmp_path, const char *rel_path,
             snprintf(base_rel, sizeof(base_rel), "%s", p);
         }
 
-        if (restore_single(cmp.base_path, base_rel, output_dir, depth + 1) != 0) {
+        int r = restore_single_ex(cmp.base_path, base_rel, output_dir, depth + 1,
+                                  g_write_intermediates, &base_prod);
+        if (r < 0) {
             fprintf(stderr, "[restore] base 恢复失败 (差量链): %s\n", cmp.base_path);
             cmp_data_free(&cmp);
             return -1;
         }
 
-        /* base 的重建 jpg: 输出目录下同 rel (扩展名 .cmp → .jpg) */
-        char base_rel_jpg[MAX_PATH_LEN];
-        {
-            size_t rlen = strlen(base_rel);
-            const char *dot = strrchr(base_rel, '.');
-            if (dot && strcasecmp(dot, ".cmp") == 0)
-                rlen = (size_t)(dot - base_rel);
-            if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
-            memcpy(base_rel_jpg, base_rel, rlen);
-            memcpy(base_rel_jpg + rlen, ".jpg", 5);
+        if (!base_prod) {
+            /* rset 命中被跳过 → 其重建 jpg 已在输出目录, 走文件通道 */
+            char base_rel_jpg[MAX_PATH_LEN];
+            {
+                size_t rlen = strlen(base_rel);
+                const char *dot = strrchr(base_rel, '.');
+                if (dot && strcasecmp(dot, ".cmp") == 0)
+                    rlen = (size_t)(dot - base_rel);
+                if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+                memcpy(base_rel_jpg, base_rel, rlen);
+                memcpy(base_rel_jpg + rlen, ".jpg", 5);
+            }
+            char base_load_path[MAX_PATH_LEN * 2];
+            snprintf(base_load_path, sizeof(base_load_path),
+                     "%s/%s", output_dir, base_rel_jpg);
+            base_prod = product_from_jpeg_file(base_load_path);
+            if (!base_prod) {
+                cmp_data_free(&cmp);
+                return -1;
+            }
         }
-        snprintf(base_load_path, sizeof(base_load_path),
-                 "%s/%s", output_dir, base_rel_jpg);
-        use_base = base_load_path;
-
-        /* 写回: 下游 restore_by_xxx 从 cmp.base_path 读取 base 的 JPEG 头 /
-         * 像素 (restore_adaptive/restore_compass), 必须指向解析后的
-         * 实际可读路径 (原 jpg 或链上重建 jpg) */
-        snprintf(cmp.base_path, sizeof(cmp.base_path), "%.*s",
-                 (int)sizeof(cmp.base_path) - 1, use_base);
+    } else {
+        base_prod = product_from_jpeg_file(cmp.base_path);
+        if (!base_prod) {
+            cmp_data_free(&cmp);
+            return -1;
+        }
     }
 
-    /* 解码 base 的 DCT 系数 */
-    dct_coeff_t *base_dct = NULL;
-    if (jpeg_decode_dct_from_file(use_base, &base_dct) != 0) {
-        fprintf(stderr, "[restore] base DCT 解码失败: %s\n", use_base);
-        cmp_data_free(&cmp);
-        return -1;
+    /* 有损 (SQ/旋转) base 产物无 DCT: 由重建像素 FDCT+量化反演。
+     * diff 端 state 驱动分派修复后, DCT_SUB 节点的 base 恒为无损链,
+     * 此分支仅对旧版 cmp 文件 (宽松链时期 DCT_SUB 挂有损 base) 兜底;
+     * 反演系数与旧流程 "编码 jpg → 解码 DCT" 逐位一致 */
+    if (!base_prod->dct) {
+        DPRINTF("[restore] base 产物缺 DCT, 像素反演 (旧版 cmp 兜底): %s\n",
+                cmp.base_path);
+        if (product_derive_dct(base_prod) != 0) {
+            fprintf(stderr, "[restore] base DCT 反演失败: %s\n", cmp.base_path);
+            product_free(base_prod);
+            cmp_data_free(&cmp);
+            return -1;
+        }
     }
 
     /* 使用 cmp 中存储的 cur 块结构 */
@@ -125,28 +263,29 @@ static int restore_single(const char *cmp_path, const char *rel_path,
         cur_bw[c] = cmp.cur_blocks_w[c];
         cur_bh[c] = cmp.cur_blocks_h[c];
         if (cur_bw[c] <= 0 || cur_bh[c] <= 0) {
-            cur_bw[c] = base_dct->blocks_w[c];
-            cur_bh[c] = base_dct->blocks_h[c];
+            cur_bw[c] = base_prod->dct->blocks_w[c];
+            cur_bh[c] = base_prod->dct->blocks_h[c];
         }
     }
 
-    /* 输出路径: 保留子目录结构, 扩展名 .cmp → .jpg */
-    char rel_jpg[MAX_PATH_LEN];
-    {
-        size_t rlen = strlen(rel_path);
-        const char *dot = strrchr(rel_path, '.');
-        if (dot && strcasecmp(dot, ".cmp") == 0)
-            rlen = (size_t)(dot - rel_path);
-        if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
-        memcpy(rel_jpg, rel_path, rlen);
-        memcpy(rel_jpg + rlen, ".jpg", 5);  /* 含 '\0' */
-    }
+    /* 输出路径: 仅落盘节点 (write_jpg) 需要; 中间图不落盘时方法收到
+     * NULL 路径, 跳过编码只产出内存产物 */
+    char output_path[MAX_PATH_LEN * 2] = "";
+    if (write_jpg) {
+        /* 保留子目录结构, 扩展名 .cmp → .jpg */
+        char rel_jpg[MAX_PATH_LEN];
+        {
+            size_t rlen = strlen(rel_path);
+            const char *dot = strrchr(rel_path, '.');
+            if (dot && strcasecmp(dot, ".cmp") == 0)
+                rlen = (size_t)(dot - rel_path);
+            if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+            memcpy(rel_jpg, rel_path, rlen);
+            memcpy(rel_jpg + rlen, ".jpg", 5);  /* 含 '\0' */
+        }
+        snprintf(output_path, sizeof(output_path), "%s/%s", output_dir, rel_jpg);
 
-    char output_path[MAX_PATH_LEN * 2];
-    snprintf(output_path, sizeof(output_path), "%s/%s", output_dir, rel_jpg);
-
-    /* 创建输出文件的父目录 (output_path 可能含子目录结构) */
-    {
+        /* 创建输出文件的父目录 (output_path 可能含子目录结构) */
         char dir[MAX_PATH_LEN * 2];
         snprintf(dir, sizeof(dir), "%s", output_path);
         char *slash = strrchr(dir, '/');
@@ -157,16 +296,50 @@ static int restore_single(const char *cmp_path, const char *rel_path,
     }
 
     int ret = -1;
+    dct_coeff_t *out_dct = NULL;
+    image_t  *out_img = NULL;
+    const char *enc_path = write_jpg ? output_path : NULL;
 
     /* 根据差量方法调用相应的恢复函数 */
     if (cmp.diff_method == METHOD_IMDEDUP) {
-        ret = restore_by_imdedup(output_path, &cmp, base_dct, cur_bw, cur_bh);
+        ret = restore_by_imdedup(enc_path, &cmp, base_prod, cur_bw, cur_bh, &out_dct);
     } else if (cmp.diff_method == METHOD_COMPASS) {
-        ret = restore_by_compass(output_path, &cmp, base_dct, cur_bw, cur_bh);
+        ret = restore_by_compass(enc_path, &cmp, base_prod, cur_bw, cur_bh,
+                                 &out_dct, &out_img);
     }
 
-    /* 清理公共资源 */
-    dct_coeff_destroy(base_dct);
+    product_free(base_prod);
+
+    /* 恢复成功 → 记入已恢复集合 (失败不记, 同 run 后续引用可重试) */
+    if (ret == 0) {
+        rset_add(rel_path);
+
+        /* 包装内存产物交付父层 (out_product 为 NULL 时无人消费, 直接释放) */
+        if (out_product) {
+            restore_product_t *p = calloc(1, sizeof(*p));
+            if (!p) {
+                ret = -1;
+            } else {
+                p->dct = out_dct; out_dct = NULL;
+                p->img = out_img; out_img = NULL;
+                p->head_len = cmp.jpeg_head_len;
+                if (cmp.jpeg_head && cmp.jpeg_head_len > 0) {
+                    p->head = malloc(cmp.jpeg_head_len);
+                    if (p->head) {
+                        memcpy(p->head, cmp.jpeg_head, cmp.jpeg_head_len);
+                    } else {
+                        p->head_len = 0;
+                    }
+                }
+                *out_product = p;
+            }
+        }
+    }
+
+    /* 无人接管的重建产物直接释放 */
+    if (out_dct) dct_coeff_destroy(out_dct);
+    if (out_img) image_destroy(out_img);
+
     cmp_data_free(&cmp);
     return ret;
 }
@@ -245,74 +418,209 @@ static void rdir_cleanup(void)
     g_rstack_cap = 0;
 }
 
+/* ---- 目录模式收集: 全树 .cmp 条目 (先收集, 后按 mtime 新→旧排序处理) ---- */
+typedef struct cmp_entry {
+    char   *path;    /* 绝对路径 */
+    char   *rel;     /* 相对输入根 */
+    time_t  m_sec;   /* mtime 秒 */
+    long    m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的链序节点 */
+} cmp_entry_t;
+
+static cmp_entry_t *g_ents     = NULL;
+static size_t       g_ents_len = 0;
+static size_t       g_ents_cap = 0;
+
+static int ents_add(const char *full_path, const char *rel, const struct stat *st)
+{
+    if (g_ents_len == g_ents_cap) {
+        size_t ncap = g_ents_cap ? g_ents_cap * 2 : 4096;
+        cmp_entry_t *ne = realloc(g_ents, ncap * sizeof(cmp_entry_t));
+        if (!ne) return -1;
+        g_ents = ne;
+        g_ents_cap = ncap;
+    }
+    cmp_entry_t *e = &g_ents[g_ents_len];
+    e->path = strdup(full_path);
+    e->rel  = strdup(rel);
+    if (!e->path || !e->rel) { free(e->path); free(e->rel); return -1; }
+    e->m_sec  = st->st_mtim.tv_sec;
+    e->m_nsec = st->st_mtim.tv_nsec;
+    g_ents_len++;
+    return 0;
+}
+
+static void ents_free(void)
+{
+    for (size_t i = 0; i < g_ents_len; i++) {
+        free(g_ents[i].path);
+        free(g_ents[i].rel);
+    }
+    free(g_ents);
+    g_ents      = NULL;
+    g_ents_len  = 0;
+    g_ents_cap  = 0;
+}
+
+/* 排序键: mtime 新→旧 (压缩端 write FIFO 保证 base 先于引用者落盘,
+ * 故新→旧 ≈ 链层深→浅, 高层 cmp 先处理); 同刻按 rel 字典序保持确定 */
+static int ents_time_desc(const void *a, const void *b)
+{
+    const cmp_entry_t *ea = a, *eb = b;
+    if (ea->m_sec != eb->m_sec) return ea->m_sec > eb->m_sec ? -1 : 1;
+    if (ea->m_nsec != eb->m_nsec) return ea->m_nsec > eb->m_nsec ? -1 : 1;
+    return strcmp(ea->rel, eb->rel);
+}
+
+/* 顶层条目统一入口: 恢复 + 计数 (r<0 失败, 0 新恢复, 1 本 run 已恢复跳过) */
+static void restore_run_one(const char *full_path, const char *rel,
+                            const char *output_dir,
+                            int *count, int *skipped, int *errors)
+{
+    restore_product_t *prod = NULL;   /* 顶层产物无人消费, 立即释放 */
+    int r = restore_single_ex(full_path, rel, output_dir, 0, 1, &prod);
+    product_free(prod);
+    if (r < 0) {
+        fprintf(stderr, "[restore] 恢复失败: %s\n", full_path);
+        (*errors)++;
+    } else if (r == 0) {
+        (*count)++;
+    } else {
+        (*skipped)++;
+    }
+}
+
 int restore_run(const char *input_dir, const char *output_dir)
 {
-    DPRINTF("[restore] 恢复模式启动, 输入: %s, 输出: %s\n", input_dir, output_dir);
-    snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), "%s", input_dir);
-
-    /* 初始化目录栈并打开根目录 */
-    g_rstack_top = -1;
-    g_rstack_cap = RSTACK_INIT_CAP;
-    g_rstack = malloc((size_t)g_rstack_cap * sizeof(char *));
-    if (!g_rstack) {
-        fprintf(stderr, "[restore] 目录栈初始化失败\n");
-        return -1;
-    }
-    rdir_push(input_dir);
-    if (rdir_open_next() != 0) {
-        fprintf(stderr, "[restore] 无法打开输入目录: %s\n", input_dir);
-        rdir_cleanup();
+    struct stat st;
+    if (stat(input_dir, &st) != 0) {
+        fprintf(stderr, "[restore] 输入路径不可访问: %s\n", input_dir);
         return -1;
     }
 
-    int count = 0, errors = 0;
-    struct dirent *entry;
+    /* run 内已恢复集合: 顶层条目与链上 base 共用, 每个 cmp 至多完整恢复一次 */
+    rset_init();
 
-    for (;;) {
-        while ((entry = readdir(g_rdir)) != NULL) {
-            if (strcmp(entry->d_name, ".") == 0 ||
-                strcmp(entry->d_name, "..") == 0)
-                continue;
+    int count = 0, skipped = 0, errors = 0;
 
-            char full_path[MAX_PATH_LEN * 2];
-            snprintf(full_path, sizeof(full_path), "%s/%s", g_rcur_dir, entry->d_name);
-
-            struct stat st;
-            if (stat(full_path, &st) != 0)
-                continue;
-
-            if (S_ISDIR(st.st_mode)) {
-                rdir_push(full_path);
-                continue;
-            }
-
-            if (!S_ISREG(st.st_mode) || !is_cmp_file(entry->d_name))
-                continue;
-
-            /* 计算相对 input_dir 的路径 (保留子目录结构, 供输出路径使用) */
-            const char *rel = full_path;
-            size_t input_len = strlen(input_dir);
-            if (strncmp(rel, input_dir, input_len) == 0) {
-                rel += input_len;
-                while (*rel == '/') rel++;
-            }
-
-            DPRINTF("[restore] 处理: %s\n", full_path);
-
-            if (restore_single(full_path, rel, output_dir, 0) != 0) {
-                fprintf(stderr, "[restore] 恢复失败: %s\n", full_path);
-                errors++;
-            } else {
-                count++;
-            }
+    if (S_ISREG(st.st_mode)) {
+        /* ---- 单文件模式: 输入为一张 .cmp ---- */
+        if (!is_cmp_file(input_dir)) {
+            fprintf(stderr, "[restore] 单文件输入必须是 .cmp: %s\n", input_dir);
+            rset_destroy();
+            return -1;
         }
 
-        if (rdir_open_next() != 0)
-            break;
+        /* 输入根 = 文件所在目录: 递归恢复 base 时, base_path (绝对路径)
+         * 以此为前缀剥离得 base 的 rel (base 与本 cmp 同目录时精确;
+         * 前缀失配时回退为绝对路径, 与目录模式同款回退行为一致) */
+        char dirbuf[MAX_PATH_LEN * 2];
+        snprintf(dirbuf, sizeof(dirbuf), "%s", input_dir);
+        char *slash = strrchr(dirbuf, '/');
+        const char *rel;
+        if (slash) {
+            rel = slash + 1;
+            *slash = '\0';
+            /* dirbuf = 文件所在目录 (裸 "/xxx.cmp" → 根目录) */
+            snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), "%.*s",
+                     (int)sizeof(g_restore_input_dir) - 1,
+                     dirbuf[0] ? dirbuf : "/");
+        } else {
+            rel = input_dir;
+            snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), ".");
+        }
+
+        g_write_intermediates = 0;   /* 链上中间图不落盘, 仅产出内存产物 */
+        DPRINTF("[restore] 恢复模式启动 (单文件), 输入: %s, 输出: %s\n",
+                input_dir, output_dir);
+        restore_run_one(input_dir, rel, output_dir, &count, &skipped, &errors);
+    } else if (S_ISDIR(st.st_mode)) {
+        /* ---- 目录模式: 全树收集 .cmp → 按 mtime 新→旧排序 → 依次恢复 ----
+         * 最深的差量链最先整链重建, 链上其余 cmp 顶层命中已恢复集合跳过;
+         * 顺带消除 readdir 顺序不确定性, 中途中断时最新的图最先恢复可用 */
+        g_write_intermediates = 1;   /* 中间 cmp 同为恢复目标, 递归时照常落盘 */
+        DPRINTF("[restore] 恢复模式启动, 输入: %s, 输出: %s\n", input_dir, output_dir);
+        snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), "%s", input_dir);
+
+        /* 初始化目录栈并打开根目录 */
+        g_rstack_top = -1;
+        g_rstack_cap = RSTACK_INIT_CAP;
+        g_rstack = malloc((size_t)g_rstack_cap * sizeof(char *));
+        if (!g_rstack) {
+            fprintf(stderr, "[restore] 目录栈初始化失败\n");
+            rset_destroy();
+            return -1;
+        }
+        rdir_push(input_dir);
+        if (rdir_open_next() != 0) {
+            fprintf(stderr, "[restore] 无法打开输入目录: %s\n", input_dir);
+            rdir_cleanup();
+            rset_destroy();
+            return -1;
+        }
+
+        /* 收集阶段: 递归遍历全树, 记录每个 .cmp 的路径与 mtime */
+        struct dirent *entry;
+
+        for (;;) {
+            while ((entry = readdir(g_rdir)) != NULL) {
+                if (strcmp(entry->d_name, ".") == 0 ||
+                    strcmp(entry->d_name, "..") == 0)
+                    continue;
+
+                char full_path[MAX_PATH_LEN * 2];
+                snprintf(full_path, sizeof(full_path), "%s/%s", g_rcur_dir, entry->d_name);
+
+                struct stat ent_st;
+                if (stat(full_path, &ent_st) != 0)
+                    continue;
+
+                if (S_ISDIR(ent_st.st_mode)) {
+                    rdir_push(full_path);
+                    continue;
+                }
+
+                if (!S_ISREG(ent_st.st_mode) || !is_cmp_file(entry->d_name))
+                    continue;
+
+                /* 计算相对 input_dir 的路径 (保留子目录结构, 供输出路径使用) */
+                const char *rel = full_path;
+                size_t input_len = strlen(input_dir);
+                if (strncmp(rel, input_dir, input_len) == 0) {
+                    rel += input_len;
+                    while (*rel == '/') rel++;
+                }
+
+                if (ents_add(full_path, rel, &ent_st) != 0)
+                    fprintf(stderr, "[restore] 条目记录失败, 跳过: %s\n", full_path);
+            }
+
+            if (rdir_open_next() != 0)
+                break;
+        }
+
+        rdir_cleanup();
+
+        /* 排序: mtime 新→旧, 同刻按 rel 字典序保持确定 */
+        qsort(g_ents, g_ents_len, sizeof(cmp_entry_t), ents_time_desc);
+        DPRINTF("[restore] 收集完成: %zu 个 cmp, 按 mtime 新→旧处理\n", g_ents_len);
+
+        /* 恢复阶段 */
+        for (size_t i = 0; i < g_ents_len; i++) {
+            DPRINTF("[restore] 处理: %s\n", g_ents[i].path);
+            restore_run_one(g_ents[i].path, g_ents[i].rel, output_dir,
+                            &count, &skipped, &errors);
+        }
+
+        ents_free();
+    } else {
+        fprintf(stderr, "[restore] 输入既非文件也非目录: %s\n", input_dir);
+        rset_destroy();
+        return -1;
     }
 
-    rdir_cleanup();
+    rset_destroy();
 
-    DPRINTF("[restore] 恢复完成: %d 成功, %d 失败\n", count, errors);
+    DPRINTF("[restore] 恢复完成: %d 恢复, %d 跳过(本 run 已恢复), %d 失败\n",
+            count, skipped, errors);
     return errors > 0 ? -1 : 0;
 }

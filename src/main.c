@@ -10,7 +10,7 @@ static void print_usage(const char *prog)
 {
     const method_desc_t *m = method_get_current();
     fprintf(stderr, "用法: %s -c <input_dir> <output_dir>   压缩模式\n", prog);
-    fprintf(stderr, "      %s -r <input_dir> <output_dir>   恢复模式\n", prog);
+    fprintf(stderr, "      %s -r <input_dir|file.cmp> <output_dir>   恢复模式 (输入可为目录或单个 cmp)\n", prog);
     fprintf(stderr, "\n当前方法: %s (ID=%d) - %s\n",
             m->name, m->method_id, m->description);
 }

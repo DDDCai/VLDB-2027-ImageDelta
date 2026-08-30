@@ -530,13 +530,63 @@ void restore_dct_xor(const dct_coeff_t *base, const int16_t *diff,
  *  JPEG 编码 (从 DCT 系数写回 JPG)
  * ============================================================ */
 
+/* ============================================================
+ *  差量链内存产物辅助
+ * ============================================================ */
+
+int restore_base_y_pixels(const restore_product_t *base, image_t **img_out)
+{
+    if (!base || !img_out) return -1;
+
+    /* 1. 产物自带像素 (SQ/旋转路径节点) → 拷贝 Y 平面 */
+    if (base->img) {
+        image_t *im = image_create_y(base->img->width, base->img->height,
+                                     base->img->chroma_width, base->img->chroma_height);
+        if (!im) return -1;
+        memcpy(im->data, base->img->data, (size_t)im->width * im->height);
+        *img_out = im;
+        return 0;
+    }
+
+    /* 2. 由产物 DCT + head 反演 (DCT 路径节点 / 文件产物)。
+     *    与压缩端像素管道同源 (jpeg_decode_pixels_from_dct_coeffs),
+     *    和 diff 阶段看到的 base 像素逐位一致 */
+    if (!base->dct || !base->head || base->head_len == 0) return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, base->head, base->head_len);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+    int ret = jpeg_decode_pixels_from_dct_coeffs(&cinfo, base->dct, img_out);
+    jpeg_destroy_decompress(&cinfo);
+    return ret;
+}
+
+int product_derive_dct(restore_product_t *p)
+{
+    if (!p || p->dct || !p->img) return -1;
+    if (p->img->y_only) return -1;   /* 需要三平面 (色度 DCT 也要反演) */
+
+    size_t y_sz = (size_t)p->img->width * p->img->height;
+    size_t c_sz = (size_t)p->img->chroma_width * p->img->chroma_height;
+    const uint8_t *cb = p->img->data + y_sz;
+    const uint8_t *cr = cb + c_sz;
+
+    return jpeg_encode_pixels_to_dct_direct(p->img->data, cb, cr,
+                                            p->img->width, p->img->height,
+                                            p->img->chroma_width, p->img->chroma_height,
+                                            p->head, p->head_len, &p->dct);
+}
+
 int encode_jpeg_from_dct(const char *output_path,
                          const dct_coeff_t *dct,
-                         const uint8_t *jpeg_head, size_t jpeg_head_len,
-                         const char *base_path)
+                         const uint8_t *jpeg_head, size_t jpeg_head_len)
 {
-    (void)base_path;
-
     if (!jpeg_head || jpeg_head_len == 0) {
         fprintf(stderr, "[restore] 无 cur JPEG 头部, 无法编码\n");
         return -1;

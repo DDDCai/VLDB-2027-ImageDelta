@@ -4,12 +4,12 @@
  * METHOD_ADAPTIVE 作为独立方法已删除; 本文件的 DCT_SUB / SIGNED_QUANT
  * 双路径现供 METHOD_COMPASS 使用 (入口见 diff_compass.c):
  *
- *   1. DCT 块对齐 (offset_x % 8 == 0 && offset_y % 8 == 0):
+ *   1. state=LOSSLESS (search 预判: 恒等变换 + DCT 块对齐 + base 非有损链):
  *      使用改进版 DCT_SUB: 按 feature 坐标对齐, 重叠区域 requant 后算差量,
  *      非重叠区域保留 cur 原始 DCT, 拼成完整 DCT 图。
  *      优势: 字节级精确无损压缩和恢复。
  *
- *   2. DCT 块不对齐或旋转/翻转:
+ *   2. state=LOSSY (旋转/翻转、DCT 块不对齐、或 base 有损 — 宽松链降级):
  *      退化到像素域带符号有损量化差量 (SIGNED_QUANT)。
  *
  * 通过 diff.flags 的 CMP_FLAG_ADAPTIVE_DCT_SUB 位区分两种路径。
@@ -503,17 +503,17 @@ int diff_adaptive_process(pipe_item_t *item)
         return 0;
     }
 
-    /* 判断 DCT 块是否对齐 */
-    int dct_aligned = (offset_x_px % 8 == 0) && (offset_y_px % 8 == 0);
+    /* 路径分派以 search 预判的 item->state 为准 (§7.4):
+     * LOSSLESS (恒等 + DCT 对齐 + base 非有损链) → DCT_SUB (字节级无损);
+     * LOSSY (非对齐, 或 base 有损 — 宽松链降级) → SIGNED_QUANT */
+    DPRINTF("[diff:adaptive] offset=(%d,%d), state=%d\n",
+           offset_x_px, offset_y_px, item->state);
 
-    DPRINTF("[diff:adaptive] offset=(%d,%d), DCT块%s对齐\n",
-           offset_x_px, offset_y_px, dct_aligned ? "" : "不");
-
-    if (dct_aligned) {
-        /* 路径1: DCT 块对齐 → 使用 DCT_SUB (字节级精确无损) */
+    if (item->state == ITEM_LOSSLESS) {
+        /* 路径1: 无损链 → DCT_SUB (字节级精确无损) */
         ret = diff_adaptive_dct_sub(item, base_item, offset_x_px, offset_y_px);
     } else {
-        /* 路径2: DCT 块不对齐 → 退化到 DELTA_SIGNED_QUANT */
+        /* 路径2: 有损链 → 退化到 DELTA_SIGNED_QUANT */
         ret = diff_adaptive_signed_quant(item, base_item, offset_x_px, offset_y_px);
     }
 

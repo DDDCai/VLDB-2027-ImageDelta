@@ -98,7 +98,7 @@ flowchart TD
 - 取**众数**（出现次数最多的 (ox,oy) 对）作为最终偏移。**票数 < 2 时偏移不可靠 → `diff_skip_as_base`：不做差量压缩，按 base 保留**（compress 因 y_diff 为空跳过，write 按 base 统计）。
 
 ### 2.2 路径选择
-`dct_aligned = (offset_x_px % 8 == 0) && (offset_y_px % 8 == 0)`——8 是 DCT 块边长，对齐意味着 base 的 DCT 块边界与 cur 完全重合。
+以 **search 预判的 `item->state`** 为准（判定在 search 闭合，见 §7.4）：`ITEM_LOSSLESS`（恒等变换 + DCT 对齐 + base 非有损链）→ 路径 A（DCT_SUB，字节级无损）；`ITEM_LOSSY`（旋转/翻转、DCT 不对齐、或 base 有损——宽松链降级）→ 路径 B（SIGNED_QUANT）。8 是 DCT 块边长，对齐意味着 base 的 DCT 块边界与 cur 完全重合。state 与落盘 `diff.flags` 严格一一对应（LOSSLESS ⟺ ADAPTIVE_DCT_SUB），恢复端可静态判定链纯度。
 
 ---
 
@@ -174,16 +174,18 @@ flowchart TD
 
 `restore_single` 按指针语义确定 base 来源，**无试探**（失败即报错）：
 
-- `base_path` 指向 jpg → 直接解码 DCT；
-- 指向 cmp（base 已被压缩，write 阶段改写，见 §7.5）→ 先**递归恢复**该 cmp（深度上限 `MAX_RESTORE_DEPTH=64` 防引用环），以输出目录下同 rel 的重建 jpg 作为 base；
-- 解析出的实际可读路径**写回 `cmp.base_path`**——下游 `restore_by_adaptive` / `restore_by_compass` 读取 base 的 JPEG 头/像素时零改动兼容。
+- `base_path` 指向 jpg → 从文件构建 base 产物（DCT + jpeg head，像素惰性反演）；
+- 指向 cmp（base 已被压缩，write 阶段改写，见 §7.5）→ 先**递归恢复**该 cmp（深度上限 `MAX_RESTORE_DEPTH=64` 防引用环），base 以**内存产物**直传父层（`restore_product_t`：重建 DCT / 重建 Y 像素 / jpeg head 副本）——全程不经 "编码 jpg → 父层重解码" 往返：DCT_SUB 的 base 量化表取自产物 head，SQ/旋转的 base 像素取自产物像素或由产物 DCT 经 `jpeg_decode_pixels_from_dct_coeffs` 反演（与压缩端像素管道同源逐位一致）；仅 rset 命中被跳过时走文件回退通道（目录模式下该重建 jpg 必已落盘）；diff 端 state 驱动分派修复后，DCT_SUB 节点的 base 恒为无损链、产物必带 DCT，`product_derive_dct` 反演仅对旧版 cmp 文件兜底；
+- **落盘策略**：目录模式每个 cmp 都是恢复目标，递归与顶层均落盘重建 jpg；单文件模式仅请求的根图落盘，链上中间图只产出内存产物。
+- **run 内去重（已恢复集合）**：restore 维护本次运行的已恢复集合（内存哈希，rel_path 为键）——同一 cmp 无论被目录遍历命中还是被差量链递归恢复，至多完整恢复一次，后续命中直接复用输出目录中已重建的 jpg（链式去重 + 顶层去重共用同一集合）。恢复失败不入集合，同 run 内后续引用可重试。
+- **输入形态**：`-r` 的输入可为目录（递归收集全部 .cmp，按 mtime **新→旧**排序处理）或**单个 .cmp 文件**（仅恢复该图，链上 base 照常递归重建；输入根取该文件所在目录，base_path 前缀剥离沿用同一逻辑，失配时回退为绝对路径）。排序依据：压缩端 write FIFO 保证 base 先于引用者落盘，故 mtime 新→旧 ≈ 链层深→浅，最深的差量链最先整链重建（纳秒级 `st_mtim` 区分同秒落盘节点，同刻按 rel 字典序兜底；mtime 为启发式——不保留时间戳的拷贝/解包会退化为字典序，仅影响处理顺序，配合去重集合不改变正确性与总工作量）。
 
 ### 4.1 方法分派
 
 `restore_by_adaptive` 按同一 flag 选路：
 
-- **DCT_SUB 恢复**：JPEG 解码 y_comp → delta_dct；对 base 系数做 `base_uni`（反量化→cur_Q 重量化，非重叠区填 0，即 diff 的逆）；`cur = delta + base_uni`；色度沿用 diff 阶段"保留原值"对应逻辑（尺寸/偏移不满足时 delta 即完整 cur）；最后 `encode_jpeg_from_dct`（用 cur 的 jpeg_head）。
-- **SIGNED_QUANT 恢复**：zstd+RLE 解压（仅 Y）→ `diff = (int8_t)diff × DELTA_QUANT_DIV` 反量化 → `apply_base_plus_diff_signed`：仅做 **Y** 的 base+diff 加法（色度加法已删除）→ 解码 kept_jpeg：Y 按 Y 位图填回 kept 子图，**色度位图全 1 → 整个色度平面从 cur 原生 DCT 填回（原样保存）** → 用 cur jpeg_head 编码。compass 旋转场景的 `compass_transform_base` 也只变换 Y（base_t 为 y_only 图像）。
+- **DCT_SUB 恢复**：JPEG 解码 y_comp → delta_dct；对 base 系数做 `base_uni`（反量化→cur_Q 重量化，非重叠区填 0，即 diff 的逆）；`cur = delta + base_uni`；色度沿用 diff 阶段"保留原值"对应逻辑（尺寸/偏移不满足时 delta 即完整 cur）；最后 `encode_jpeg_from_dct`（用 cur 的 jpeg_head；仅落盘节点执行，重建 DCT 始终外传父层，base 量化表取自产物 head）。
+- **SIGNED_QUANT 恢复**：zstd+RLE 解压（仅 Y）→ `diff = (int8_t)diff × DELTA_QUANT_DIV` 反量化 → `apply_base_plus_diff_signed`：仅做 **Y** 的 base+diff 加法（色度加法已删除）→ 解码 kept_jpeg：Y 按 Y 位图填回 kept 子图，**色度位图全 1 → 整个色度平面从 cur 原生 DCT 填回（原样保存）** → 用 cur jpeg_head 编码。base Y 像素取自内存产物像素或由产物 DCT 反演，不再读 base jpg 文件。compass 旋转场景的 `compass_transform_base` 也只变换 Y（base_t 为 y_only 图像）。
 
 ---
 
@@ -264,9 +266,9 @@ typedef enum {
 } item_state_t;
 ```
 
-- **预判（search）**：未匹配/黑名单/变换检测 votes<2 → 未压缩；恒等变换且 DCT 对齐且 base 非有损链 → 无损；否则降级 SIGNED_QUANT → 有损。
+- **预判（search）**：未匹配/黑名单/变换检测 votes<2 → 未压缩；恒等变换且 DCT 对齐且 base 非有损链 → 无损；否则降级 SIGNED_QUANT → 有损。**diff 阶段按预判 state 分派路径**（LOSSLESS → DCT_SUB，LOSSY → SIGNED_QUANT），state 与落盘 flags 严格一一对应。
 - **权威化（write）**：反压缩放弃或无差量 → 强制未压缩。预判偏差方向单一（只会"更无损"：diff 内部失败、反压缩都退回原图），无损链纯度不被破坏——因此 search 预判可直接用于链判定，write 权威值仅用于统计。
-- **与链纯度的对应**：宽松策略下 `state != ITEM_LOSSY ⟺ 该图处于纯无损链`（恢复可承诺字节级一致）。将来"DCT_SUB 只以无损为 base"的判定即 `base->state != ITEM_LOSSY`；无损候选挂有损 base 不拒绝匹配，降级 SIGNED_QUANT 记有损（宽松）。"换次优无损 base"为后续增量方向，暂不做。
+- **与链纯度的对应**：宽松策略下 `state != ITEM_LOSSY ⟺ 该图处于纯无损链`（恢复可承诺字节级一致）。"DCT_SUB 只以无损为 base"已由 state 驱动的 diff 分派实现（判定即 `base->state != ITEM_LOSSY`；无损候选挂有损 base 不拒绝匹配，降级 SIGNED_QUANT 记有损）。"换次优无损 base"为后续增量方向，暂不做。
 - **统计口径**：write 权威三桶——未压缩 = `base_images`（与 fallback 统计不矛盾），另计 `lossless_images / lossy_images`（正常落盘时计数）。
 - **reload 恢复**：`g_feat_records` 存 search 预判态，reload 重新入库时恢复——预判与实际的偏差只会是"更无损"，链判定不受影响。
 
