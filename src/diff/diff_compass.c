@@ -42,7 +42,7 @@ extern int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
 /**
  * compass_transform_point - 像素点 (x,y) 在 w×h 图像中的旋转/翻转
  * rot: 0/1/2/3 = 顺时针 0°/90°/180°/270°
- * flip: 0=无, 1=水平翻转, 2=垂直翻转
+ * flip: 0=无, 1=水平翻转 (垂直翻转 = 顺时针 180° + 水平翻转, 不单独枚举)
  * 输出变换后坐标 (nx,ny) 及变换后图像尺寸 (nw,nh)。
  */
 static void compass_transform_point(int x, int y, int w, int h,
@@ -66,9 +66,6 @@ static void compass_transform_point(int x, int y, int w, int h,
     switch (flip) {
         case 1: /* 水平翻转 (左右镜像) */
             tx = tw - 1 - tx;
-            break;
-        case 2: /* 垂直翻转 (上下镜像) */
-            ty = th - 1 - ty;
             break;
         default:
             break;

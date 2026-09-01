@@ -51,9 +51,9 @@ static void compass_forward_point(int x, int y, int w, int h,
         default:
             break;
     }
+    /* flip: 0=无, 1=水平翻转 (垂直翻转 = rot=2 + flip=1, 不单独枚举) */
     switch (flip) {
         case 1: tx = tw - 1 - tx; break;
-        case 2: ty = th - 1 - ty; break;
         default: break;
     }
     *nx = tx; *ny = ty; *nw = tw; *nh = th;

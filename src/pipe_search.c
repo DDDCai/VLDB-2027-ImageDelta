@@ -8,7 +8,7 @@
  *   search_item_table.c : g_item_table / 引用计数 / 内存估算 / LRU 逐出
  *   search_index.c      : NUM_FEATURES 个特征索引表 + 常驻特征副本
  *   search_reload.c     : reload 打回机制 (pending 集合/黑名单/在途计数)
- *   search_transform.c  : 变换检测预计算 (12 种 rot/flip 投票)
+ *   search_transform.c  : 变换检测预计算 (8 种 D4 rot/flip 投票)
  *
  * 匹配规则: 使用 NUM_FEATURES 个独立哈希表, 每个 feature 索引一个表,
  * 统计每个 filepath 在所有匹配结果中出现的次数, 选出现次数最多者;

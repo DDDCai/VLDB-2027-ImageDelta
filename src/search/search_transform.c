@@ -26,6 +26,8 @@
  *   - rot90: 窗口 [x,x+win)×[y,y+win) → [h-win-y, h-y)×[x, x+win),
  *     新左上角 (h-win-y, x)
  *   - flipH: → (w-win-x, y)
+ * flip 仅取 0(无)/1(水平): 垂直翻转 = 顺时针 180° + 水平翻转
+ * (D4 对称群全部 8 个元素均可用 4 旋转 × {无, 水平翻转} 表达), 不单独枚举。
  * 输出变换后坐标 (nx,ny) 及变换后图像尺寸 (nw,nh)。
  */
 static void transform_feature_point(int x, int y, int w, int h, int win,
@@ -49,9 +51,6 @@ static void transform_feature_point(int x, int y, int w, int h, int win,
     switch (flip) {
         case 1: /* 水平翻转 */
             tx = tw - win - tx;
-            break;
-        case 2: /* 垂直翻转 */
-            ty = th - win - ty;
             break;
         default:
             break;
@@ -96,8 +95,10 @@ int search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
     int best_rot = 0, best_flip = 0;
     int16_t best_ox = 0, best_oy = 0;
 
+    /* D4 对称群共 8 个元素: 4 旋转 × {无, 水平翻转}。垂直翻转 = rot=2 + flip=1,
+     * 12 种 (rot, flip) 枚举中垂直翻转一族全部与旋转+水平翻转族等价, 归一化即可。 */
     for (int rot = 0; rot < 4; rot++) {
-        for (int flip = 0; flip < 3; flip++) {
+        for (int flip = 0; flip < 2; flip++) {
             int16_t votes_x[NUM_FEATURES], votes_y[NUM_FEATURES];
             int nv = 0;
 

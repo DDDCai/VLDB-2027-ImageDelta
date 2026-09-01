@@ -19,7 +19,7 @@ flowchart TD
     subgraph Search["② Search 阶段 (pipe_search)"]
         B1["8 个独立哈希表, 投票选 base"]
         B2["held_base 引用 (防 diff 前被逐出)"]
-        B2B["变换检测预计算: 12 变换投票 → trans_*<br/>votes<2 → 视为未匹配 (§7.3)"]
+        B2B["变换检测预计算: 8 变换 (D4) 投票 → trans_*<br/>votes<2 → 视为未匹配 (§7.3)"]
         B2C["压缩状态三态预判 (§7.4)"]
         B2D["差量链层数 = base层数+1 (§7.7)<br/>第 M 层不入索引/不入表"]
         B3["匹配到已逐出的 base → 打回流水线 reload"]
@@ -249,7 +249,7 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 
 ### 7.3 变换检测预计算（search 阶段）
 
-`search_transform_detect`（`search/search_transform.c`，原 `compass_detect_transform`，随 search 模块化重组迁入）在 search 匹配成功并持有 `held_base` 引用后执行，结果存入 `item->trans_rot/flip/ox/oy`，diff 阶段直接消费做路径分派。
+`search_transform_detect`（`search/search_transform.c`，原 `compass_detect_transform`，随 search 模块化重组迁入）在 search 匹配成功并持有 `held_base` 引用后执行，结果存入 `item->trans_rot/flip/ox/oy`，diff 阶段直接消费做路径分派。**枚举 D4 对称群全部 8 个变换（4 旋转 × {无, 水平翻转}）**：垂直翻转 = 顺时针 180° + 水平翻转（rot=2, flip=1），与水平翻转族等价，不单独枚举。
 
 - **为什么提前**：差量链条规则（"DCT_SUB 只以无损为 base"）要求选 base 时即判定候选 base 的链性质，判定必须在 search 闭合，等 diff 就晚了。
 - **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。base 被逐出时走 reload 打回，重查成功后 `image` 完整，宽高总是可用（无需给常驻特征副本加宽高字段）。

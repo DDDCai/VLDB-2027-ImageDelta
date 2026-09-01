@@ -12,7 +12,7 @@
  *    search_item_table.c : g_item_table / 引用计数 / 内存估算 / LRU 逐出
  *    search_index.c      : NUM_FEATURES 个特征索引表 + 常驻特征副本
  *    search_reload.c     : reload 打回机制 (pending 集合/黑名单/在途计数)
- *    search_transform.c  : 变换检测预计算 (12 种 rot/flip 投票)
+ *    search_transform.c  : 变换检测预计算 (8 种 D4 rot/flip 投票)
  *
  *  锁约定: g_search_mutex 保护上述全部共享状态。
  *  "要求持锁" 的函数在锁内调用; search_item_table_release 内部自行
@@ -150,10 +150,11 @@ gboolean search_reload_settled(void);
  *  变换检测预计算 (search_transform.c)
  * ============================================================ */
 
-/* 遍历 12 种 (rot, flip) 变换, 变换 base 特征坐标与 cur 做差投票,
- * 选出最优 (rot, flip, offset)。仅依赖双方特征字段与 base 宽高,
- * 无需 DCT/像素数据——因此可在 search 阶段预计算, diff 端直接消费。
- * 返回: 最佳 (offset, rot, flip) 的得票数 (0 = 无匹配)。 */
+/* 遍历 D4 对称群全部 8 个 (rot, flip) 变换 (4 旋转 × {无, 水平翻转};
+ * 垂直翻转 = rot=2 + flip=1, 冗余的 12 种枚举已归一化), 变换 base 特征
+ * 坐标与 cur 做差投票, 选出最优 (rot, flip, offset)。仅依赖双方特征字段
+ * 与 base 宽高, 无需 DCT/像素数据——因此可在 search 阶段预计算, diff 端
+ * 直接消费。返回: 最佳 (offset, rot, flip) 的得票数 (0 = 无匹配)。 */
 int      search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
                                  int *out_rot, int *out_flip,
                                  int16_t *out_ox, int16_t *out_oy);

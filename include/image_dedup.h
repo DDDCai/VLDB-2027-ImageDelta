@@ -61,7 +61,7 @@ typedef enum {
 /* Compass 方法: 旋转/翻转编码 (bits 2-3: 旋转, bits 4-5: 翻转) */
 #define CMP_FLAG_COMPASS_ROT_MASK   0x000C  /* 0/1/2/3 = 顺时针 0°/90°/180°/270° */
 #define CMP_FLAG_COMPASS_ROT_SHIFT  2
-#define CMP_FLAG_COMPASS_FLIP_MASK  0x0030  /* 0/1/2 = 无/水平/垂直翻转 */
+#define CMP_FLAG_COMPASS_FLIP_MASK  0x0030  /* 0/1 = 无/水平翻转 (垂直翻转 = rot=2 + flip=1) */
 #define CMP_FLAG_COMPASS_FLIP_SHIFT 4
 
 /* ============================================================
@@ -300,7 +300,7 @@ struct pipe_item_s {
      * 约定: match_filepath 非空时有效 (未匹配/votes 不足时 match 被清空)。
      * 检测输入 (双方特征字段) 在 search/diff 两时刻相同且只读, 预计算无损。 */
     int8_t   trans_rot;      /* 0/1/2/3 = 顺时针 0°/90°/180°/270° */
-    int8_t   trans_flip;     /* 0=无, 1=水平, 2=垂直 */
+    int8_t   trans_flip;     /* 0=无, 1=水平 (垂直翻转 = rot=2 + flip=1) */
     int16_t  trans_ox;       /* base_t - cur 像素偏移 */
     int16_t  trans_oy;
 
