@@ -197,12 +197,6 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
  *  SIGNED_QUANT 路径恢复 (与 restore_by_signed_quant 相同)
  * ============================================================ */
 
-static void dequantize_diff_signed(uint8_t *diff, size_t len)
-{
-    for (size_t i = 0; i < len; i++)
-        diff[i] = (uint8_t)((int8_t)diff[i] * DELTA_QUANT_DIV);
-}
-
 static int restore_adaptive_signed_quant(const char *output_path, const cmp_data_t *cmp,
                                           const restore_product_t *base,
                                           const int cur_bw[3], const int cur_bh[3],

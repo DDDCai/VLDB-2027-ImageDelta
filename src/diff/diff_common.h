@@ -7,7 +7,10 @@
 #include <jpeglib.h>
 #include "image_dedup.h"
 
-/* signed_quant / adaptive 共享: int16 差量溢出阈值 (|diff| > 127 无法存为 int8) */
+/* signed_quant / adaptive 共享: int16 差量溢出阈值 (|diff| > 127 无法存为 int8)。
+ * 量化为向零截断, 反量化值 |q·Q| ≤ |d| ≤ 127; 恢复端重心重建
+ * (dequantize_diff_signed) 再加区间质心 (Q-1)/2, 上界 12·10+4 = 124,
+ * 仍在 int8 载体表达范围, 往返无损。 */
 #define OVERFLOW_THRESHOLD 127
 
 /* 注: search 阶段的变换检测预计算 (search_transform_detect, 原

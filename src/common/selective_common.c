@@ -161,6 +161,30 @@ int init_cur_pixel_buf(const cmp_data_t *cmp, const int cur_bw[3], const int cur
 }
 
 /**
+ * dequantize_diff_signed - signed 反量化 + 重心重建 (centroid reconstruction)
+ *
+ * 编码端量化为向零截断, 残差恒与量化值 q 同号:
+ *   q > 0: 残差 ∈ [0, Q-1];  q < 0: 残差 ∈ [-(Q-1), 0]
+ * 恢复时加减区间质心 (Q-1)/2, 消除"恢复 diff 被拉向 base"的系统性偏置:
+ * 非零级 MSE ≈ Q²/3 → ≈ (Q-1)²/12 (与编码端就近取整基本等价),
+ * 而码流保持比特级不变——零压缩率代价, 旧 cmp 文件同样受益。
+ * q = 0 区间 d ∈ [-(Q-1), Q-1] 对称, 质心为 0, 不加偏置。
+ *
+ * 范围安全: |q| ≤ 12 → |q·Q| ≤ 120, 加偏置后 ≤ 124 ≤ 127,
+ * (uint8_t)↔(int8_t) 载体往返无损 (消费方 apply_base_plus_diff_signed)。
+ */
+void dequantize_diff_signed(uint8_t *diff, size_t len)
+{
+    const int bias = (DELTA_QUANT_DIV - 1) / 2;
+
+    for (size_t i = 0; i < len; i++) {
+        int q = (int8_t)diff[i];
+        diff[i] = (uint8_t)(q * DELTA_QUANT_DIV +
+                            (q > 0 ? bias : (q < 0 ? -bias : 0)));
+    }
+}
+
+/**
  * apply_base_plus_diff_signed - signed 版本: base + diff (diff 为 int8 存于 uint8)
  *
  * diff 按 (int8_t) 符号扩展后与 base 相加:

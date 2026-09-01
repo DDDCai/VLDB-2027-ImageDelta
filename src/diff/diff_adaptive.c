@@ -446,6 +446,10 @@ static void convert_non_kept_to_uint8(const int16_t *diff_s16,
             for (int y = y0; y < y1; y++) {
                 for (int x = x0; x < x1; x++) {
                     int16_t d = diff_s16[y * w + x];
+                    /* 向零截断: 残差恒与 d 同号。系统性偏置不由编码端修正——
+                     * 就近取整实验证实零游程碎化 + 熵分类雪崩使压缩率大幅
+                     * 退化; 偏置由恢复端重心重建修正 (dequantize_diff_signed),
+                     * 码流保持比特级不变。 */
                     diff_u8[y * w + x] = (uint8_t)(int8_t)(d / DELTA_QUANT_DIV);
                 }
             }

@@ -68,6 +68,12 @@ int compress_dct_residuals(pipe_item_t *item,
 int init_cur_pixel_buf(const cmp_data_t *cmp, const int cur_bw[3], const int cur_bh[3],
                         cur_pixel_buf_t *buf);
 
+/* signed 反量化 + 重心重建: (int8_t)q × DELTA_QUANT_DIV 后按截断残差
+ * 区间质心 (Q-1)/2 加偏置, 消除向零截断"拉向 base"的系统性偏置
+ * (MSE ≈ Q²/3 → ≈ Q²/12), 码流保持比特级不变。
+ * adaptive/compass 的 SIGNED_QUANT 恢复路径共用 */
+void dequantize_diff_signed(uint8_t *diff, size_t len);
+
 /* signed 版本: base + diff 相加 (diff 按 int8 符号扩展后与 base 相加)
  * compass/adaptive 的 SIGNED_QUANT 恢复路径使用 */
 int apply_base_plus_diff_signed(const cmp_data_t *cmp,

@@ -128,9 +128,9 @@ flowchart TD
 | B1 | int16 像素差量 | `selective_compute_pixel_diff_s16`：按偏移做 `cur − base`（s16 保留符号），越界区 `diff = cur`；**仅 Y 平面**（色度差量已废除，见 §6） |
 | B2 | 色度废除 | 像素差量**完全不处理色度**：cb/cr 差量流为空（`cb_diff/cr_diff = NULL, len=0`），cmp 文件中 cb/cr 差量段恒写 0 长度；色度所有子图强制 kept（位图色度段恒全 1），恢复时整分量从 cur 原生 DCT（kept_jpeg）原样填充。理由见 §6 |
 | B3 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三段网格结构保留（色度段供 kept_jpeg/fill_kept_pixels 定位色度块），位图 `bmp_len=⌈sg_count/8⌉` |
-| B4 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `|diff|>127`（int8 放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept；仅对 Y 执行 |
-| B5 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0**；仅 Y |
-| B6 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 Y diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果）。**已被提前标记 kept 的子图跳过熵判定**（`skip_bmp` 即已有 bitmap：无论因 \|diff\|>127 溢出、完全在重叠区外还是其他原因置 1 的子图都必然保留，熵值判定无意义 → 跳过直方图扫描与熵计算，OR 合并天然保留其已有位，输出与不跳过时逐位一致）。色度段为调用方预先置的全 1，不再扫描 |
+| B4 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `\|diff\|>127`（int8 载体放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept；仅对 Y 执行 |
+| B5 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0**；仅 Y。**设计决策记录（截断偏置的三次迭代）**：向零截断的残差恒与 d 同号，恢复 diff 被系统性拉向 base（非零级 MSE ≈ Q²/3，沿有损链线性累积）。① 编码端就近取整可将其降至 ≈ Q²/12，但实测（test/input-2）压缩率 35.64% → 46.70%、PSNR 持平——差量场高度集中于 \|d\|<10，归零区间从 \|d\|<10 缩到 \|d\|<5 使零游程碎化、非零密度近乎翻倍，且 B6 熵分类看到量化后直方图整体熵升 → kept 子图雪崩；PSNR 无收益是因为恢复误差由 kept DCT 重建与落盘重编码主导，量化残差被稀释。② 最终方案：**编码端保持截断（码流比特级不变），恢复端反量化时做重心重建**（`dequantize_diff_signed`，见 §4.1）——按截断残差区间质心 (Q-1)/2 加偏置，非零级 MSE 降至 ≈ (Q-1)²/12（约 90% 的就近取整收益），压缩率零代价，旧 cmp 文件同样受益。教训：本管线的压缩端对零密度（RLE）与子图熵（B6 分类）双重敏感，任何改变量化边界分布的方案都必须过实测；MSE 理论收益需与误差主导项（JPEG 重编码）对比权衡 |
+| B6 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 Y diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果）。**已被提前标记 kept 的子图跳过熵判定**（`skip_bmp` 即已有 bitmap：无论因 `\|diff\|>OVERFLOW_THRESHOLD` 溢出、完全在重叠区外还是其他原因置 1 的子图都必然保留，熵值判定无意义 → 跳过直方图扫描与熵计算，OR 合并天然保留其已有位，输出与不跳过时逐位一致）。色度段为调用方预先置的全 1，不再扫描 |
 | B7 | 清零 kept 区域 | `selective_zero_kept_regions`：kept 子图的差量填 0，只留下"低熵、值得用像素差量表达"的区域，方便 RLE 压零；仅 Y |
 | B8 | 收尾 | `selective_finalize_output`：设置 diff 结构（kept_bitmap/sg 网格/kept_count 等）+ 累计差量直方图统计（仅 Y）；cb/cr 差量字段清空 |
 | B9 | 标志 | `flags = 0`（无 ADAPTIVE_DCT_SUB；bit0 历史上为 PIXEL_LAYOUT_OPTIMIZED，该功能已移除，不再使用） |
@@ -185,7 +185,7 @@ flowchart TD
 `restore_by_adaptive` 按同一 flag 选路：
 
 - **DCT_SUB 恢复**：JPEG 解码 y_comp → delta_dct；对 base 系数做 `base_uni`（反量化→cur_Q 重量化，非重叠区填 0，即 diff 的逆）；`cur = delta + base_uni`；色度沿用 diff 阶段"保留原值"对应逻辑（尺寸/偏移不满足时 delta 即完整 cur）；最后 `encode_jpeg_from_dct`（用 cur 的 jpeg_head；仅落盘节点执行，重建 DCT 始终外传父层，base 量化表取自产物 head）。
-- **SIGNED_QUANT 恢复**：zstd+RLE 解压（仅 Y）→ `diff = (int8_t)diff × DELTA_QUANT_DIV` 反量化 → `apply_base_plus_diff_signed`：仅做 **Y** 的 base+diff 加法（色度加法已删除）→ 解码 kept_jpeg：Y 按 Y 位图填回 kept 子图，**色度位图全 1 → 整个色度平面从 cur 原生 DCT 填回（原样保存）** → 用 cur jpeg_head 编码。base Y 像素取自内存产物像素或由产物 DCT 反演，不再读 base jpg 文件。compass 旋转场景的 `compass_transform_base` 也只变换 Y（base_t 为 y_only 图像）。
+- **SIGNED_QUANT 恢复**：zstd+RLE 解压（仅 Y）→ `dequantize_diff_signed` 反量化（`(int8_t)q × DELTA_QUANT_DIV` 后按截断残差区间质心 (Q-1)/2 **重心重建**，消除"恢复 diff 被拉向 base"的系统性偏置，码流不变、旧 cmp 兼容，见 §2 B5 设计决策记录）→ `apply_base_plus_diff_signed`：仅做 **Y** 的 base+diff 加法（色度加法已删除）→ 解码 kept_jpeg：Y 按 Y 位图填回 kept 子图，**色度位图全 1 → 整个色度平面从 cur 原生 DCT 填回（原样保存）** → 用 cur jpeg_head 编码。base Y 像素取自内存产物像素或由产物 DCT 反演，不再读 base jpg 文件。compass 旋转场景的 `compass_transform_base` 也只变换 Y（base_t 为 y_only 图像）。
 
 ---
 

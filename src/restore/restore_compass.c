@@ -119,13 +119,10 @@ static int restore_compass_rotated(const char *output_path, const cmp_data_t *cm
         goto cleanup;
     }
 
-    /* 3. signed 反量化 */
-    for (size_t i = 0; i < diff.y_len; i++)
-        diff.y[i] = (uint8_t)((int8_t)diff.y[i] * DELTA_QUANT_DIV);
-    for (size_t i = 0; i < diff.cb_len; i++)
-        diff.cb[i] = (uint8_t)((int8_t)diff.cb[i] * DELTA_QUANT_DIV);
-    for (size_t i = 0; i < diff.cr_len; i++)
-        diff.cr[i] = (uint8_t)((int8_t)diff.cr[i] * DELTA_QUANT_DIV);
+    /* 3. signed 反量化 + 重心重建 (共享实现, 见 selective_common.c) */
+    dequantize_diff_signed(diff.y, diff.y_len);
+    dequantize_diff_signed(diff.cb, diff.cb_len);
+    dequantize_diff_signed(diff.cr, diff.cr_len);
 
     /* 4. cur 像素缓冲 + base_t + diff 恢复 */
     if (init_cur_pixel_buf(cmp, (int[3]){0}, (int[3]){0}, &cur_buf) != 0) goto cleanup;
