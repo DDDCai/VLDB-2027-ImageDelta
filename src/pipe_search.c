@@ -59,12 +59,14 @@ static void settle_item_locked(pipe_item_t *item)
  *    被 LRU 逐出; diff 阶段经 take_held_base 消费)
  * 2. 变换检测预计算: votes < 2 → 视为未匹配 (差量链规则要求选 base
  *    时即判定链性质, 判定必须在 search 闭合)
- * 3. 压缩状态三态预判 (宽松链策略)
+ * 3. 压缩状态三态预判 (宽松链策略; 按 CLI -m 压缩策略分派: 纯 DCT
+ *    模式下无损条件不满足同样视为未匹配直接不压缩, 纯像素模式一律
+ *    预判有损)
  * 4. 入库
  *
- * votes < 2 时弃用的 base 引用经 *dropped_base_out 交还调用方, 必须在
- * 锁外释放 (search_item_table_release 内部会加锁, 锁内调用 = 非递归锁
- * 自死锁, search 全程持锁)。
+ * votes < 2 或纯 DCT 模式下无损条件不满足时, 弃用的 base 引用经
+ * *dropped_base_out 交还调用方, 必须在锁外释放 (search_item_table_release
+ * 内部会加锁, 锁内调用 = 非递归锁自死锁, search 全程持锁)。
  */
 static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
                                   pipe_item_t **dropped_base_out)
@@ -110,12 +112,36 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
      * 发生, 记录层数只会虚高 (保守, 见文档 §7.7 已知缺陷) */
     item->chain_depth = item->held_base->chain_depth + 1;
 
-    /* 压缩状态预判 (宽松链策略): 无损路径 (恒等变换 + DCT 对齐) 且
-     * base 非有损链 → 无损压缩; 否则降级走 SIGNED_QUANT, 记有损。
+    /* 压缩状态预判 (宽松链策略), 按 CLI -m 压缩策略分派 (§7.4 扩展):
+     * - AUTO (默认, 动态选择): 无损路径 (恒等变换 + DCT 对齐) 且 base 非
+     *   有损链 → DCT_SUB (LOSSLESS); 否则降级 SIGNED_QUANT (LOSSY)。
+     * - DCT (纯 DCT 模式): 仅无损条件全部满足才走 DCT_SUB; 否则不降级
+     *   像素差量, 视为未匹配直接不压缩 (清 match → diff 端经
+     *   selective_init_check 跳过, compress 跳过, write 按 base 统计),
+     *   与 votes<2 的处理路径一致 (base 引用同样锁外释放)。
+     * - PIXEL (纯像素模式): 匹配成功一律走 SIGNED_QUANT (LOSSY),
+     *   即使满足无损条件也不走 DCT_SUB。
      * 预判偏差 (diff 失败/反压缩) 只会向"未压缩"修正 (write 权威化) */
     int lossless_path = (rot == 0 && flip == 0 &&
                          tox % 8 == 0 && toy % 8 == 0);
-    if (lossless_path && item->held_base->state != ITEM_LOSSY)
+
+    if (g_compress_mode == COMPRESS_MODE_DCT &&
+        !(lossless_path && item->held_base->state != ITEM_LOSSY)) {
+        DPRINTF("[pipe_search] %s → 纯DCT模式: 无损条件不满足 (rot=%d flip=%d offset=(%d,%d) base有损=%d), 视为未匹配, 按 base 保留\n",
+                item->filepath, rot, flip, tox, toy,
+                item->held_base->state == ITEM_LOSSY);
+        item->match_filepath[0] = '\0';
+        item->state = ITEM_UNCOMPRESSED;   /* 原图保留: 未压缩 */
+        item->chain_depth = 1;             /* 未压缩: 第 1 层 */
+        *dropped_base_out = item->held_base;
+        item->held_base = NULL;
+        settle_item_locked(item);
+        return;
+    }
+
+    if (g_compress_mode == COMPRESS_MODE_PIXEL)
+        item->state = ITEM_LOSSY;          /* 纯像素模式: 一律有损 (SIGNED_QUANT) */
+    else if (lossless_path && item->held_base->state != ITEM_LOSSY)
         item->state = ITEM_LOSSLESS;
     else
         item->state = ITEM_LOSSY;

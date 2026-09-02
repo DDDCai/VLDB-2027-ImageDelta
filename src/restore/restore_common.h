@@ -30,6 +30,7 @@ typedef struct restore_product {
     image_t     *img;      /* 重建像素 (SQ/旋转路径节点三平面非 NULL; DCT 路径节点 NULL) */
     uint8_t     *head;     /* 该图 jpeg head 副本 (子层提取量化表用) */
     size_t       head_len;
+    uint8_t      ncomp;    /* head 分量数 (1=灰度, 3=YCbCr), 供子层分量数感知 */
 } restore_product_t;
 
 /* 有损节点产物补齐 DCT: 由重建像素经 FDCT+量化 (head 量化表) 直接得到

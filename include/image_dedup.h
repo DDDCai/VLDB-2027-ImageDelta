@@ -50,6 +50,24 @@ typedef enum {
     MODE_RESTORE  = 1
 } run_mode_t;
 
+/* 差量压缩策略模式 (CLI -m 选项, 仅压缩运行时生效):
+ *   AUTO  = 动态选择 (默认): 满足无损条件 (恒等变换 + DCT 对齐 + base 非
+ *           有损链) 走 DCT_SUB, 否则降级 SIGNED_QUANT——现状行为;
+ *   DCT   = 纯 DCT 模式: 仅当满足动态选择时的无损条件才走 DCT_SUB,
+ *           否则直接不压缩 (视为未匹配, 按 base 保留), 不降级像素差量;
+ *   PIXEL = 纯像素模式: 匹配成功一律走 SIGNED_QUANT 像素差量压缩,
+ *           即使满足无损条件也不走 DCT_SUB。
+ * 模式只影响 search 预判 (item->state), state 与落盘 diff.flags 一一
+ * 对应的既有不变量保持不变, 恢复端按 flags 分派, 不感知此模式。 */
+typedef enum {
+    COMPRESS_MODE_AUTO  = 0,   /* 动态选择 (默认) */
+    COMPRESS_MODE_DCT   = 1,   /* 纯 DCT 模式 */
+    COMPRESS_MODE_PIXEL = 2,   /* 纯像素模式 */
+} compress_mode_t;
+
+/* 当前压缩策略 (main 解析 CLI 设置, 默认动态选择; pipeline.c 定义) */
+extern compress_mode_t g_compress_mode;
+
 /* cmp 文件格式常量 */
 #define CMP_MAGIC       "IDED"
 #define CMP_MAGIC_LEN   4
@@ -292,6 +310,11 @@ struct pipe_item_s {
      * 并列候选 tie-break 与 base/cur 角色交换的"高质量"比较。 */
     uint64_t  lum_quant_sum;
 
+    /* JPEG 分量数 (dct_decode 阶段从 cinfo 采集): 1=灰度, 3=YCbCr。
+     * 解码时已知的事实随 item 传播 (§7.3 预计算同款思想), 下游
+     * diff/compress 直接消费, 不重复解析 head。 */
+    uint8_t   ncomp;
+
     /* search 匹配成功时持有的 base 引用 (ref_count 已++, 防止 diff 前
      * 被 LRU 逐出), 由 diff 阶段经 pipe_search_take_held_base 消费 */
     struct pipe_item_s *held_base;
@@ -520,6 +543,7 @@ typedef struct {
     char     base_path[MAX_PATH_LEN];
     uint8_t *jpeg_head;
     size_t   jpeg_head_len;
+    uint8_t  ncomp;             /* head 分量数 (解析时采集): 1=灰度, 3=YCbCr */
     int      cur_blocks_w[3];
     int      cur_blocks_h[3];
     int16_t  offset_x;

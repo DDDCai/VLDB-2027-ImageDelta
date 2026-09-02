@@ -98,7 +98,7 @@ flowchart TD
 - 取**众数**（出现次数最多的 (ox,oy) 对）作为最终偏移。**票数 < 2 时偏移不可靠 → `diff_skip_as_base`：不做差量压缩，按 base 保留**（compress 因 y_diff 为空跳过，write 按 base 统计）。
 
 ### 2.2 路径选择
-以 **search 预判的 `item->state`** 为准（判定在 search 闭合，见 §7.4）：`ITEM_LOSSLESS`（恒等变换 + DCT 对齐 + base 非有损链）→ 路径 A（DCT_SUB，字节级无损）；`ITEM_LOSSY`（旋转/翻转、DCT 不对齐、或 base 有损——宽松链降级）→ 路径 B（SIGNED_QUANT）。8 是 DCT 块边长，对齐意味着 base 的 DCT 块边界与 cur 完全重合。state 与落盘 `diff.flags` 严格一一对应（LOSSLESS ⟺ ADAPTIVE_DCT_SUB），恢复端可静态判定链纯度。
+以 **search 预判的 `item->state`** 为准（判定在 search 闭合，见 §7.4）：`ITEM_LOSSLESS`（恒等变换 + DCT 对齐 + base 非有损链）→ 路径 A（DCT_SUB，字节级无损）；`ITEM_LOSSY`（旋转/翻转、DCT 不对齐、或 base 有损——宽松链降级）→ 路径 B（SIGNED_QUANT）。8 是 DCT 块边长，对齐意味着 base 的 DCT 块边界与 cur 完全重合。state 与落盘 `diff.flags` 严格一一对应（LOSSLESS ⟺ ADAPTIVE_DCT_SUB），恢复端可静态判定链纯度。CLI `-m` 压缩策略可在 search 预判层禁用其中一条路径（纯 DCT / 纯像素，见 §7.8），diff/compress/restore 三端不感知。
 
 ---
 
@@ -322,3 +322,20 @@ write 阶段放弃压缩（反压缩 / 无差量）的图实际是未压缩原�
 **已知缺陷（接受）**：层数修正**不回溯传播**——以"层数错误的 cur"为 base 的孙代图层数无法纠正（无回引追踪）。由不变量"记录层数 ≥ 真实层数"（回退只改小层数、修正传播天然滞后）保证：M 始终是链长的硬上界，层数虚高只会让"低层数优选/入库判定"偏保守，损失的是部分压缩机会而非正确性——不会导致链超限或恢复错误。
 
 **imdedup**：共用同一套层数记录与"第 M 层不入索引"前置（匹配到的 base 永远满足层数要求）；选 base 主逻辑保持"最多匹配"不变，并列 tie-break 仍走统一的 `search_candidate_better`（含低层数级）。另修一处既有回归：变换检测预计算（§7.3）读取 `base->image` 宽高，而 imdedup 不解码像素（`need_pixel_decode=0`，`base->image=NULL`）导致段错误——现对无像素数据的 base 跳过检测与 votes 门控（`trans_*` 保持 0，`diff_imdedup` 本就不消费），匹配逻辑回归纯粹的"最多匹配"。
+
+### 7.8 压缩策略模式（CLI `-m auto|dct|pixel`）
+
+差量压缩策略运行时可选（默认 `auto` 即现状动态选择）。全局 `g_compress_mode`（`image_dedup.h` 定义枚举，`pipeline.c` 定义变量，`main.c` 解析 CLI）三值：
+
+| 模式 | 语义 | search 预判行为 |
+|------|------|----------------|
+| `auto`（默认） | 动态选择 | §7.4 现状：无损条件满足 → LOSSLESS（DCT_SUB）；否则 LOSSY（SIGNED_QUANT） |
+| `dct` | 纯 DCT 模式 | 无损条件（恒等变换 + 8 对齐 + base 非有损链）**全部满足**才 LOSSLESS；否则**视为未匹配**——清 `match_filepath`、state=未压缩、层数=1、按 base 入库，直接不压缩（不降级像素差量） |
+| `pixel` | 纯像素模式 | 匹配成功一律 LOSSY（SIGNED_QUANT），即使满足无损条件也不走 DCT_SUB |
+
+**实现要点**：
+
+- **切面唯一**：模式只作用于 `settle_matched_locked`（`pipe_search.c`）的 state 预判一处。diff/compress 按预判 state 与落盘 flags 分派的既有逻辑不变，state 与 flags 一一对应的不变量（§7.4）保持成立，**恢复端按 flags 分派，完全不感知此模式**——三种模式产出的 cmp 混在同一目录仍可正确恢复。
+- **纯 DCT 的"不压缩"复用 votes<2 通道**：与变换检测不可靠的处理完全同构（清 match → diff 端经 `selective_init_check` 跳过 → compress 因 y_diff 为空跳过 → write 按 base 统计 + 层数权威化为 1），弃用的 held_base 引用同样经 `*dropped_base_out` 锁外释放。不压缩的图以第 1 层身份进特征索引，仍可作后续图的 base（且因无损链干净，反而让更多后续图满足 DCT_SUB 条件）。
+- **纯像素不影响链机制**：预判恒 LOSSY 意味着以它为 base 的后续图在 auto 模式下也恒走 SQ（宽松链降级），语义自洽；diff 端 `detect_crop_offset` votes<2 的兜底（偏移不可靠则不压缩）保留——"无论如何只走像素差量"指压缩路径选择，不豁免可行性检查。
+- **参数解析兼容**：`-m <mode>` 可出现在任意位置，旧调用 `prog -c <in> <out>` 不带 `-m` 即为动态选择。模式仅压缩运行（`-c`）生效，恢复（`-r`）忽略。

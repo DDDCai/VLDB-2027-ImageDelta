@@ -148,10 +148,12 @@ int init_cur_pixel_buf(const cmp_data_t *cmp, const int cur_bw[3], const int cur
     size_t cur_y_sz = (size_t)cur_w * cur_h;
     size_t cur_cb_sz = (size_t)cur_cw * cur_ch;
     buf->y = g_malloc0(cur_y_sz);
-    buf->cb = g_malloc0(cur_cb_sz);
-    buf->cr = g_malloc0(cur_cb_sz);
+    /* 灰度图 (head 1 分量): 色度尺寸为 0, 缓冲置 NULL (g_malloc0(0) 返回
+     * NULL 是正常语义而非分配失败, 不可与失败判据混淆) */
+    buf->cb = (cur_cb_sz > 0) ? g_malloc0(cur_cb_sz) : NULL;
+    buf->cr = (cur_cb_sz > 0) ? g_malloc0(cur_cb_sz) : NULL;
 
-    if (!buf->y || !buf->cb || !buf->cr) {
+    if (!buf->y || (cur_cb_sz > 0 && (!buf->cb || !buf->cr))) {
         g_free(buf->y); g_free(buf->cb); g_free(buf->cr);
         buf->y = buf->cb = buf->cr = NULL;
         return -1;
@@ -270,12 +272,16 @@ int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept)
         size_t ky_sz = (size_t)kept->w * kept->h;
         size_t kcb_sz = (size_t)kept->cw * kept->ch;
         kept->y = g_malloc(ky_sz);
-        kept->cb = g_malloc(kcb_sz);
-        kept->cr = g_malloc(kcb_sz);
-        if (kept->y && kept->cb && kept->cr) {
+        /* 灰度 kept_jpeg: 色度尺寸 0, cb/cr 允许 NULL (fill_kept_pixels
+         * 的色度段按 cur_cw/cur_ch==0 天然跳过, 只填 Y) */
+        kept->cb = (kcb_sz > 0) ? g_malloc(kcb_sz) : NULL;
+        kept->cr = (kcb_sz > 0) ? g_malloc(kcb_sz) : NULL;
+        if (kept->y && (kcb_sz == 0 || (kept->cb && kept->cr))) {
             memcpy(kept->y, kept_img->data, ky_sz);
-            memcpy(kept->cb, kept_img->data + ky_sz, kcb_sz);
-            memcpy(kept->cr, kept_img->data + ky_sz + kcb_sz, kcb_sz);
+            if (kcb_sz > 0) {
+                memcpy(kept->cb, kept_img->data + ky_sz, kcb_sz);
+                memcpy(kept->cr, kept_img->data + ky_sz + kcb_sz, kcb_sz);
+            }
         }
         image_destroy(kept_img);
     }
@@ -294,7 +300,9 @@ void fill_kept_pixels(const cmp_data_t *cmp,
                       const kept_data_t *kept,
                       cur_pixel_buf_t *buf)
 {
-    if (!kept->y || !kept->cb || !kept->cr || !cmp->kept_bitmap) return;
+    /* kept->cb/cr 允许 NULL (灰度 kept_jpeg 无色度平面): 只要求 Y 有效,
+     * 色度段循环按 cur_cw/cur_ch==0 天然跳过 */
+    if (!kept->y || !cmp->kept_bitmap) return;
 
     int grid = SELECTIVE_SUBGRID_SIZE;
     int cur_w = buf->w, cur_h = buf->h;

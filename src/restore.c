@@ -134,6 +134,7 @@ static restore_product_t *product_from_jpeg_file(const char *path)
         free(p);
         return NULL;
     }
+    p->ncomp = (uint8_t)jpeg_get_num_components(p->head, p->head_len);
     return p;
 }
 
@@ -323,6 +324,7 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
                 p->dct = out_dct; out_dct = NULL;
                 p->img = out_img; out_img = NULL;
                 p->head_len = cmp.jpeg_head_len;
+                p->ncomp = cmp.ncomp;
                 if (cmp.jpeg_head && cmp.jpeg_head_len > 0) {
                     p->head = malloc(cmp.jpeg_head_len);
                     if (p->head) {

@@ -67,6 +67,8 @@ static int write_stage_wrapper(pipe_item_t *item)
 const char *g_pipeline_output_dir = NULL;
 /* 全局 input_dir, 供 write 阶段剥离 base rel_path (base_path 形态改写) */
 const char *g_pipeline_input_dir = NULL;
+/* 差量压缩策略 (main 解析 CLI -m 设置, 默认动态选择; 见 image_dedup.h) */
+compress_mode_t g_compress_mode = COMPRESS_MODE_AUTO;
 
 /* 结束哨兵 (定义见 image_dedup.h, 供各阶段线程/自定义线程使用) */
 const intptr_t g_pipeline_sentinel_value = 0;
@@ -179,8 +181,22 @@ static void *stage_thread_func(void *arg)
             continue;
         }
         if (ret != 0) {
-            fprintf(stderr, "[pipeline] 阶段 %d (%s) 处理失败: %s\n",
+            fprintf(stderr, "[pipeline] 阶段 %d (%s) 处理失败, 跳过该图: %s\n",
                     idx, stage->name, item->filepath);
+            /* 失败的 item 终止流转, 不再 push 下游:
+             * 无效 item (如损坏 JPEG 解码失败, 无 dct/image) 流入
+             * feature/diff 等阶段会解引用 NULL 段错误。
+             * - 未入库 (decode/select 阶段, ref_count=0): 直接销毁;
+             * - 已入库 (diff/compress 失败, ref_count≥2) 或 write:
+             *   释放 pipeline 引用, item 留在 g_item_table 由 LRU 管理
+             *   (与 write 正常结束的释放语义一致)。
+             * 收尾同步不受影响: 哨兵由 read 耗尽/search 收敛驱动,
+             * 与 item 数量无关; 失败图从未入索引, 不会被当作 base。 */
+            if (is_last || item->ref_count > 0)
+                pipe_search_put_item(item);
+            else
+                pipe_item_destroy(item);
+            continue;
         }
 
         if (is_last) {

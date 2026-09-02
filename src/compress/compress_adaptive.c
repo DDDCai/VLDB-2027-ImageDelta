@@ -81,16 +81,11 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
         jpeg_create_compress(&cinfo);
         jpeg_mem_dest(&cinfo, &jpeg_data, &jpeg_data_len);
 
-        /* 设置图像参数 (与 DCT 数据一致) */
-        cinfo.image_width      = (JDIMENSION)(item->dct->blocks_w[0] * DCTSIZE);
-        cinfo.image_height     = (JDIMENSION)(item->dct->blocks_h[0] * DCTSIZE);
-        cinfo.input_components = 3;
-        cinfo.in_color_space   = JCS_YCbCr;
-        jpeg_set_defaults(&cinfo);
-        cinfo.progressive_mode = FALSE;
-        cinfo.optimize_coding = TRUE;
-
-        /* 从原 JPEG 头读取采样因子并覆盖 (jpeg_set_defaults 默认 4:4:4) */
+        /* 解析原 JPEG 头: 分量数 (1=灰度, 3=YCbCr) + 采样因子。
+         * comp_info 按 num_components 分配, 回灌循环必须以 ncomp 为界 */
+        int ncomp;
+        int head_max_h, head_max_v;
+        int head_h[3] = {1, 1, 1}, head_v[3] = {1, 1, 1};
         {
             size_t fl = item->jpeg_head_len + 3;
             uint8_t *fj = g_malloc(fl);
@@ -100,19 +95,39 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
             struct jpeg_error_mgr dj; dc.err = jpeg_std_error(&dj);
             jpeg_create_decompress(&dc); jpeg_mem_src(&dc, fj, fl);
             jpeg_read_header(&dc, TRUE);
-            cinfo.max_h_samp_factor = dc.max_h_samp_factor;
-            cinfo.max_v_samp_factor = dc.max_v_samp_factor;
-            for (int c = 0; c < 3; c++) {
-                cinfo.comp_info[c].h_samp_factor = dc.comp_info[c].h_samp_factor;
-                cinfo.comp_info[c].v_samp_factor = dc.comp_info[c].v_samp_factor;
+            ncomp = (dc.num_components >= 1 && dc.num_components <= 3)
+                    ? dc.num_components : 3;
+            head_max_h = dc.max_h_samp_factor;
+            head_max_v = dc.max_v_samp_factor;
+            for (int c = 0; c < ncomp; c++) {
+                head_h[c] = dc.comp_info[c].h_samp_factor;
+                head_v[c] = dc.comp_info[c].v_samp_factor;
             }
             jpeg_destroy_decompress(&dc); g_free(fj);
+        }
+
+        /* 设置图像参数 (与 DCT 数据一致; 灰度图走单分量 grayscale 编码,
+         * 保证差量 JPEG 与 head 的格式结构一致) */
+        cinfo.image_width      = (JDIMENSION)(item->dct->blocks_w[0] * DCTSIZE);
+        cinfo.image_height     = (JDIMENSION)(item->dct->blocks_h[0] * DCTSIZE);
+        cinfo.input_components = ncomp;
+        cinfo.in_color_space   = (ncomp == 1) ? JCS_GRAYSCALE : JCS_YCbCr;
+        jpeg_set_defaults(&cinfo);
+        cinfo.progressive_mode = FALSE;
+        cinfo.optimize_coding = TRUE;
+
+        /* 回灌采样因子并覆盖 (jpeg_set_defaults 默认 4:4:4) */
+        cinfo.max_h_samp_factor = head_max_h;
+        cinfo.max_v_samp_factor = head_max_v;
+        for (int c = 0; c < ncomp; c++) {
+            cinfo.comp_info[c].h_samp_factor = head_h[c];
+            cinfo.comp_info[c].v_samp_factor = head_v[c];
         }
 
         /* 构造 coef 数组 */
         jvirt_barray_ptr coe[3] = {NULL};
         JBLOCKROW dbs[3] = {NULL}; JBLOCKROW *jbs[3] = {NULL};
-        for (int c = 0; c < 3; c++) {
+        for (int c = 0; c < ncomp; c++) {
             JDIMENSION bw = (JDIMENSION)item->dct->blocks_w[c];
             JDIMENSION bh = (JDIMENSION)item->dct->blocks_h[c];
             int hs = cinfo.comp_info[c].h_samp_factor;
@@ -132,7 +147,9 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
             coe[c]->rows_in_mem=pbh; coe[c]->rowsperchunk=pbh;
             coe[c]->first_undef_row=pbh; coe[c]->pre_zero=1;
         }
-        coe[2]->next=coe[1]; coe[1]->next=coe[0]; coe[0]->next=NULL;
+        for (int c = ncomp - 1; c > 0; c--)
+            coe[c]->next = coe[c - 1];
+        coe[0]->next = NULL;
         jpeg_write_coefficients(&cinfo, coe);
         jpeg_finish_compress(&cinfo);
         jpeg_destroy_compress(&cinfo);

@@ -67,6 +67,14 @@ int jpeg_extract_quant_tables(const uint8_t *head, size_t head_len,
 int jpeg_get_component_quant_table(const uint8_t *head, size_t head_len,
                                     int comp_idx, uint16_t q_table_out[64]);
 
+/**
+ * jpeg_get_num_components - 获取 JPEG head 的分量数 (1=灰度, 3=YCbCr)
+ *
+ * 解析失败返回 -1。少分量图 (灰度) 的 dct 缺失分量槽位块数为 0,
+ * 调用方按 blocks_w[c]==0 判空跳过, 量化表等以分量 0 占位。
+ */
+int jpeg_get_num_components(const uint8_t *head, size_t head_len);
+
 /* ============================================================
  *  JPEG 头部提取 (从文件)
  * ============================================================ */

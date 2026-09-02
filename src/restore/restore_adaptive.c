@@ -97,25 +97,41 @@ static int restore_adaptive_dct_sub(const char *output_path, const cmp_data_t *c
         return -1;
     }
 
-    /* 2. 提取 cur 量化表 */
+    /* 2. 提取 cur 量化表 (分量数用解析时采集的 ncomp; 少分量图的缺失
+     *    分量槽位以分量 0 占位——其块数为 0, 不会被差量叠加消费) */
+    int head_ncomp = cmp->ncomp;
+    int base_ncomp = base->ncomp;
+    if (head_ncomp < 1 || base_ncomp < 1) {
+        fprintf(stderr, "[restore:adaptive] 分量数未采集 (ncomp=%d/%d)\n",
+                head_ncomp, base_ncomp);
+        return -1;
+    }
     uint16_t cur_Q[3][64];
     for (int c = 0; c < 3; c++) {
-        if (jpeg_get_component_quant_table(cmp->jpeg_head, cmp->jpeg_head_len,
-                                            c, cur_Q[c]) != 0) {
-            fprintf(stderr, "[restore:adaptive] 提取 cur 量化表失败 (comp=%d)\n", c);
-            dct_coeff_destroy(delta_dct);
-            return -1;
+        if (c < head_ncomp) {
+            if (jpeg_get_component_quant_table(cmp->jpeg_head, cmp->jpeg_head_len,
+                                                c, cur_Q[c]) != 0) {
+                fprintf(stderr, "[restore:adaptive] 提取 cur 量化表失败 (comp=%d)\n", c);
+                dct_coeff_destroy(delta_dct);
+                return -1;
+            }
+        } else {
+            memcpy(cur_Q[c], cur_Q[0], sizeof(cur_Q[0]));
         }
     }
 
     /* 3. 提取 base 量化表 (链上内存产物自带 head, 免重读 base jpg 文件) */
     uint16_t base_Q[3][64];
     for (int c = 0; c < 3; c++) {
-        if (jpeg_get_component_quant_table(base->head, base->head_len,
-                                            c, base_Q[c]) != 0) {
-            fprintf(stderr, "[restore:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
-            dct_coeff_destroy(delta_dct);
-            return -1;
+        if (c < base_ncomp) {
+            if (jpeg_get_component_quant_table(base->head, base->head_len,
+                                                c, base_Q[c]) != 0) {
+                fprintf(stderr, "[restore:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
+                dct_coeff_destroy(delta_dct);
+                return -1;
+            }
+        } else {
+            memcpy(base_Q[c], base_Q[0], sizeof(base_Q[0]));
         }
     }
 
@@ -253,8 +269,10 @@ static int restore_adaptive_signed_quant(const char *output_path, const cmp_data
             size_t y_sz = (size_t)cur_buf.w * cur_buf.h;
             size_t c_sz = (size_t)cur_buf.cw * cur_buf.ch;
             memcpy(im->data, cur_buf.y, y_sz);
-            memcpy(im->data + y_sz, cur_buf.cb, c_sz);
-            memcpy(im->data + y_sz + c_sz, cur_buf.cr, c_sz);
+            if (c_sz > 0) {
+                memcpy(im->data + y_sz, cur_buf.cb, c_sz);
+                memcpy(im->data + y_sz + c_sz, cur_buf.cr, c_sz);
+            }
             *out_img = im;
         }
     }

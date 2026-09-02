@@ -135,19 +135,36 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
     const dct_coeff_t *cur_dct  = item->dct;
     const dct_coeff_t *base_dct = base_item->dct;
 
-    /* 提取 cur 和 base 各分量的量化表 */
+    /* 提取 cur 和 base 各分量的量化表。分量数用解码时采集的 item->ncomp
+     * (§7.3 预计算同款: 信息在最早时点闭合, 不重复解析 head);
+     * 缺失分量的槽位以分量 0 的表占位——其块数为 0, 差量计算不会消费。 */
+    int cur_ncomp = item->ncomp;
+    int base_ncomp = base_item->ncomp;
+    if (cur_ncomp < 1 || base_ncomp < 1) {
+        fprintf(stderr, "[diff:adaptive] 分量数未采集 (ncomp=%d/%d)\n",
+                cur_ncomp, base_ncomp);
+        return -1;
+    }
     uint16_t cur_Q[3][64], base_Q[3][64];
     for (int c = 0; c < 3; c++) {
-        if (jpeg_get_component_quant_table(item->jpeg_head, item->jpeg_head_len,
-                                            c, cur_Q[c]) != 0) {
-            fprintf(stderr, "[diff:adaptive] 提取 cur 量化表失败 (comp=%d)\n", c);
-            return -1;
+        if (c < cur_ncomp) {
+            if (jpeg_get_component_quant_table(item->jpeg_head, item->jpeg_head_len,
+                                                c, cur_Q[c]) != 0) {
+                fprintf(stderr, "[diff:adaptive] 提取 cur 量化表失败 (comp=%d)\n", c);
+                return -1;
+            }
+        } else {
+            memcpy(cur_Q[c], cur_Q[0], sizeof(cur_Q[0]));
         }
-        if (jpeg_get_component_quant_table(base_item->jpeg_head,
-                                            base_item->jpeg_head_len,
-                                            c, base_Q[c]) != 0) {
-            fprintf(stderr, "[diff:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
-            return -1;
+        if (c < base_ncomp) {
+            if (jpeg_get_component_quant_table(base_item->jpeg_head,
+                                                base_item->jpeg_head_len,
+                                                c, base_Q[c]) != 0) {
+                fprintf(stderr, "[diff:adaptive] 提取 base 量化表失败 (comp=%d)\n", c);
+                return -1;
+            }
+        } else {
+            memcpy(base_Q[c], base_Q[0], sizeof(base_Q[0]));
         }
     }
 
@@ -164,9 +181,10 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
     size_t cr_bytes = cr_count * sizeof(int16_t);
 
     item->diff.y_diff  = g_malloc(y_bytes);
-    item->diff.cb_diff = g_malloc(cb_bytes);
-    item->diff.cr_diff = g_malloc(cr_bytes);
-    if (!item->diff.y_diff || !item->diff.cb_diff || !item->diff.cr_diff) {
+    item->diff.cb_diff = (cb_bytes > 0) ? g_malloc(cb_bytes) : NULL;   /* 灰度: 0 块 */
+    item->diff.cr_diff = (cr_bytes > 0) ? g_malloc(cr_bytes) : NULL;
+    if (!item->diff.y_diff || (cb_bytes > 0 && !item->diff.cb_diff) ||
+        (cr_bytes > 0 && !item->diff.cr_diff)) {
         g_free(item->diff.y_diff); g_free(item->diff.cb_diff); g_free(item->diff.cr_diff);
         return -1;
     }
@@ -195,6 +213,10 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
 
     /* 每个分量单独处理 */
     for (int c = 0; c < 3; c++) {
+        /* 少分量图 (灰度) 的空槽位: 无块无数据, 直接跳过 */
+        if (item->dct->blocks_w[c] == 0 || item->dct->blocks_h[c] == 0)
+            continue;
+
         int16_t *dst = (c == 0) ? (int16_t *)item->diff.y_diff :
                        (c == 1) ? (int16_t *)item->diff.cb_diff :
                                   (int16_t *)item->diff.cr_diff;

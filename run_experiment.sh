@@ -9,6 +9,7 @@
 #   ./run_experiment.sh -r <恢复目录>      # 指定恢复结果目录
 #   ./run_experiment.sh -l                 # 只列出实验配置, 不运行
 #   ./run_experiment.sh -e <实验编号>      # 只运行指定编号的实验 (逗号分隔, 如 0,2,4)
+#   ./run_experiment.sh -m <策略>          # 压缩策略 auto|dct|pixel (默认: auto)
 #
 # 实验结果默认保存在 test/output/<实验名>/ 目录下
 
@@ -19,6 +20,10 @@ set -euo pipefail
 INPUT_DIR="test/input/"
 RESULTS_DIR="test/output/"
 RESTORE_DIR="test/restore/"
+
+# 压缩策略 (auto|dct|pixel), 透传给二进制的 -m 选项; 空 = 二进制默认 (动态选择)。
+# 仅对 Compass 的双路径分派生效 (见 docs/adaptive_method.md §7.8)。
+COMPRESS_MODE=""
 
 BIN="./bin/image_dedup"
 
@@ -64,6 +69,8 @@ usage() {
     echo "  -d <目录>    指定输入图片目录 (默认: test/input/)"
     echo "  -o <目录>    指定实验结果输出目录 (默认: test/output/)"
     echo "  -r <目录>    指定恢复结果目录 (默认: test/restore/)"
+    echo "  -m <策略>    压缩策略 auto|dct|pixel (默认: auto)"
+    echo "               对比不同策略时请用 -o/-r 区分输出目录, 避免覆盖"
     echo "  -l           只列出实验配置, 不运行"
     echo "  -e <编号>    只运行指定编号的实验 (逗号分隔, 如 0,2,4)"
     echo "  -h           显示帮助"
@@ -106,6 +113,7 @@ run_single() {
     echo "  实验 #${id}: ${name}"
     echo "  ${desc}"
     echo "  METHOD=${id}"
+    echo "  压缩策略: ${COMPRESS_MODE:-auto}"
     echo "============================================================"
 
     # 编译
@@ -124,14 +132,18 @@ run_single() {
     # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 Makefile)
     echo "[2/4] 压缩..."
     local compress_log="${out_dir}/compress.log"
-    time "${BIN}" -c "${INPUT_DIR}" "${out_dir}" > "${compress_log}" 2>&1
+    local compress_cmd=("${BIN}" -c "${INPUT_DIR}" "${out_dir}")
+    if [ -n "${COMPRESS_MODE}" ]; then
+        compress_cmd+=(-m "${COMPRESS_MODE}")
+    fi
+    time "${compress_cmd[@]}" > "${compress_log}" 2>&1
 
     # 恢复
-    echo "[3/4] 恢复..."
-    mkdir -p "${restore_dir}"
-    local restore_log="${restore_dir}/restore.log"
-    "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
-    echo "      日志: ${restore_log}"
+    # echo "[3/4] 恢复..."
+    # mkdir -p "${restore_dir}"
+    # local restore_log="${restore_dir}/restore.log"
+    # "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
+    # echo "      日志: ${restore_log}"
 
     # 统计
     echo "[4/4] 统计..."
@@ -173,19 +185,29 @@ run_single() {
 LIST_ONLY=0
 RUN_IDS=""
 
-while getopts "d:lo:r:e:h" opt; do
+while getopts "d:lo:r:e:hm:" opt; do
     case $opt in
         d) INPUT_DIR="$OPTARG" ;;
         o) RESULTS_DIR="$OPTARG" ;;
         r) RESTORE_DIR="$OPTARG" ;;
         l) LIST_ONLY=1 ;;
         e) RUN_IDS="$OPTARG" ;;
+        m) COMPRESS_MODE="$OPTARG" ;;
         h) usage ;;
         *) usage ;;
     esac
 done
 
 cd "$(dirname "$0")"
+
+# 校验压缩策略取值 (与二进制 parse_compress_mode 一致)
+case "${COMPRESS_MODE}" in
+    ""|auto|dct|pixel) ;;
+    *)
+        echo "错误: 无效的压缩策略 '${COMPRESS_MODE}' (可选: auto|dct|pixel)"
+        exit 1
+        ;;
+esac
 
 # 检查依赖
 for cmd in make gcc; do

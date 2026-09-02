@@ -310,6 +310,9 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
         if (!cmp->jpeg_head) return -1;
         memcpy(cmp->jpeg_head, data + offset, cmp->jpeg_head_len);
         offset += cmp->jpeg_head_len;
+        /* 分量数在解析时点采集一次 (1=灰度, 3=YCbCr), 下游直接消费 */
+        cmp->ncomp = (uint8_t)jpeg_get_num_components(cmp->jpeg_head,
+                                                       cmp->jpeg_head_len);
     }
 
     /* cur 块结构 (v2) */
@@ -383,12 +386,20 @@ int decompress_pixel_diff(const cmp_data_t *cmp,
 
     uint8_t *y_decomp = cmp_decompress_plane(cmp->y_comp, cmp->y_comp_len,
                                               y_plane_size * 2, cmp->compress_method, &diff->y_len);
-    uint8_t *cb_decomp = cmp_decompress_plane(cmp->cb_comp, cmp->cb_comp_len,
-                                               cb_plane_size * 4, cmp->compress_method, &diff->cb_len);
-    uint8_t *cr_decomp = cmp_decompress_plane(cmp->cr_comp, cmp->cr_comp_len,
-                                               cb_plane_size * 4, cmp->compress_method, &diff->cr_len);
+    /* 灰度图 (head 1 分量): 色度平面尺寸为 0, cmp 中 cb/cr 段恒空,
+     * 直接置空跳过解压 (g_malloc(0)=NULL 是正常语义而非分配失败) */
+    uint8_t *cb_decomp = NULL, *cr_decomp = NULL;
+    if (cb_plane_size > 0) {
+        cb_decomp = cmp_decompress_plane(cmp->cb_comp, cmp->cb_comp_len,
+                                          cb_plane_size * 4, cmp->compress_method, &diff->cb_len);
+        cr_decomp = cmp_decompress_plane(cmp->cr_comp, cmp->cr_comp_len,
+                                          cb_plane_size * 4, cmp->compress_method, &diff->cr_len);
+    } else {
+        diff->cb_len = 0;
+        diff->cr_len = 0;
+    }
 
-    if (!y_decomp || !cb_decomp || !cr_decomp) {
+    if (!y_decomp || (cb_plane_size > 0 && (!cb_decomp || !cr_decomp))) {
         fprintf(stderr, "[restore] 差量解压失败\n");
         g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
         return -1;
@@ -399,12 +410,14 @@ int decompress_pixel_diff(const cmp_data_t *cmp,
 
     size_t y_rle_len = 0, cb_rle_len = 0, cr_rle_len = 0;
     diff->y = rle_decode_zeros(y_decomp, diff->y_len, &y_rle_len);
-    diff->cb = rle_decode_zeros(cb_decomp, diff->cb_len, &cb_rle_len);
-    diff->cr = rle_decode_zeros(cr_decomp, diff->cr_len, &cr_rle_len);
+    diff->cb = (cb_plane_size > 0)
+             ? rle_decode_zeros(cb_decomp, diff->cb_len, &cb_rle_len) : NULL;
+    diff->cr = (cb_plane_size > 0)
+             ? rle_decode_zeros(cr_decomp, diff->cr_len, &cr_rle_len) : NULL;
 
     g_free(y_decomp); g_free(cb_decomp); g_free(cr_decomp);
 
-    if (!diff->y || !diff->cb || !diff->cr) {
+    if (!diff->y || (cb_plane_size > 0 && (!diff->cb || !diff->cr))) {
         fprintf(stderr, "[restore] RLE 解码失败\n");
         g_free(diff->y); g_free(diff->cb); g_free(diff->cr);
         return -1;
@@ -481,8 +494,12 @@ int get_pixel_dims_from_jpeg_head(const uint8_t *jpeg_head, size_t jpeg_head_len
     if (jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK) {
         *width = (int)cinfo.image_width;
         *height = (int)cinfo.image_height;
-        *chroma_width = (int)cinfo.comp_info[1].downsampled_width;
-        *chroma_height = (int)cinfo.comp_info[1].downsampled_height;
+        /* 分量数感知: 灰度 (1 分量) 无色度, 置 0; comp_info 由 libjpeg
+         * 按 num_components 分配, 越界读是未定义行为 */
+        *chroma_width = (cinfo.num_components >= 2)
+                        ? (int)cinfo.comp_info[1].downsampled_width : 0;
+        *chroma_height = (cinfo.num_components >= 2)
+                        ? (int)cinfo.comp_info[1].downsampled_height : 0;
         ret = 0;
     }
 
@@ -574,8 +591,9 @@ int product_derive_dct(restore_product_t *p)
 
     size_t y_sz = (size_t)p->img->width * p->img->height;
     size_t c_sz = (size_t)p->img->chroma_width * p->img->chroma_height;
-    const uint8_t *cb = p->img->data + y_sz;
-    const uint8_t *cr = cb + c_sz;
+    /* 分量数感知: 灰度产物 (色度尺寸 0) 走单分量 FDCT 反演, cb/cr 传 NULL */
+    const uint8_t *cb = (c_sz > 0) ? p->img->data + y_sz : NULL;
+    const uint8_t *cr = (c_sz > 0) ? cb + c_sz : NULL;
 
     return jpeg_encode_pixels_to_dct_direct(p->img->data, cb, cr,
                                             p->img->width, p->img->height,
@@ -768,10 +786,15 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
     /* 让编码器自动生成完整 Huffman 表, 避免 Pillow 的优化表缺失符号 */
     ccinfo.optimize_coding = TRUE;
 
+    /* 分量数感知: 灰度 head (1 分量) 走单平面 grayscale raw-data 编码,
+     * 保证恢复文件与原图格式结构一致 (字节级无损的前提) */
+    int ncomp = (dcinfo.num_components >= 1 && dcinfo.num_components <= 3)
+                ? dcinfo.num_components : 3;
+
     ccinfo.image_width = (JDIMENSION)cur_w;
     ccinfo.image_height = (JDIMENSION)cur_h;
-    ccinfo.input_components = 3;
-    ccinfo.in_color_space = JCS_YCbCr;
+    ccinfo.input_components = ncomp;
+    ccinfo.in_color_space = (ncomp == 1) ? JCS_GRAYSCALE : JCS_YCbCr;
     ccinfo.raw_data_in = TRUE;
 
     jpeg_start_compress(&ccinfo, TRUE);
@@ -779,14 +802,14 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
     int max_v_samp = ccinfo.max_v_samp_factor;
     int lines_per_mcu = max_v_samp * DCTSIZE;
     int y_row_stride = ccinfo.comp_info[0].width_in_blocks * DCTSIZE;
-    int cb_row_stride = ccinfo.comp_info[1].width_in_blocks * DCTSIZE;
-    int cb_samp = ccinfo.comp_info[1].v_samp_factor;
+    int cb_row_stride = (ncomp >= 2) ? ccinfo.comp_info[1].width_in_blocks * DCTSIZE : 0;
+    int cb_samp = (ncomp >= 2) ? ccinfo.comp_info[1].v_samp_factor : 0;
 
     size_t y_buf_sz = (size_t)lines_per_mcu * y_row_stride;
     size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
     uint8_t *y_buf = calloc(y_buf_sz, 1);
-    uint8_t *cb_buf = calloc(cb_buf_sz, 1);
-    uint8_t *cr_buf = calloc(cb_buf_sz, 1);
+    uint8_t *cb_buf = (ncomp >= 2) ? calloc(cb_buf_sz, 1) : NULL;
+    uint8_t *cr_buf = (ncomp >= 2) ? calloc(cb_buf_sz, 1) : NULL;
     JSAMPROW *y_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
     JSAMPROW *cb_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
     JSAMPROW *cr_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
@@ -797,8 +820,10 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
     while (ccinfo.next_scanline < ccinfo.image_height) {
         for (int i = 0; i < lines_per_mcu; i++) {
             y_ptrs[i] = y_buf + (size_t)i * y_row_stride;
-            cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
-            cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+            if (ncomp >= 2) {
+                cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
+                cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+            }
         }
 
         for (int i = 0; i < lines_per_mcu && y_row + i < cur_h; i++) {
@@ -809,7 +834,7 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
                 memset(y_ptrs[i] + copy_w, 0, y_row_stride - copy_w);
         }
         int cb_lines = cb_samp * DCTSIZE;
-        for (int i = 0; i < cb_lines && cb_row + i < cur_ch; i++) {
+        for (int i = 0; ncomp >= 2 && i < cb_lines && cb_row + i < cur_ch; i++) {
             int row = cb_row + i;
             int copy_w = cb_row_stride < cur_cw ? cb_row_stride : cur_cw;
             memcpy(cb_ptrs[i], cur_cb + (size_t)row * cur_cw, copy_w);

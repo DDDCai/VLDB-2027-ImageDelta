@@ -52,10 +52,16 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
         return -1;
     }
 
+    /* 分量数感知: 1=灰度, 3=YCbCr。comp_info/coef_arrays 由 libjpeg
+     * 按 num_components 分配, 访问必须以 ncomp 为界, 越界是未定义行为
+     * (此前灰度图段错误的根源)。 */
+    int ncomp = (cinfo.num_components >= 1 && cinfo.num_components <= 3)
+                ? cinfo.num_components : 1;
+
     int width        = (int)cinfo.output_width;
     int height       = (int)cinfo.output_height;
-    int chroma_width = (int)cinfo.comp_info[1].downsampled_width;
-    int chroma_height= (int)cinfo.comp_info[1].downsampled_height;
+    int chroma_width  = (ncomp >= 2) ? (int)cinfo.comp_info[1].downsampled_width : 0;
+    int chroma_height = (ncomp >= 2) ? (int)cinfo.comp_info[1].downsampled_height : 0;
 
     image_t *img = image_create(width, height, chroma_width, chroma_height);
     if (!img) {
@@ -73,17 +79,17 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
     int lines_per_mcu = max_v_samp * DCTSIZE;
 
     int y_row_stride  = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
-    int cb_row_stride = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
-    int cb_samp = cinfo.comp_info[1].v_samp_factor;
+    int cb_row_stride = (ncomp >= 2) ? cinfo.comp_info[1].width_in_blocks * DCTSIZE : 0;
+    int cb_samp = (ncomp >= 2) ? cinfo.comp_info[1].v_samp_factor : 0;
     int cb_valid_lines = cb_samp * DCTSIZE;
 
     size_t y_buf_size  = (size_t)lines_per_mcu * y_row_stride;
     size_t cb_buf_size = (size_t)lines_per_mcu * cb_row_stride;
 
     uint8_t *y_buf  = malloc(y_buf_size);
-    uint8_t *cb_buf = malloc(cb_buf_size);
-    uint8_t *cr_buf = malloc(cb_buf_size);
-    if (!y_buf || !cb_buf || !cr_buf) {
+    uint8_t *cb_buf = (ncomp >= 2) ? malloc(cb_buf_size) : NULL;
+    uint8_t *cr_buf = (ncomp >= 2) ? malloc(cb_buf_size) : NULL;
+    if (!y_buf || (ncomp >= 2 && (!cb_buf || !cr_buf))) {
         free(y_buf); free(cb_buf); free(cr_buf);
         image_destroy(img);
         jpeg_destroy_decompress(&cinfo);
@@ -120,7 +126,7 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
 
         int cb_lines = cb_valid_lines;
         if (cb_row + cb_lines > chroma_height) cb_lines = chroma_height - cb_row;
-        for (int i = 0; i < cb_lines; i++) {
+        for (int i = 0; ncomp >= 2 && i < cb_lines; i++) {
             memcpy(cb_ptr + (size_t)(cb_row + i) * chroma_width, cb_row_ptrs[i], chroma_width);
             memcpy(cr_ptr + (size_t)(cb_row + i) * chroma_width, cr_row_ptrs[i], chroma_width);
         }
@@ -247,6 +253,42 @@ int jpeg_extract_quant_tables(const uint8_t *head, size_t head_len,
         pos += 2 + seg_len;
     }
     return found;
+}
+
+/**
+ * jpeg_get_num_components - 获取 JPEG head 的分量数 (1=灰度, 3=YCbCr)
+ *
+ * 供 diff/compress/restore 按分量数感知处理 (少分量图的缺失分量
+ * 槽位块数为 0, 量化表等按占位处理)。解析失败返回 -1。
+ */
+int jpeg_get_num_components(const uint8_t *head, size_t head_len)
+{
+    if (!head || head_len < 4) return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+
+    size_t fake_len = head_len + 2;
+    uint8_t *fake = g_malloc(fake_len);
+    if (!fake) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+    memcpy(fake, head, head_len);
+    fake[head_len] = 0xFF;
+    fake[head_len + 1] = 0xD9;
+
+    jpeg_mem_src(&cinfo, fake, fake_len);
+    int ret = -1;
+    if (jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK &&
+        cinfo.num_components >= 1 && cinfo.num_components <= 3)
+        ret = cinfo.num_components;
+
+    jpeg_destroy_decompress(&cinfo);
+    g_free(fake);
+    return ret;
 }
 
 /**
@@ -528,8 +570,10 @@ static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
     int height = (int)cinfo->output_height;
     if (width == 0)  width  = (int)cinfo->image_width;
     if (height == 0) height = (int)cinfo->image_height;
-    int chroma_width  = (int)cinfo->comp_info[1].downsampled_width;
-    int chroma_height = (int)cinfo->comp_info[1].downsampled_height;
+    int chroma_width  = (cinfo->num_components >= 2)
+                        ? (int)cinfo->comp_info[1].downsampled_width : 0;
+    int chroma_height = (cinfo->num_components >= 2)
+                        ? (int)cinfo->comp_info[1].downsampled_height : 0;
 
     image_t *img;
     if (y_only) {
@@ -661,6 +705,14 @@ int jpeg_decode_dct_and_pixels(struct jpeg_decompress_struct *cinfo,
     if (!cinfo)
         return -1;
 
+    /* 分量数感知: dct_coeff_t 固定 3 个分量槽位, 实际分量数以 head 为准
+     * (1=灰度, 3=YCbCr)。超出 ncomp 的槽位置 0 块 (blocks=0, coeffs=NULL),
+     * 下游以 blocks_w[c]==0 判空跳过。comp_info/coef_arrays 由 libjpeg
+     * 按 num_components 分配, 访问必须以 ncomp 为界——越界读是未定义
+     * 行为 (此前灰度图 access_virt_barray 段错误的根源)。 */
+    int ncomp = (cinfo->num_components >= 1 && cinfo->num_components <= 3)
+                ? cinfo->num_components : 3;
+
     /* 熵解码一次, 量化 DCT 系数进入虚拟数组 */
     jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(cinfo);
     if (!coef_arrays) {
@@ -672,8 +724,13 @@ int jpeg_decode_dct_and_pixels(struct jpeg_decompress_struct *cinfo,
     if (dct_out) {
         int blocks_w[3], blocks_h[3];
         for (int c = 0; c < 3; c++) {
-            blocks_w[c] = cinfo->comp_info[c].width_in_blocks;
-            blocks_h[c] = cinfo->comp_info[c].height_in_blocks;
+            if (c < ncomp) {
+                blocks_w[c] = cinfo->comp_info[c].width_in_blocks;
+                blocks_h[c] = cinfo->comp_info[c].height_in_blocks;
+            } else {
+                blocks_w[c] = 0;   /* 灰度等少分量图: 空槽位 */
+                blocks_h[c] = 0;
+            }
         }
 
         dct_coeff_t *dct = dct_coeff_create(blocks_w, blocks_h);
@@ -682,7 +739,7 @@ int jpeg_decode_dct_and_pixels(struct jpeg_decompress_struct *cinfo,
             return -1;
         }
 
-        for (int c = 0; c < 3; c++) {
+        for (int c = 0; c < ncomp; c++) {
             JDIMENSION blocks_per_row = cinfo->comp_info[c].width_in_blocks;
             for (JDIMENSION blk_row = 0;
                  blk_row < cinfo->comp_info[c].height_in_blocks; blk_row++) {
@@ -753,6 +810,14 @@ int jpeg_decode_dct_from_mem(const uint8_t *data, size_t data_len,
     }
 
     int ret = jpeg_read_dct_coefficients(&cinfo, dct_out);
+
+    if (ret != 0) {
+        /* 失败路径只 destroy: 失败可能发生在 read_coefficients 之前
+         * (如非 3 分量拦截), cinfo 未进入可 finish 的状态, finish 会
+         * 触发 ERREXIT → 默认 error_exit 直接 exit 进程 */
+        jpeg_destroy_decompress(&cinfo);
+        return ret;
+    }
 
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
@@ -847,7 +912,10 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
                                    const uint8_t *jpeg_head, size_t jpeg_head_len,
                                    dct_coeff_t **dct_out)
 {
-    if (!y || !cb || !cr || !jpeg_head || jpeg_head_len == 0 || !dct_out) {
+    /* 分量数感知: 灰度 (cb_w/cb_h==0) 时 cb/cr 允许为 NULL, 走单分量
+     * grayscale FDCT, 产物 DCT 分量 1/2 为 0 块空槽位 */
+    if (!y || !jpeg_head || jpeg_head_len == 0 || !dct_out ||
+        (cb_w > 0 && cb_h > 0 && (!cb || !cr))) {
         fprintf(stderr, "[image_utils] jpeg_encode_pixels_to_dct_direct: 无效参数\n");
         return -1;
     }
@@ -888,8 +956,10 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
 
     int max_h = dcinfo.max_h_samp_factor;
     int max_v = dcinfo.max_v_samp_factor;
-    int h_samp[3], v_samp[3];
-    for (int c = 0; c < 3; c++) {
+    int ncomp = (dcinfo.num_components >= 1 && dcinfo.num_components <= 3)
+                ? dcinfo.num_components : 3;
+    int h_samp[3] = {1, 1, 1}, v_samp[3] = {1, 1, 1};
+    for (int c = 0; c < ncomp; c++) {
         h_samp[c] = dcinfo.comp_info[c].h_samp_factor;
         v_samp[c] = dcinfo.comp_info[c].v_samp_factor;
     }
@@ -922,16 +992,16 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
     }
     cinfo.restart_interval = dcinfo.restart_interval;
 
-    cinfo.num_components = 3;
+    cinfo.num_components = ncomp;
     cinfo.max_h_samp_factor = max_h;
     cinfo.max_v_samp_factor = max_v;
     cinfo.image_width = (JDIMENSION)y_w;
     cinfo.image_height = (JDIMENSION)y_h;
-    cinfo.input_components = 3;
-    cinfo.in_color_space = JCS_YCbCr;
+    cinfo.input_components = ncomp;
+    cinfo.in_color_space = (ncomp == 1) ? JCS_GRAYSCALE : JCS_YCbCr;
     cinfo.raw_data_in = TRUE;
 
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         cinfo.comp_info[c].h_samp_factor = h_samp[c];
         cinfo.comp_info[c].v_samp_factor = v_samp[c];
     }
@@ -940,15 +1010,15 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
 
     int lines_per_mcu = max_v * DCTSIZE;
     int y_row_stride = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
-    int cb_row_stride = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
-    int cb_samp = cinfo.comp_info[1].v_samp_factor;
+    int cb_row_stride = (ncomp >= 2) ? cinfo.comp_info[1].width_in_blocks * DCTSIZE : 0;
+    int cb_samp = (ncomp >= 2) ? cinfo.comp_info[1].v_samp_factor : 0;
 
     /* 用 calloc 分配并清零, 确保最后一个 MCU 行中超出图像边界的像素为零 */
     size_t y_buf_sz = (size_t)lines_per_mcu * y_row_stride;
     size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
     uint8_t *y_buf = calloc(y_buf_sz, 1);
-    uint8_t *cb_buf = calloc(cb_buf_sz, 1);
-    uint8_t *cr_buf = calloc(cb_buf_sz, 1);
+    uint8_t *cb_buf = (ncomp >= 2) ? calloc(cb_buf_sz, 1) : NULL;
+    uint8_t *cr_buf = (ncomp >= 2) ? calloc(cb_buf_sz, 1) : NULL;
     JSAMPROW *y_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
     JSAMPROW *cb_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
     JSAMPROW *cr_ptrs = malloc(sizeof(JSAMPROW) * lines_per_mcu);
@@ -958,8 +1028,10 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
     while (cinfo.next_scanline < cinfo.image_height) {
         for (int i = 0; i < lines_per_mcu; i++) {
             y_ptrs[i] = y_buf + (size_t)i * y_row_stride;
-            cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
-            cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+            if (ncomp >= 2) {
+                cb_ptrs[i] = cb_buf + (size_t)i * cb_row_stride;
+                cr_ptrs[i] = cr_buf + (size_t)i * cb_row_stride;
+            }
         }
         for (int i = 0; i < lines_per_mcu && y_row + i < y_h; i++) {
             int row = y_row + i;
@@ -969,7 +1041,7 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
                 memset(y_ptrs[i] + copy_w, 0, y_row_stride - copy_w);
         }
         int cb_lines = cb_samp * DCTSIZE;
-        for (int i = 0; i < cb_lines && cb_row + i < cb_h; i++) {
+        for (int i = 0; ncomp >= 2 && i < cb_lines && cb_row + i < cb_h; i++) {
             int row = cb_row + i;
             int copy_w = cb_row_stride < cb_w ? cb_row_stride : cb_w;
             memcpy(cb_ptrs[i], cb + (size_t)row * cb_w, copy_w);
@@ -991,8 +1063,8 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
 
     int bw[3], bh[3];
     for (int c = 0; c < 3; c++) {
-        bw[c] = cinfo.comp_info[c].width_in_blocks;
-        bh[c] = cinfo.comp_info[c].height_in_blocks;
+        bw[c] = (c < ncomp) ? cinfo.comp_info[c].width_in_blocks : 0;
+        bh[c] = (c < ncomp) ? cinfo.comp_info[c].height_in_blocks : 0;
     }
 
     dct_coeff_t *sim_dct = dct_coeff_create(bw, bh);
@@ -1006,7 +1078,7 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
         return -1;
     }
 
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         JDIMENSION bpr = cinfo.comp_info[c].width_in_blocks;
         for (int row = 0; row < bh[c]; row++) {
             JBLOCKARRAY rbuf = cinfo.mem->access_virt_barray(
@@ -1093,11 +1165,15 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
     /* 注意: 不调用 jpeg_read_coefficients。假 JPEG 的 scan 数据只有 0x00,
      * jpeg_read_coefficients 会消费它并污染 dcinfo 的 Huffman 解码状态,
      * 导致 jpeg_copy_critical_parameters 传给编码器被污染的参数。 */
-    /* ---- 第2步: 解析采样因子 ---- */
+    /* ---- 第2步: 解析分量数与采样因子 ----
+     * comp_info 由 libjpeg 按 num_components 分配, 访问必须以 ncomp
+     * 为界 (灰度 head 只有 1 个分量槽, 越界读是未定义行为) */
+    int ncomp = (dcinfo.num_components >= 1 && dcinfo.num_components <= 3)
+                ? dcinfo.num_components : 3;
     int max_h = dcinfo.max_h_samp_factor;
     int max_v = dcinfo.max_v_samp_factor;
-    int h_samp[3], v_samp[3];
-    for (int c = 0; c < 3; c++) {
+    int h_samp[3] = {1, 1, 1}, v_samp[3] = {1, 1, 1};
+    for (int c = 0; c < ncomp; c++) {
         h_samp[c] = dcinfo.comp_info[c].h_samp_factor;
         v_samp[c] = dcinfo.comp_info[c].v_samp_factor;
     }
@@ -1156,14 +1232,17 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
     }
     cinfo.restart_interval = dcinfo.restart_interval;
 
-    /* ---- 第4步: 修正压缩器参数匹配 dct ---- */
-    cinfo.num_components = 3;
+    /* ---- 第4步: 修正压缩器参数匹配 dct ----
+     * 分量数以 head 为准 (jpeg_copy_critical_parameters 已按 head 的
+     * num_components 复制 comp_info), 灰度 head → 单分量编码,
+     * 保证恢复文件与原图格式结构一致 (字节级无损的前提) */
+    cinfo.num_components = ncomp;
     cinfo.max_h_samp_factor = max_h;
     cinfo.max_v_samp_factor = max_v;
     cinfo.image_width = dcinfo.image_width;
     cinfo.image_height = dcinfo.image_height;
 
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         cinfo.comp_info[c].h_samp_factor = h_samp[c];
         cinfo.comp_info[c].v_samp_factor = v_samp[c];
     }
@@ -1173,9 +1252,11 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
     JBLOCKROW data_bufs[3] = {NULL, NULL, NULL};
     JBLOCKROW *jbrow_ptrs[3] = {NULL, NULL, NULL};
 
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         JDIMENSION bw = (JDIMENSION)dct->blocks_w[c];
         JDIMENSION bh = (JDIMENSION)dct->blocks_h[c];
+
+        if (bw == 0 || bh == 0 || !dct->coeffs[c]) goto encode_fail;
 
         JDIMENSION padded_bw = bw;
         JDIMENSION padded_bh = bh;
@@ -1250,8 +1331,8 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
         coe[c]->dirty           = 0;
     }
 
-    coe[2]->next = coe[1];
-    coe[1]->next = coe[0];
+    for (int c = ncomp - 1; c > 0; c--)
+        coe[c]->next = coe[c - 1];
     coe[0]->next = NULL;
 
     /* ---- 第6步: 编码 JPEG ---- */
@@ -1303,7 +1384,7 @@ encode_fail:
         g_free(data_bufs[c]);
     }
     jpeg_destroy_compress(&cinfo);
-    jpeg_finish_decompress(&dcinfo);
+    /* dcinfo 已共享内部 barray (见正常路径注释): 不能 finish, 直接 destroy */
     jpeg_destroy_decompress(&dcinfo);
     g_free(fake_jpeg);
     g_free(outbuf);

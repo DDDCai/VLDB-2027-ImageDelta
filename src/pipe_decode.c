@@ -58,6 +58,10 @@ int pipe_decode_dct_process(pipe_item_t *item)
         return -1;
     }
 
+    /* 分量数在此采集 (1=灰度, 3=YCbCr): 解码时已知的事实随 item 传播,
+     * 下游 diff/compress 直接消费, 不再重复解析 head */
+    item->ncomp = (uint8_t)cinfo.num_components;
+
     /* 提取 JPEG 头部 (像素 pipe 重建 cinfo / 恢复模式重编码用) */
     if (jpeg_extract_head(item->raw_data, item->raw_size,
                           &item->jpeg_head, &item->jpeg_head_len) != 0) {
@@ -69,7 +73,10 @@ int pipe_decode_dct_process(pipe_item_t *item)
     /* 单次熵解码, 量化 DCT 系数进入 item->dct */
     if (jpeg_read_dct_coefficients(&cinfo, &item->dct) != 0) {
         fprintf(stderr, "[pipe_dct_decode] DCT 解码失败: %s\n", item->filepath);
-        jpeg_finish_decompress(&cinfo);
+        /* 失败路径只 destroy: jpeg_finish_decompress 要求解码已完整推进
+         * (如 read_coefficients 之前的失败, cinfo 仍处 DSTATE_READY,
+         * finish 会触发 libjpeg ERREXIT "improper call in state 202" →
+         * 默认 error_exit 直接 exit 整个进程)。destroy 在任何状态合法。 */
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
