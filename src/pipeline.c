@@ -227,14 +227,15 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     g_pipeline_input_dir = input_dir;
 
     /* 注册管道阶段 (decode 拆为 dct_decode + pixel_decode 两 pipe)
-     * read/search 用自定义线程 (reload 打回机制: 双输入队列/统一打回/收尾同步) */
+     * read/search 用自定义线程 (reload 打回机制: 双输入队列/统一打回/收尾同步),
+     * process 槽位为 NULL (各自线程函数内部调用带出参的 process 实现) */
     static pipe_stage_t stages[] = {
         { "read",          NULL,                       pipe_read_stage_thread  },
         { "dct_decode",    pipe_decode_dct_process,    NULL },   /* 熵解码 → DCT 系数 */
         { "pixel_decode",  pipe_decode_pixel_process,  NULL },   /* DCT 系数 → 像素 (不需要时空走) */
         { "feature",       pipe_feature_process,       NULL },   /* thread_func 按方法设置 ↓ */
         { "select",        pipe_select_process,        NULL },   /* 统一线性变换选择 */
-        { "search",        pipe_search_process,        pipe_search_stage_thread },
+        { "search",        NULL,                       pipe_search_stage_thread },
         { "diff",          pipe_diff_process,          NULL },
         { "compress",      pipe_compress_process,      NULL },
         { "write",         write_stage_wrapper,        NULL },

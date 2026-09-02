@@ -86,6 +86,12 @@ gboolean search_reload_kick_cur(pipe_item_t *cur, const char *base_filepath)
     return first;
 }
 
+void search_reload_kick_rematch(pipe_item_t *cur)
+{
+    cur->reload_state = RELOAD_CUR;
+    g_recur_inflight++;
+}
+
 void search_reload_send_request(int type, const char *base_filepath,
                                 pipe_item_t *cur)
 {

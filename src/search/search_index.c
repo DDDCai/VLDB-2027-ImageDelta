@@ -187,16 +187,19 @@ void search_index_cleanup(void)
 gboolean search_candidate_better(const base_quality_info_t *a,
                                  const base_quality_info_t *b)
 {
-    /* 1. 压缩状态: 未压缩(0) > 无损(1) > 有损(2), 数值小者优 */
+    /* 1. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高 (最高优先级:
+     *    差量方向不对称——高质量 base 的差量 ≈ 量化噪声 (高度可压),
+     *    低质量 base 的差量 ≈ 全部高频细节 (接近反压缩临界), §7.9) */
+    if (a->lum_quant_sum != b->lum_quant_sum)
+        return a->lum_quant_sum < b->lum_quant_sum;
+    /* 2. 链纯度: 无损(0) 优于 有损(1)——保证 DCT_SUB 无损链可用性;
+     *    高质量有损 base 赢过低质量无损 base 是本次序的既定权衡 */
     if (a->state != b->state)
         return a->state < b->state;
-    /* 2. 差量链层数 (§7.7): 低者优——有损链的损失放大与恢复端递归
+    /* 3. 差量链层数 (§7.7): 低者优——有损链的损失放大与恢复端递归
      *    代价都随层数增长, 同状态候选间先保证链最短 */
     if (a->chain_depth != b->chain_depth)
         return a->chain_depth < b->chain_depth;
-    /* 3. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高 */
-    if (a->lum_quant_sum != b->lum_quant_sum)
-        return a->lum_quant_sum < b->lum_quant_sum;
     /* 4. 尺寸: Y 像素面积 (w×h) 越大越优先 (裁剪场景下大 base
      *    覆盖冗余更大); 不用文件字节数, 它混入压缩质量因素 */
     if (a->pixel_count != b->pixel_count)
@@ -270,8 +273,8 @@ int search_index_vote_best(const pipe_item_t *item,
             best_count = cnt;
     }
 
-    /* 第二遍: 最高票并列者中按 (未压缩>无损>有损, 低层数, 高质量,
-     * 大尺寸) tie-break 选优。先到者保底填入 (信息缺失时保持确定性),
+    /* 第二遍: 最高票并列者中按 (高质量 > 无损 > 低层数 > 大尺寸)
+     * tie-break 选优。先到者保底填入 (信息缺失时保持确定性),
      * 后续更优者覆盖。 */
     gboolean have_best = FALSE;
     base_quality_info_t best_q = { ITEM_LOSSY, CHAIN_MAX_DEPTH, UINT64_MAX, 0 };
@@ -309,7 +312,13 @@ void search_index_publish(pipe_item_t *item)
     }
 
     /* 保存特征副本 (常驻, 永不逐出): reload 恢复 item 特征字段 +
-     * 并列候选 tie-break 比较用 */
+     * 并列候选 tie-break 比较用。
+     * 副本已存在时 (reload/交换后的重 publish) 继承其 child_count——
+     * 该计数是永不回退的引用痕迹, 重入库不得清零 (§7.9)。 */
+    item_feature_record_t *old =
+        (item_feature_record_t *)g_hash_table_lookup(g_feat_records, item->filepath);
+    uint32_t child_count = old ? old->child_count : 0;
+
     item_feature_record_t *rec = g_new(item_feature_record_t, 1);
     memcpy(rec->features, item->features, sizeof(rec->features));
     memcpy(rec->feat_x,   item->feat_x,   sizeof(rec->feat_x));
@@ -318,7 +327,68 @@ void search_index_publish(pipe_item_t *item)
     rec->chain_depth = item->chain_depth;
     rec->lum_quant_sum = item->lum_quant_sum;
     rec->pixel_count = pixel_area(item->image);
+    rec->child_count = child_count;
     g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
+}
+
+/**
+ * feature_bucket_remove - 从单个索引表中移除 filepath 的特征条目
+ * steal 模式保留原 key 指针 (与 insert_feature 的 steal 模式一致):
+ * 桶非空则原 key 重插, 桶空则释放 key。
+ */
+static void feature_bucket_remove(GHashTable *feat_table,
+                                  const feature_t *feat,
+                                  const char *filepath)
+{
+    GList *filepaths = (GList *)g_hash_table_lookup(feat_table, feat);
+    if (!filepaths) return;
+
+    for (GList *l = filepaths; l; l = l->next) {
+        if (strcmp((const char *)l->data, filepath) == 0) {
+            g_free(l->data);
+            filepaths = g_list_delete_link(filepaths, l);
+            break;
+        }
+    }
+
+    gpointer old_key = NULL;
+    g_hash_table_lookup_extended(feat_table, feat, &old_key, NULL);
+    g_hash_table_steal(feat_table, feat);
+    if (filepaths) {
+        g_hash_table_insert(feat_table, old_key, filepaths);
+    } else {
+        g_free(old_key);   /* 空桶: 释放 key */
+    }
+}
+
+void search_index_remove(pipe_item_t *item)
+{
+    for (int i = 0; i < NUM_FEATURES; i++) {
+        feature_bucket_remove(g_feat_tables[i], &item->features[i],
+                              item->filepath);
+    }
+    g_hash_table_remove(g_feat_records, item->filepath);
+}
+
+/* ============================================================
+ *  子代引用计数 (角色交换安全门, §7.9)
+ * ============================================================ */
+
+void search_index_child_count_inc(const char *filepath)
+{
+    item_feature_record_t *rec =
+        (item_feature_record_t *)g_hash_table_lookup(g_feat_records, filepath);
+    /* 副本必然存在 (能被匹配到的图必然已 publish); 防御性忽略 */
+    if (rec && rec->child_count < UINT32_MAX)
+        rec->child_count++;
+}
+
+uint32_t search_index_child_count_get(const char *filepath)
+{
+    item_feature_record_t *rec =
+        (item_feature_record_t *)g_hash_table_lookup(g_feat_records, filepath);
+    /* 副本缺失按"已被引用"最保守处理 (阻止交换) */
+    return rec ? rec->child_count : UINT32_MAX;
 }
 
 gboolean search_index_record_restore(pipe_item_t *item)
@@ -383,7 +453,7 @@ void search_write_fallback_publish(pipe_item_t *item)
                                                          item->filepath);
         if (rec) {
             rec->chain_depth = 1;
-            rec->state = ITEM_UNCOMPRESSED;
+            rec->state = ITEM_LOSSLESS;
         }
     }
 

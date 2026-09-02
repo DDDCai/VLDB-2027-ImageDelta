@@ -219,6 +219,16 @@ void search_item_table_store(pipe_item_t *item)
     check_and_evict();
 }
 
+void search_item_table_remove(pipe_item_t *item)
+{
+    if (!item) return;
+    /* 内存统计与 check_and_evict 同款手动扣减 (value_destroy 只做 ref--) */
+    size_t mem = pipe_item_estimate_memory(item);
+    if (g_hash_table_remove(g_item_table, item->filepath))
+        g_item_table_memory -= (gint64)mem;
+    /* 表引用已随 remove 释放; item 若仍被 pipeline/held 引用则存活 */
+}
+
 pipe_item_t *search_item_table_acquire(const char *filepath)
 {
     if (!filepath) return NULL;

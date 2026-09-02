@@ -44,6 +44,12 @@ typedef struct {
     int          chain_depth;    /* 差量链层数 (write 权威化同步, §7.7) */
     uint64_t     lum_quant_sum;  /* 亮度量化表总和 (小 = 质量高) */
     uint64_t     pixel_count;    /* Y 像素尺寸 width×height (大 = 优先) */
+    uint32_t     child_count;    /* 已被 settle 为 base 的次数 (§7.9)。
+                                 * 永不回退的保守计数: search 阶段认定差量
+                                 * 即 +1, 即使 write 阶段反压缩放弃也保留
+                                 * (base_path 引用关系已不可回改)。记录在
+                                 * 常驻副本 (永不逐出), 供角色交换安全门
+                                 * 判定"是否存在子代引用"。 */
 } item_feature_record_t;
 
 /* base 候选优劣比较信息 (item 在表中的实时值, 或被逐出者的常驻副本) */
@@ -55,11 +61,11 @@ typedef struct {
 } base_quality_info_t;
 
 /* 候选优劣比较: 返回 TRUE = a 优于 b。
- * 规则 (逐级比较): 压缩状态 (未压缩 > 无损 > 有损) →
- * 差量链层数 (小者优先, 保证有损链/恢复链最短, §7.7) →
- * 质量 (亮度量化表总和越小质量越高) → 尺寸 (Y 像素面积 w×h 越大越
- * 优先——大图做 base 对裁剪变体的覆盖冗余更大; 不用文件字节数,
- * 它混入了压缩质量因素)。
+ * 规则 (逐级比较): 质量 (亮度量化表总和越小质量越高, 最高优先级——
+ * 高质量 base 的差量方向收益最大, §7.9) → 链纯度 (无损 > 有损,
+ * 保证 DCT_SUB 无损链的可用性) → 差量链层数 (小者优先, 保证有损链/
+ * 恢复链最短, §7.7) → 尺寸 (Y 像素面积 w×h 越大越优先——大图做 base
+ * 对裁剪变体的覆盖冗余更大; 不用文件字节数, 它混入了压缩质量因素)。
  * 全部相等返回 FALSE (保持先到先得, 结果稳定)。 */
 gboolean search_candidate_better(const base_quality_info_t *a,
                                  const base_quality_info_t *b);
@@ -69,14 +75,29 @@ void     search_index_cleanup(void);
 
 /* 特征投票匹配 (要求持锁): 每个 feature 在对应索引表中独立匹配
  * (排除自身), 统计各 filepath 命中次数, 取最多者; 最高票并列时按
- * search_candidate_better 规则选优 (未压缩 > 无损 > 低层数 > 高质量 >
- * 大尺寸), 被逐出的候选经常驻特征副本参与比较。
+ * search_candidate_better 规则选优 (高质量 > 无损 > 低层数 > 大尺寸),
+ * 被逐出的候选经常驻特征副本参与比较。
  * 返回 best 的票数 (0 = 无匹配); best_filepath 恒被填写 (无匹配为空串)。 */
 int      search_index_vote_best(const pipe_item_t *item,
                                 char *best_filepath, size_t best_size);
 
-/* 入库配套: 特征加入全部索引表 + 保存常驻特征副本 (要求持锁) */
+/* 入库配套: 特征加入全部索引表 + 保存常驻特征副本 (要求持锁)。
+ * 副本已存在时 (reload/交换后的重 publish) 继承其 child_count。 */
 void     search_index_publish(pipe_item_t *item);
+
+/* 从全部特征索引表移除 item 的特征条目, 并删除常驻特征副本
+ * (要求持锁)。供角色交换打回重匹配使用: 打回途中该图不可被匹配
+ * (避免其 item 已从 g_item_table 移除后被匹配而误触发 reload),
+ * 重归 search 入库时经 publish 干净重建。 */
+void     search_index_remove(pipe_item_t *item);
+
+/* 子代引用计数 (角色交换安全门, §7.9; 要求持锁):
+ * settle 认定 base 时 +1, 永不回退; 记录在常驻副本 (永不逐出)。 */
+void     search_index_child_count_inc(const char *filepath);
+
+/* 查询子代引用计数 (要求持锁); 副本缺失返回 UINT32_MAX
+ * (按"已被引用"最保守处理, 阻止交换)。 */
+uint32_t search_index_child_count_get(const char *filepath);
 
 /* reload 后从常驻副本恢复 item 的特征字段 (要求持锁;
  * 返回 FALSE = 副本缺失, 调用方告警) */
@@ -104,6 +125,12 @@ pipe_item_t *search_item_table_hold(const char *filepath);
  * 计入内存统计, 超限则 LRU 逐出最近最少访问的 50% (要求持锁) */
 void         search_item_table_store(pipe_item_t *item);
 
+/* 精确移除单个 item (要求持锁): 释放表持有的引用 (ref_count--),
+ * 扣减内存统计。item 本身不销毁 (调用方通过其他引用继续持有)。
+ * 供角色交换打回重匹配使用: 先移出表, 重归 search 入库时干净 store,
+ * 避免对已在表中的 item 重复 store (ref/内存双计)。 */
+void         search_item_table_remove(pipe_item_t *item);
+
 /* 查表并增加引用 (自行加锁; 供 diff 端 take_held_base 回退路径使用)。
  * base 不在表中返回 NULL——reload 打回机制保证正常流程下 diff 到达时
  * base 必已重新入库, NULL 由调用方按现有失败路径降级。 */
@@ -127,6 +154,12 @@ gboolean search_reload_base_failed(const char *filepath);
  * RELOAD_REQ_BASE + RELOAD_REQ_CUR); 后续触发者 (base 正在 reload)
  * 返回 FALSE (只发 CUR 请求)。同时把 cur 标记为 RELOAD_CUR 并计在途数。 */
 gboolean search_reload_kick_cur(pipe_item_t *cur, const char *base_filepath);
+
+/* 纯重匹配打回登记 (要求持锁): 把 cur 标记为 RELOAD_CUR 并计在途数,
+ * 不涉及任何 base 的 reload (不发 BASE 请求、不动 pending 集合)。
+ * 供角色交换使用: 原 base 打回重归 search 重新投票匹配, 以捕获打回
+ * 窗口期间新入库的更优 base。调用方随后锁外发送 RELOAD_REQ_CUR。 */
+void     search_reload_kick_rematch(pipe_item_t *cur);
 
 /* 向 read 发送 reload 请求 (要求未持锁)。反馈队列容量远大于流水线在途
  * item 总量 (见 RELOAD_QUEUE_LIMIT), push 不会阻塞, 不构成

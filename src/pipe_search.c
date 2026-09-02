@@ -13,6 +13,10 @@
  * 匹配规则: 使用 NUM_FEATURES 个独立哈希表, 每个 feature 索引一个表,
  * 统计每个 filepath 在所有匹配结果中出现的次数, 选出现次数最多者;
  * 达到 SEARCH_MATCH_THRESHOLD 才认为相似, 否则作为 base 入库。
+ * 并列最高票按"高质量 > 无损 > 低层数 > 大尺寸"选优;
+ * cur 质量更优且 base 为未引用的原图时触发角色交换 (§7.9):
+ * cur 转为 base 入库, 原 base 打回流水线头部 (RELOAD_CUR 纯队列搬运)
+ * 重归 search 重新投票匹配——打回窗口期间可能有更优 base 入库。
  *
  * reload 打回机制 (详见 search_reload.c): 匹配到的 base 被 LRU 逐出时,
  * cur 打回流水线头部, base 经 read 重读后回到本阶段重新入库。
@@ -25,6 +29,8 @@
 #include <string.h>
 #include "image_dedup.h"
 #include "search/search_internal.h"
+
+#define VOTES_THRESHOLD 2
 
 /* ============================================================
  *  入库编排
@@ -57,21 +63,27 @@ static void settle_item_locked(pipe_item_t *item)
  *
  * 1. 持有 base 引用 (held_base, ref_count 已++, 防止 cur 在 diff 前
  *    被 LRU 逐出; diff 阶段经 take_held_base 消费)
- * 2. 变换检测预计算: votes < 2 → 视为未匹配 (差量链规则要求选 base
+ * 2. 变换检测预计算: votes < VOTES_THRESHOLD → 视为未匹配 (差量链规则要求选 base
  *    时即判定链性质, 判定必须在 search 闭合)
- * 3. 压缩状态三态预判 (宽松链策略; 按 CLI -m 压缩策略分派: 纯 DCT
+ * 3. 角色交换 (§7.9): cur 质量更优且 base 为未引用的原图 → 交换,
+ *    cur 转为 base 入库, 原 base 原地转为差量项经 *reinjected_out
+ *    交还调用方锁外重注入
+ * 4. 压缩状态二态预判 (宽松链策略; 按 CLI -m 压缩策略分派: 纯 DCT
  *    模式下无损条件不满足同样视为未匹配直接不压缩, 纯像素模式一律
  *    预判有损)
- * 4. 入库
+ * 5. 入库
  *
- * votes < 2 或纯 DCT 模式下无损条件不满足时, 弃用的 base 引用经
- * *dropped_base_out 交还调用方, 必须在锁外释放 (search_item_table_release
- * 内部会加锁, 锁内调用 = 非递归锁自死锁, search 全程持锁)。
+ * votes < VOTES_THRESHOLD 或纯 DCT 模式下无损条件不满足时 (以及角色
+ * 交换弃用原 base 时), 弃用的 base 引用经 *dropped_base_out 交还调用方,
+ * 必须在锁外释放 (search_item_table_release 内部会加锁, 锁内调用 =
+ * 非递归锁自死锁, search 全程持锁)。
  */
 static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
-                                  pipe_item_t **dropped_base_out)
+                                  pipe_item_t **dropped_base_out,
+                                  pipe_item_t **reinjected_out)
 {
     *dropped_base_out = NULL;
+    *reinjected_out = NULL;
 
     /* base 可用: 立即持有引用 (防止 cur 在 diff 前被 LRU 逐出 base) */
     item->held_base = search_item_table_hold(best_filepath);
@@ -89,12 +101,12 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
     if (item->held_base->image) {
         votes = search_transform_detect(item, item->held_base,
                                         &rot, &flip, &tox, &toy);
-        if (votes < 2) {
+        if (votes < VOTES_THRESHOLD) {
             DPRINTF("[pipe_search] %s → 变换检测不可靠 (票数=%d), 视为未匹配, 按 base 保留\n",
                     item->filepath, votes);
             item->match_filepath[0] = '\0';
-            item->state = ITEM_UNCOMPRESSED;   /* 原图保留: 未压缩 */
-            item->chain_depth = 1;             /* 未压缩: 第 1 层 */
+            item->state = ITEM_LOSSLESS;       /* 原图保留: 无损链 */
+            item->chain_depth = 1;             /* 原图: 第 1 层 */
             *dropped_base_out = item->held_base;
             item->held_base = NULL;
             settle_item_locked(item);
@@ -106,6 +118,101 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
     item->trans_flip = (int8_t)flip;
     item->trans_ox   = tox;
     item->trans_oy   = toy;
+
+    /* ---- 角色交换 (§7.9): 差量方向不对称的流式修复 ----
+     * 高质量 cur 对低质量 base 的差量 ≈ 全部高频细节 (接近反压缩临界),
+     * 低质量对高质量的差量 ≈ 量化噪声 (高度可压)——cur 质量更优时交换
+     * base/cur 角色: cur 以未压缩 base 入库, 原 base 打回流水线头部
+     * (RELOAD_CUR, 纯队列搬运零重算) 重归 search **重新投票匹配**。
+     *
+     * 为什么打回重匹配而非就地绑定 cur 为 base: 打回窗口期间可能有
+     * 更高质量的图到来并入库 (甚至与 cur 再发生交换), 预绑定会锁定
+     * 当时的次优 base——重归 search 后由完整的匹配+交换判定流程在
+     * 当时的全局索引上重新决策, base 单调向最优收敛。
+     *
+     * 安全门 (全部满足才交换):
+     *   a. cur 质量严格更优 (lum_quant_sum 更小);
+     *   b. base->match_filepath 空 = 从未被差量压缩 (原图形态);
+     *   c. base->chain_depth == 1 (排除 reload 回来的差量图——重读的
+     *      item match 恒空, 靠层数区分);
+     *   d. 副本 child_count == 0 (无任何子代 base_path 引用——计数
+     *      永不回退, 含 search 预判差量但 write 放弃的保守残留);
+     *   e. base->ref_count == 2 = 表(1) + 本 cur 的 held(1): 第一次
+     *      流转的 pipeline 引用已在 write 末尾释放——保证 base 的首次
+     *      write 已完成 (item 静止在表中、diff 数据已清), 打回是独占
+     *      的第二次流转; 否则同一对象会同时处于两个下游队列, 被两个
+     *      阶段线程并发处理 (数据竞争);
+     *   f. 双方都有 image (变换检测需要宽高; imdedup 不解码像素,
+     *      不交换);
+     *   g. (原base→cur) 方向的变换检测 votes 达标 (重匹配的差量可行
+     *      性由重归 search 后的完整流程判定, 此处仅作前置预估);
+     *   h. 交换对须为恒等对齐 (DCT_SUB) 且非纯像素模式: 方向不对称的
+     *      收益只存在于 DCT_SUB——无损差量从"cur 全部高频细节"变为
+     *      "量化噪声" (极小); SQ 有损路径的像素差量 |cur−base| 方向
+     *      近对称, 且熵分类动态阈值正比于 cur 原图大小, 高质量 cur
+     *      阈值更高差量反而更小, 交换可能负收益。
+     *
+     * 引用配平: cur 弃用对原 base 的持有引用 (锁外释放); 原 base 先从
+     * 表移除 (表引用释放) 再 ++ref_count 作为打回流转的 pipeline 引用
+     * (重归 search 入库 store 时正好 1→2, 记账连续; write 末尾释放)。
+     *
+     * 索引/副本移除: 打回途中原 base 不可被匹配——item 已移出表, 若
+     * 仍留在索引中被其他 cur 匹配会误触发 reload 打回, 与本打回冲突
+     * (同一 item 双身)。重归 search 入库时经 publish/store 干净重建,
+     * child_count 无信息丢失 (门控 d 恒为 0)。
+     *
+     * 死锁规避: 打回项经 *reinjected_out 交还调用方锁外发送——
+     * 与现有 reload 请求的锁外发送模式一致 (持 g_search_mutex 时做
+     * 队列操作是隐患; 反馈队列大容量, push 不阻塞)。 */
+    if (item->lum_quant_sum < item->held_base->lum_quant_sum &&
+        item->held_base->match_filepath[0] == '\0' &&
+        item->held_base->chain_depth == 1 &&
+        item->held_base->ref_count == 2 &&   /* 表(1)+held(1): 首次 write 已完成 */
+        item->held_base->image != NULL && item->image != NULL &&
+        search_index_child_count_get(best_filepath) == 0) {
+        pipe_item_t *old_base = item->held_base;
+        int rot2 = 0, flip2 = 0;
+        int16_t tox2 = 0, toy2 = 0;
+        int votes2 = search_transform_detect(old_base, item,
+                                             &rot2, &flip2, &tox2, &toy2);
+        int swapped_lossless = (rot2 == 0 && flip2 == 0 &&
+                                tox2 % 8 == 0 && toy2 % 8 == 0);
+        /* 交换仅当交换对走 DCT_SUB (无损方向收益), 纯像素模式不交换 */
+        gboolean mode_ok = (g_compress_mode != COMPRESS_MODE_PIXEL) &&
+                           swapped_lossless;
+
+        if (votes2 >= VOTES_THRESHOLD && mode_ok) {
+            DPRINTF("[pipe_search] %s → 角色交换: cur 质量更优 (quant_sum %lu < %lu), "
+                    "cur 转为 base, 原 base 打回重匹配 (votes=%d)\n",
+                    item->filepath, (unsigned long)item->lum_quant_sum,
+                    (unsigned long)old_base->lum_quant_sum, votes2);
+
+            /* ① cur (高质量) 转为未压缩 base: 原图保留 = 无损链, 第 1 层 */
+            item->match_filepath[0] = '\0';
+            item->trans_rot = item->trans_flip = 0;
+            item->trans_ox = item->trans_oy = 0;
+            item->state = ITEM_LOSSLESS;
+            item->chain_depth = 1;
+            settle_item_locked(item);
+
+            /* ② 原 base 打回重匹配: 移出索引与表 (保持原图 state/层数
+             * 语义), ++ref_count 为打回流转的 pipeline 引用 (remove 后
+             * ref = held(1), ++ 后 = 2; 重归 search 入库 store 正好
+             * 1→2 连续记账), 置统计修正标记与在途计数 */
+            search_index_remove(old_base);
+            search_item_table_remove(old_base);
+            old_base->ref_count++;
+            old_base->swapped_recompress = 1;   /* write 端统计净额修正标记 */
+            search_reload_kick_rematch(old_base);
+            g_exp_stats.swap_images++;
+
+            /* ③ 弃用 cur 对原 base 的持有引用 + 交还打回项 (锁外发送) */
+            *dropped_base_out = old_base;
+            item->held_base = NULL;
+            *reinjected_out = old_base;
+            return;
+        }
+    }
 
     /* 差量链层数 (§7.7): base 层数 + 1。base 的层数可能已被 write 阶段
      * 权威化 (回退修正), 此处取到的是当前最新值; 若 base 的 write 尚未
@@ -121,7 +228,7 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
      *   与 votes<2 的处理路径一致 (base 引用同样锁外释放)。
      * - PIXEL (纯像素模式): 匹配成功一律走 SIGNED_QUANT (LOSSY),
      *   即使满足无损条件也不走 DCT_SUB。
-     * 预判偏差 (diff 失败/反压缩) 只会向"未压缩"修正 (write 权威化) */
+     * 预判偏差 (diff 失败/反压缩) 只会向"无损"修正 (write 权威化) */
     int lossless_path = (rot == 0 && flip == 0 &&
                          tox % 8 == 0 && toy % 8 == 0);
 
@@ -131,8 +238,8 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
                 item->filepath, rot, flip, tox, toy,
                 item->held_base->state == ITEM_LOSSY);
         item->match_filepath[0] = '\0';
-        item->state = ITEM_UNCOMPRESSED;   /* 原图保留: 未压缩 */
-        item->chain_depth = 1;             /* 未压缩: 第 1 层 */
+        item->state = ITEM_LOSSLESS;       /* 原图保留: 无损链 */
+        item->chain_depth = 1;             /* 原图: 第 1 层 */
         *dropped_base_out = item->held_base;
         item->held_base = NULL;
         settle_item_locked(item);
@@ -145,6 +252,10 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
         item->state = ITEM_LOSSLESS;
     else
         item->state = ITEM_LOSSY;
+
+    /* 正常差量路径: base 子代引用计数 +1 (§7.9, 永不回退的保守计数:
+     * 即使后续 write 反压缩放弃也保留——它将作为角色交换的安全门) */
+    search_index_child_count_inc(best_filepath);
 
     settle_item_locked(item);
 }
@@ -171,9 +282,10 @@ int pipe_search_init(void)
     return 0;
 }
 
-int pipe_search_process(pipe_item_t *item)
+int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
 {
     if (!item) return -1;
+    *reinjected_out = NULL;
 
     /* reload 完成的 base: 重新入库并终止流转, 不进入下游 */
     if (item->reload_state == RELOAD_BASE)
@@ -181,9 +293,12 @@ int pipe_search_process(pipe_item_t *item)
 
     g_mutex_lock(&g_search_mutex);
 
-    /* 打回在途的 cur 到达 (经 read→decode→select 回流), 释放在途计数 */
-    if (item->reload_state == RELOAD_CUR)
+    /* 打回在途的 cur 到达 (经 read→decode→select 回流), 释放在途计数;
+     * 恢复正常语义 (重查后按普通 item settle/流转) */
+    if (item->reload_state == RELOAD_CUR) {
         search_reload_inflight_dec();
+        item->reload_state = RELOAD_NONE;
+    }
 
     /* ① 特征索引投票匹配: 每个 feature 在自己的表中独立匹配 (排除
      * 自身), 取命中次数最多的 filepath */
@@ -194,8 +309,8 @@ int pipe_search_process(pipe_item_t *item)
     /* ② 未达阈值: 未匹配, 清空 match, 作为 base 入库 */
     if (best_count < SEARCH_MATCH_THRESHOLD) {
         item->match_filepath[0] = '\0';
-        item->state = ITEM_UNCOMPRESSED;
-        item->chain_depth = 1;             /* 未压缩: 第 1 层 (§7.7) */
+        item->state = ITEM_LOSSLESS;
+        item->chain_depth = 1;             /* 原图: 第 1 层 (§7.7) */
         DPRINTF("[pipe_search] 当前图: %s → 未找到可靠相似图片 (匹配特征数=%d, 阈值=%d), 作为 base 入库\n",
                item->filepath, best_count, SEARCH_MATCH_THRESHOLD);
         settle_item_locked(item);
@@ -210,13 +325,15 @@ int pipe_search_process(pipe_item_t *item)
     search_index_debug_dump_matched(item, best_filepath);
 
     /* ③ base 可用 (在 g_item_table 中): 持有引用 + 变换检测预计算 +
-     * 压缩状态预判 + 入库 */
+     * 角色交换判定 + 压缩状态预判 + 入库 */
     if (search_item_table_find(best_filepath)) {
         pipe_item_t *dropped_base = NULL;
-        settle_matched_locked(item, best_filepath, &dropped_base);
+        pipe_item_t *reinjected = NULL;
+        settle_matched_locked(item, best_filepath, &dropped_base, &reinjected);
         g_mutex_unlock(&g_search_mutex);
-        if (dropped_base)   /* votes<2 弃用的 base 引用, 锁外释放 */
+        if (dropped_base)   /* 弃用的 base 引用, 锁外释放 */
             search_item_table_release(dropped_base);
+        *reinjected_out = reinjected;
         return 0;
     }
 
@@ -225,8 +342,8 @@ int pipe_search_process(pipe_item_t *item)
         DPRINTF("[pipe_search] 匹配的 base 曾 reload 失败, 视为未匹配: %s\n",
                 best_filepath);
         item->match_filepath[0] = '\0';
-        item->state = ITEM_UNCOMPRESSED;
-        item->chain_depth = 1;             /* 未压缩: 第 1 层 (§7.7) */
+        item->state = ITEM_LOSSLESS;
+        item->chain_depth = 1;             /* 原图: 第 1 层 (§7.7) */
         settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
         return 0;
@@ -328,7 +445,8 @@ gpointer pipe_search_stage_thread(gpointer arg)
             /* per-item 计时: 只统计实际匹配/入库/打回处理, 不含空闲等待,
              * 与其他阶段的 CPU 耗时可比较 */
             uint64_t t = exp_stats_pipe_start(idx);
-            int ret = pipe_search_process(item);
+            pipe_item_t *rematch = NULL;
+            int ret = pipe_search_process(item, &rematch);
             exp_stats_pipe_end(idx, t);
 
             if (ret == PIPE_STAGE_CONSUMED) {
@@ -340,6 +458,12 @@ gpointer pipe_search_stage_thread(gpointer arg)
                     fprintf(stderr, "[pipeline] 阶段 %d (search) 处理失败: %s\n",
                             idx, item->filepath);
                 }
+                /* 角色交换 (§7.9) 的重匹配项 (被取代的原 base): 锁外
+                 * 发送打回请求——read 优先消费, item 原样透传 (数据完整,
+                 * 跳过读取/解码/特征) 回 search 重新投票匹配。与现有
+                 * reload 请求的锁外发送模式一致 (不持 g_search_mutex)。 */
+                if (rematch)
+                    search_reload_send_request(RELOAD_REQ_CUR, NULL, rematch);
                 pipe_queue_push(out_q, item);
             }
         }

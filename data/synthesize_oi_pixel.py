@@ -32,11 +32,12 @@ except ImportError:
     sys.exit("找不到同目录的 synthesize_crop.py，请先 cd 到 data/ 目录再运行")
 
 # 默认输入 / 输出
-DEFAULT_INPUT = "/home/dc/data/openimages_validation/high"
-DEFAULT_OUTPUT = "/home/dc/data/oi/pixel"
+DEFAULT_INPUT = "/home/dc/data/syn_oi/pixel/exp/openimages_validation_high/"
+DEFAULT_OUTPUT = "/home/dc/data/syn_oi/pixel"
 
 # 下降的质量
-DELTAS = [0, 10, 20, 40]
+# DELTAS = [0, 10, 20, 40]
+DELTAS = [5]
 
 # 裁剪比例（面积占比）：(显示名, 数值)
 AREAS = [

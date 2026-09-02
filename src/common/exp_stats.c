@@ -13,6 +13,7 @@
 #include <glib.h>
 #include "image_dedup.h"
 #include "common/exp_stats.h"
+#include "omp_threads.h"   /* COMPASS_NTHREADS 兜底 (USE_OPENMP=0 时未传 -D) */
 
 /* 全局单例 */
 exp_stats_t g_exp_stats;
@@ -160,6 +161,27 @@ void exp_stats_finish(void)
     fprintf(fp, "QUANT_DIV:          %d\n", g_exp_stats.quant_div);
     fprintf(fp, "\n");
 
+    /* (0b) 编译配置: 只补充"基本信息"未打印的 Makefile 参数, 已打印项不重复 */
+    fprintf(fp, "--- 编译配置 (Makefile, 其余参数) ---\n");
+    fprintf(fp, "%-29s %d\n", "FEATURE_WIN_SIZE:", FEATURE_WIN_SIZE);
+    fprintf(fp, "%-29s %d\n", "SEARCH_MATCH_THRESHOLD:", SEARCH_MATCH_THRESHOLD);
+    fprintf(fp, "%-29s %d\n", "CHAIN_MAX_DEPTH:", CHAIN_MAX_DEPTH);
+    fprintf(fp, "%-29s %d\n", "SELECTIVE_SUBGRID_SIZE:", SELECTIVE_SUBGRID_SIZE);
+    fprintf(fp, "%-29s %d\n", "DELTA_QUANT_DIV:", DELTA_QUANT_DIV);
+#ifdef _OPENMP
+    fprintf(fp, "%-29s %d\n", "USE_OPENMP:", 1);
+    fprintf(fp, "%-29s %d\n", "COMPASS_NTHREADS:", COMPASS_NTHREADS);
+#else
+    fprintf(fp, "%-29s %d\n", "USE_OPENMP:", 0);
+    fprintf(fp, "%-29s %s\n", "COMPASS_NTHREADS:", "- (未启用OpenMP)");
+#endif
+#ifdef FEATURE_SIMD
+    fprintf(fp, "%-29s %d\n", "USE_SIMD:", 1);
+#else
+    fprintf(fp, "%-29s %d\n", "USE_SIMD:", 0);
+#endif
+    fprintf(fp, "\n");
+
     /* (5) 总耗时 */
     double elapsed_sec = g_exp_stats.total_elapsed_us / 1e6;
     fprintf(fp, "--- 时间统计 ---\n");
@@ -220,6 +242,10 @@ void exp_stats_finish(void)
             g_exp_stats.lossless_images);
     fprintf(fp, "有损压缩图片数:     %u (SIGNED_QUANT/旋转翻转/有损base)\n",
             g_exp_stats.lossy_images);
+    if (g_exp_stats.swap_images > 0) {
+        fprintf(fp, "角色交换次数:       %u (cur质量更优时与未引用原图base交换, §7.9)\n",
+                g_exp_stats.swap_images);
+    }
     if (g_exp_stats.fallback_images > 0) {
         fprintf(fp, "放弃压缩图片数:     %u (cmp不小于原图, 按原样保留, 已计入Base数)\n",
                 g_exp_stats.fallback_images);
@@ -250,6 +276,10 @@ void exp_stats_finish(void)
     fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u / 有损 %u\n",
             g_exp_stats.base_images,
             g_exp_stats.lossless_images, g_exp_stats.lossy_images);
+    if (g_exp_stats.swap_images > 0) {
+        fprintf(stdout, "角色交换:   %u (高质量cur取代未引用的原图base)\n",
+                g_exp_stats.swap_images);
+    }
     if (g_exp_stats.fallback_images > 0) {
         fprintf(stdout, "放弃压缩:   %u (计入base)\n", g_exp_stats.fallback_images);
     }

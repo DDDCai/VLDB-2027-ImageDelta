@@ -1,6 +1,6 @@
 # Compass 方法全解析
 
-> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。在此之上，系统为每张图维护**压缩状态三态**（未压缩/无损/有损，宽松链策略下与链纯度一一对应，见 §7.4）与**差量链层数**（第 M 层不得再当 base，见 §7.7），并在 write 阶段做 **base_path 形态记录**（base 已压缩则 cmp 内记录其 cmp 路径，恢复端沿差量链递归消费，见 §7.5）。
+> 设计哲学：**看情况选择最划算的差量方式**——当 cur 与 base 的 DCT 块对齐时走"字节级无损"的 DCT 域减法；不对齐时退化到"带符号有损量化"的像素域差量（**仅 Y 平面，色度整分量原样保存**，见 §6）。两条路径通过 `diff.flags` 里的 `CMP_FLAG_ADAPTIVE_DCT_SUB` 位在 cmp 文件中区分，恢复时据此选路。在此之上，系统为每张图维护**压缩状态二态**（无损/有损，即链纯度，见 §7.4）与**差量链层数**（第 M 层不得再当 base，见 §7.7），在 write 阶段做 **base_path 形态记录**（base 已压缩则 cmp 内记录其 cmp 路径，恢复端沿差量链递归消费，见 §7.5），并在匹配成功时按质量方向做 **base/cur 角色交换**（见 §7.9）。
 
 ---
 
@@ -20,10 +20,11 @@ flowchart TD
         B1["8 个独立哈希表, 投票选 base"]
         B2["held_base 引用 (防 diff 前被逐出)"]
         B2B["变换检测预计算: 8 变换 (D4) 投票 → trans_*<br/>votes<2 → 视为未匹配 (§7.3)"]
-        B2C["压缩状态三态预判 (§7.4)"]
+        B2C["角色交换: cur质量更优且base为未引用原图<br/>→ cur当base, 原base重走差量 (§7.9)"]
+        B2C2["压缩状态二态预判 (§7.4)"]
         B2D["差量链层数 = base层数+1 (§7.7)<br/>第 M 层不入索引/不入表"]
         B3["匹配到已逐出的 base → 打回流水线 reload"]
-        B1 --> B2 --> B2B --> B2C --> B2D
+        B1 --> B2 --> B2B --> B2C --> B2C2 --> B2D
         B2D --> B3
     end
 
@@ -253,23 +254,24 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 
 - **为什么提前**：差量链条规则（"DCT_SUB 只以无损为 base"）要求选 base 时即判定候选 base 的链性质，判定必须在 search 闭合，等 diff 就晚了。
 - **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。base 被逐出时走 reload 打回，重查成功后 `image` 完整，宽高总是可用（无需给常驻特征副本加宽高字段）。
-- **votes < 2**（变换投票不足）：在 search 即按未匹配处理——清 `match_filepath`、状态记未压缩、正常入库。**base 引用必须在锁外释放**：`pipe_search_put_item` 内部会加 `g_db_mutex`，锁内调用即非递归锁自死锁（search 全程持锁）。
+- **votes < 2**（变换投票不足）：在 search 即按未匹配处理——清 `match_filepath`、状态记无损（原图保留）、正常入库。**base 引用必须在锁外释放**：`pipe_search_put_item` 内部会加 `g_db_mutex`，锁内调用即非递归锁自死锁（search 全程持锁）。
 - **回归性质**：检测输入在两个时刻相同且只读，迁移前后 diff 路径分布应逐图一致（可用于回归比对）。
 
-### 7.4 压缩状态三态（宽松链策略）
+### 7.4 压缩状态二态（链纯度，宽松链策略）
 
 ```c
 typedef enum {
-    ITEM_UNCOMPRESSED = 0,   /* 未压缩: 原图保留 (calloc 默认值) */
-    ITEM_LOSSLESS     = 1,   /* 无损压缩: DCT_SUB 且 base 非有损链 */
-    ITEM_LOSSY        = 2,   /* 有损压缩: SIGNED_QUANT/旋转翻转 或 base 链有损 */
+    ITEM_LOSSLESS = 0,   /* 无损: 原图保留 或 无损差量 DCT_SUB (纯无损链) */
+    ITEM_LOSSY    = 1,   /* 有损: SIGNED_QUANT/旋转翻转 或 base 链有损 */
 } item_state_t;
 ```
 
-- **预判（search）**：未匹配/黑名单/变换检测 votes<2 → 未压缩；恒等变换且 DCT 对齐且 base 非有损链 → 无损；否则降级 SIGNED_QUANT → 有损。**diff 阶段按预判 state 分派路径**（LOSSLESS → DCT_SUB，LOSSY → SIGNED_QUANT），state 与落盘 flags 严格一一对应。
-- **权威化（write）**：反压缩放弃或无差量 → 强制未压缩。预判偏差方向单一（只会"更无损"：diff 内部失败、反压缩都退回原图），无损链纯度不被破坏——因此 search 预判可直接用于链判定，write 权威值仅用于统计。
-- **与链纯度的对应**：宽松策略下 `state != ITEM_LOSSY ⟺ 该图处于纯无损链`（恢复可承诺字节级一致）。"DCT_SUB 只以无损为 base"已由 state 驱动的 diff 分派实现（判定即 `base->state != ITEM_LOSSY`；无损候选挂有损 base 不拒绝匹配，降级 SIGNED_QUANT 记有损）。"换次优无损 base"为后续增量方向，暂不做。
-- **统计口径**：write 权威三桶——未压缩 = `base_images`（与 fallback 统计不矛盾），另计 `lossless_images / lossy_images`（正常落盘时计数）。
+原三态中的"未压缩"（原图保留）与"无损"（DCT_SUB 差量）合并为 `ITEM_LOSSLESS`——**state 即链纯度**；"是否 base 图（无差量）"由 `match_filepath` / `diff.compressed` 区分，不再占用 state。
+
+- **预判（search）**：未匹配/黑名单/变换检测 votes<2 → LOSSLESS（原图保留）；恒等变换且 DCT 对齐且 base 非有损链 → LOSSLESS（DCT_SUB）；否则降级 SIGNED_QUANT → LOSSY。**diff 阶段按预判 state 分派路径**（LOSSLESS → DCT_SUB，LOSSY → SIGNED_QUANT），state 与落盘 flags 严格一一对应。
+- **权威化（write）**：反压缩放弃或无差量 → 强制 LOSSLESS。预判偏差方向单一（只会"更无损"：diff 内部失败、反压缩都退回原图），无损链纯度不被破坏——因此 search 预判可直接用于链判定，write 权威值仅用于统计。
+- **与链纯度的对应**：宽松策略下 `state == ITEM_LOSSLESS ⟺ 该图处于纯无损链`（恢复可承诺字节级一致）。"DCT_SUB 只以无损为 base"已由 state 驱动的 diff 分派实现（判定即 `base->state != ITEM_LOSSY`；无损候选挂有损 base 不拒绝匹配，降级 SIGNED_QUANT 记 LOSSY）。"换次优无损 base"由 §7.9 的角色交换承担。
+- **统计口径**：write 权威三桶——无差量原图 = `base_images`（与 fallback 统计不矛盾），另计 `lossless_images / lossy_images`（正常落盘时计数）。角色交换重注入项（§7.9）的统计做净额修正（`swapped_recompress` 标记），同一张图不重复计数。
 - **reload 恢复**：`g_feat_records` 存 search 预判态，reload 重新入库时恢复——预判与实际的偏差只会是"更无损"，链判定不受影响。
 
 ### 7.5 base_path 形态记录与恢复端递归
@@ -289,16 +291,16 @@ typedef enum {
 
 特征索引投票可能出现**多个候选票数并列最高**——此时选谁原本取决于哈希表迭代顺序（不确定）。现按以下优先级逐级比较选优（`search_candidate_better`，`search_index.c`）：
 
-1. **压缩状态**：未压缩 > 无损 > 有损（`item_state_t` 数值序）；
-2. **差量链层数**：层数小者优先——有损链的损失放大与恢复端递归代价都随层数增长，同状态候选间先保证链最短（§7.7）；
-3. **质量**：亮度量化表总和越小越优——总和越大说明量化越狠、质量越差。总和在 `pixel_decode` 阶段采集（`item->lum_quant_sum`，直接读 cinfo 中 Y 分量引用的量化表求和，无需再解析 jpeg_head）；
-4. **尺寸**：Y 像素面积（width × height）越大越优先——大图做 base 对裁剪变体的覆盖冗余更大；不用文件字节数，它混入了压缩质量因素（与第 3 级重复）。
+1. **质量**（最高优先级）：亮度量化表总和越小越优——差量方向不对称（§7.9），高质量 base 的差量收益最大。总和越大说明量化越狠、质量越差。总和在 `pixel_decode` 阶段采集（`item->lum_quant_sum`，直接读 cinfo 中 Y 分量引用的量化表求和，无需再解析 jpeg_head）；
+2. **链纯度**：无损 > 有损——保证 DCT_SUB 无损链的可用性。高质量有损 base 赢过低质量无损 base 是本序的既定权衡（后续图将沿有损链传递）；
+3. **差量链层数**：层数小者优先——有损链的损失放大与恢复端递归代价都随层数增长，同状态候选间先保证链最短（§7.7）；
+4. **尺寸**：Y 像素面积（width × height）越大越优先——大图做 base 对裁剪变体的覆盖冗余更大；不用文件字节数，它混入了压缩质量因素（与第 1 级重复）。
 
 全部相等时保持先到先得（结果确定）。
 
-比较信息的数据来源：候选仍在 `g_item_table` 中 → 取 item 实时值（state/层数已被 write 权威化）；候选已被 LRU 逐出 → 回退**常驻特征副本**（`item_feature_record_t` 已扩展 `chain_depth / lum_quant_sum / pixel_count` 字段，state 为 search 预判态，偏差方向只会"更无损"，层数偏差只会虚高，对排序均无实质影响）。特征索引永不逐出，被逐出者仍可被匹配到，故副本通道是必需的。
+比较信息的数据来源：候选仍在 `g_item_table` 中 → 取 item 实时值（state/层数已被 write 权威化）；候选已被 LRU 逐出 → 回退**常驻特征副本**（`item_feature_record_t` 已扩展 `chain_depth / lum_quant_sum / pixel_count / child_count` 字段，state 为 search 预判态，偏差方向只会"更无损"，层数偏差只会虚高，对排序均无实质影响）。特征索引永不逐出，被逐出者仍可被匹配到，故副本通道是必需的。
 
-**曾经考虑后否决的方案**：base/cur 角色交换（cur 质量更优时取代未压缩 base）——未压缩 base 可能已被其他图引用（其 jpg 可能已被复制或将被引用者经 base_path 引用），交换会使既有引用关系失效，否决。
+**曾经考虑后否决的方案（现已在受控条件下实现）**：base/cur 角色交换（cur 质量更优时取代未压缩 base）——原否决理由是"未压缩 base 可能已被其他图引用（其 jpg 可能已被复制或将被引用者经 base_path 引用），交换会使既有引用关系失效"。该否决只在 base **已有子代**时成立；现以常驻副本的 `child_count` 门控（无任何子代引用才交换）加上其余安全门实现，见 §7.9。
 
 ### 7.7 差量链条层数（chain depth，上限 M）
 
@@ -316,7 +318,7 @@ typedef enum {
 write 阶段放弃压缩（反压缩 / 无差量）的图实际是未压缩原图，层数权威化为 1：
 
 - **原为第 M 层**（search 阶段未入索引/未入表）→ write 阶段以第 1 层身份**补入**特征索引 + 常驻特征副本 + `g_item_table`（ref_count=2，write 末尾 release 后归 1），重新获得 base 资格。它此前从未进过索引、不存在引用它的图，补入是干净的。
-- **原层数 < M**（search 阶段已入库）→ 无需补入（已在索引），仅同步 item 与常驻副本的层数为 1，并把副本 state 权威化为未压缩（供给 tie-break 与 reload 恢复）。
+- **原层数 < M**（search 阶段已入库）→ 无需补入（已在索引），仅同步 item 与常驻副本的层数为 1，并把副本 state 权威化为无损（原图保留，供给 tie-break 与 reload 恢复）。
 - **直系子代修正**：write 阶段所有成功落盘的图都检查 base 的 cmp 是否存在（`locate_base_cmp`，与 §7.5 形态改写共用同一 stat 判定）：不存在说明 base 回退为原图（第 1 层），自身真实层数必为 2，记录层数不为 2 则权威化修正为 2（"所有 write 阶段的图片都要检查其 base 是否是 cmp 文件"）。
 
 **已知缺陷（接受）**：层数修正**不回溯传播**——以"层数错误的 cur"为 base 的孙代图层数无法纠正（无回引追踪）。由不变量"记录层数 ≥ 真实层数"（回退只改小层数、修正传播天然滞后）保证：M 始终是链长的硬上界，层数虚高只会让"低层数优选/入库判定"偏保守，损失的是部分压缩机会而非正确性——不会导致链超限或恢复错误。
@@ -330,7 +332,7 @@ write 阶段放弃压缩（反压缩 / 无差量）的图实际是未压缩原�
 | 模式 | 语义 | search 预判行为 |
 |------|------|----------------|
 | `auto`（默认） | 动态选择 | §7.4 现状：无损条件满足 → LOSSLESS（DCT_SUB）；否则 LOSSY（SIGNED_QUANT） |
-| `dct` | 纯 DCT 模式 | 无损条件（恒等变换 + 8 对齐 + base 非有损链）**全部满足**才 LOSSLESS；否则**视为未匹配**——清 `match_filepath`、state=未压缩、层数=1、按 base 入库，直接不压缩（不降级像素差量） |
+| `dct` | 纯 DCT 模式 | 无损条件（恒等变换 + 8 对齐 + base 非有损链）**全部满足**才 LOSSLESS；否则**视为未匹配**——清 `match_filepath`、state=无损（原图保留）、层数=1、按 base 入库，直接不压缩（不降级像素差量） |
 | `pixel` | 纯像素模式 | 匹配成功一律 LOSSY（SIGNED_QUANT），即使满足无损条件也不走 DCT_SUB |
 
 **实现要点**：
@@ -339,3 +341,30 @@ write 阶段放弃压缩（反压缩 / 无差量）的图实际是未压缩原�
 - **纯 DCT 的"不压缩"复用 votes<2 通道**：与变换检测不可靠的处理完全同构（清 match → diff 端经 `selective_init_check` 跳过 → compress 因 y_diff 为空跳过 → write 按 base 统计 + 层数权威化为 1），弃用的 held_base 引用同样经 `*dropped_base_out` 锁外释放。不压缩的图以第 1 层身份进特征索引，仍可作后续图的 base（且因无损链干净，反而让更多后续图满足 DCT_SUB 条件）。
 - **纯像素不影响链机制**：预判恒 LOSSY 意味着以它为 base 的后续图在 auto 模式下也恒走 SQ（宽松链降级），语义自洽；diff 端 `detect_crop_offset` votes<2 的兜底（偏移不可靠则不压缩）保留——"无论如何只走像素差量"指压缩路径选择，不豁免可行性检查。
 - **参数解析兼容**：`-m <mode>` 可出现在任意位置，旧调用 `prog -c <in> <out>` 不带 `-m` 即为动态选择。模式仅压缩运行（`-c`）生效，恢复（`-r`）忽略。
+
+### 7.9 base/cur 角色交换（质量方向修复，search 阶段）
+
+**动机**：差量方向不对称——高质量 cur 以低质量 base 做差量时，差量 ≈ cur 全部高频细节（大，接近反压缩临界）；低质量 cur 以高质量 base 做差量时，差量 ≈ 量化噪声（高度可压）。而 base 由"先到先得"产生：质量差的图先到即成为 base，后续高质量图被迫沿劣质方向做差量。§7.6 的质量优先 tie-break 只能在并列候选中选优，无法让已有 base 被取代。为此在 search 匹配成功时引入**角色交换**：cur 质量严格更优且 base 为未引用的原图时，cur 转为未压缩 base 入库，原 base **打回流水线头部（RELOAD_CUR）重归 search 重新投票匹配**——差量方向反转，收益落袋。
+
+**为什么打回重匹配而非就地绑定 cur 为 base**：打回窗口期间可能有更高质量的图到来并入库（甚至与 cur 再发生交换），预绑定会锁定当时的次优 base——重归 search 后由完整的匹配+交换判定流程在当时的全局索引上重新决策，base 单调向最优收敛。且 RELOAD_CUR 打回是纯队列搬运（read 原样透传、decode/feature/select 按标记跳过，item 数据完整），零重算成本。
+
+**触发门控**（`settle_matched_locked`，全部满足才交换）：
+
+1. cur 质量严格更优（`lum_quant_sum` 更小）；
+2. base `match_filepath` 空 = 从未被差量压缩（原图形态）；
+3. base `chain_depth == 1`（排除 reload 回来的差量图——重读的 item `match` 恒空，靠层数区分）；
+4. 副本 `child_count == 0`（无任何子代 base_path 引用，见下）；
+5. base `ref_count == 2`（表 1 + 本 cur 的 held 1 = 第一次流转的 pipeline 引用已随首次 write 末尾释放）——保证 base 的首次 write 已完成、item 静止在表中（diff 数据已被 `diff_clear_all` 清空），打回是独占的第二次流转；否则同一对象会同时处于两个下游队列被两个阶段线程并发处理（数据竞争）；
+6. 双方都有 image（变换检测需要宽高；imdedup 不解码像素，不交换）；
+7. (原 base→cur) 方向的变换检测 votes 达标（前置预估；差量可行性最终由重归 search 后的完整匹配流程判定）；
+8. 交换对须为恒等对齐（DCT_SUB）且非纯像素模式——方向不对称的收益只存在于 DCT_SUB：无损差量从"cur 全部高频细节"变为"量化噪声"；SQ 有损路径的像素差量 |cur−base| 方向近对称，且熵分类动态阈值正比于 cur 原图大小（§2 B6），高质量 cur 阈值更高差量反而更小，交换可能负收益。
+
+**交换动作**：cur 清 match、state=LOSSLESS、第 1 层、正常入库（新 base）。原 base：从特征索引与常驻副本**移除**（打回途中不可被匹配——item 已移出 `g_item_table`，若仍留在索引中被其他 cur 匹配会误触发 reload 打回，与本打回冲突形成同一 item 双身；重归 search 入库时经 publish/store 干净重建，child_count 无信息丢失，门控 4 恒为 0）、从 `g_item_table` 精确移除（表引用释放）、`ref_count++`（打回流转的 pipeline 引用：remove 后 ref = held(1)，++ 后 = 2，重归 search 入库 store 正好 1→2 连续记账）、置 `swapped_recompress` 标记、`kick_rematch` 登记在途计数。state/层数/特征保持原图语义，全部决策延迟到重归 search。打回项经 `pipe_search_process` 出参交还阶段线程**锁外发送** `RELOAD_REQ_CUR`（与现有 reload 请求的锁外发送模式一致）——read 优先消费、原样透传、重归 search 时释放在途计数并重新投票。
+
+**引用配平**：cur 弃用对原 base 的 held 引用（`dropped_base_out` 锁外释放，与 votes<2 同通道）；原 base 的第一次流转 pipeline 引用已随首次 write 释放（门控 5），打回流转新持一次（ref_count++），由重归 search 入库（store 接管为表引用）与最终 write 末尾释放配平。
+
+**child_count（子代引用计数）**：记录于常驻特征副本（`item_feature_record_t`，永不逐出），settle 认定差量 base 时 +1 且**永不回退**——即使后续 write 反压缩放弃也保留（保守方向：该图的 base_path 引用关系已不可回改）。重入库（reload/打回重匹配后的重 publish）时继承旧值。打回重匹配方案下，新 base 的 child_count 不在交换时递增（打回项 settle 时才 +1）——因此打回窗口期内新 base 仍可被后续更高质量图再次交换，级联交换自然发生且 base 单调向最优演化；已落盘 cmp 的 base_path 引用恒不回改（落盘时 base 的形态是既成事实）。
+
+**write 端统计净额修正**（`swapped_recompress` 标记）：打回项重匹配后成功落盘时，撤销首次 write 的 base 口径（`output_total` 减回原图大小、`base_images--`），按最终 cmp 形态重计（`nonbase_*`）；`orig_total / total_images` 已各计一次不再累加。重匹配后反压缩放弃或无差量（含再次未匹配回退为 base——最终形态仍是原图）则完全跳过统计（首次 base 口径已正确）。层数权威化与 base_path 形态记录（§7.5/§7.7）不受影响。
+
+**收益实测**（test/input-2 的 `2007_000032.jpg` 对其 q85 降质重编码版）：交换前高质量图以差图为 base（DCT_SUB），非base 压缩率 67.95%；交换后差图以高质量图为 base，非base 压缩率 48.12%，且差量图恢复字节级一致（无损链承诺不变）。test/input-3（8 图）触发 1 次交换，3 个 -20 质量变体全部以高质量原图为 base，恢复字节级一致。触发次数计入 `exp_stats.swap_images`。

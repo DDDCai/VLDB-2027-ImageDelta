@@ -50,8 +50,13 @@ typedef struct {
     uint32_t nonbase_images;
     uint32_t base_images;
     uint32_t fallback_images;           /* 放弃压缩数 (cmp 不小于原图, 未写输出) */
+    uint32_t swap_images;               /* 角色交换次数 (§7.9, search 口径:
+                                         * cur 质量更优时与未引用原图 base
+                                         * 交换, 原 base 重走差量) */
 
-    /* (4b) 压缩状态三态统计 (write 权威口径): 未压缩图 = base_images */
+    /* (4b) 压缩状态二态统计 (write 权威口径, 链纯度):
+     * 无差量的原图 = base_images (未压缩); 此处
+     * lossless_images = 无损差量 (DCT_SUB 纯链) 数 */
     uint32_t lossless_images;
     uint32_t lossy_images;
 

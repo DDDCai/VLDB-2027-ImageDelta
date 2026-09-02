@@ -31,11 +31,12 @@ except ImportError:
     sys.exit("找不到同目录的 synthesize_overlay.py，请先 cd 到 data/ 目录再运行")
 
 # 默认输入 / 输出
-DEFAULT_INPUT = "/home/dc/data/openimages_validation/low"
-DEFAULT_OUTPUT = "/home/dc/data/oi/dct"
+DEFAULT_INPUT = "/home/dc/data/syn_oi/dct/exp/openimages_validation_low/"
+DEFAULT_OUTPUT = "/home/dc/data/syn_oi/dct"
 
 # 下降的质量
-DELTAS = [0, 10, 20, 40]
+# DELTAS = [0, 10, 20, 40]
+DELTAS = [5]
 
 # 模式名 -> synthesize_overlay 内部模式（None 表示 reencode-none）
 MODES = {

@@ -17,9 +17,11 @@ PROJECT_ROOT ?= $(shell pwd)
 METHOD ?= 10
 
 # 特征提取参数
-QUANT_DIV ?= 2
+QUANT_DIV ?= 1
 FEATURE_WIN_SIZE ?= 64
 SEARCH_MATCH_THRESHOLD ?= 2
+# 每张图提取的特征个数 (1..16, 见 image_dedup.h 注释; 改变后需重跑压缩)
+NUM_FEATURES ?= 8
 
 # 差量链最大层数 M (§7.7): 未压缩 = 第 1 层, 以第 n 层为 base = 第 n+1 层;
 # 第 M 层的图不入特征索引 (不允许再被当作 base)
@@ -57,6 +59,7 @@ CFLAGS += -DMETHOD=$(METHOD) \
             -DQUANT_DIV=$(QUANT_DIV) \
             -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE) \
             -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD) \
+            -DNUM_FEATURES=$(NUM_FEATURES) \
             -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
 
@@ -165,6 +168,7 @@ clangd:
 	  echo "    - -DQUANT_DIV=$(QUANT_DIV)"; \
 	  echo "    - -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE)"; \
 	  echo "    - -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD)"; \
+	  echo "    - -DNUM_FEATURES=$(NUM_FEATURES)"; \
 	  echo "    - -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH)"; \
 	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \
 	  echo "    - -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)"; \

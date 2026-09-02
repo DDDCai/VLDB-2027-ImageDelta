@@ -21,7 +21,14 @@
 
 #define MAX_PATH_LEN      512
 #define FEATURE_DIM       8       /* 特征向量维度 (8 字节 = 64-bit hash) */
-#define NUM_FEATURES      8       /* 每张图提取的特征个数 */
+
+/* 每张图提取的特征个数 (Makefile -DNUM_FEATURES 可调)。
+ * 约束: 1..16——特征线性变换参数表 g_lin_k/g_lin_b (feature_common.c)
+ * 各备有 16 组 (k,b), 超出 16 会越界访问。改变该值会改变特征索引/匹配
+ * 行为, 产出的 cmp 与既有特征索引不兼容, 需重跑压缩。 */
+#ifndef NUM_FEATURES
+#define NUM_FEATURES      8
+#endif
 #define PIPE_QUEUE_LIMIT  256     /* 管道间队列最大深度 */
 
 /* 相似图匹配阈值: 与最相似 base 匹配的特征数达到该值才认为相似。
@@ -264,15 +271,17 @@ typedef struct {
     size_t   compressed_len;
 } diff_t;
 
-/* 图片压缩状态 (三态)。
- * search 阶段预判, write 阶段权威化: 预判压缩但反压缩放弃 (或无差量)
- * → 实际 ITEM_UNCOMPRESSED。宽松链策略下与链纯度一一对应:
- * state != ITEM_LOSSY ⟺ 该图处于纯无损链 (可承诺字节级恢复),
- * 故链规则 ("DCT_SUB 只以无损为 base") 判定用 state != ITEM_LOSSY。 */
+/* 图片压缩状态 (二态 = 链纯度)。
+ * search 阶段预判, write 阶段权威化: 预判有损但反压缩放弃 (或无差量)
+ * → 权威化为 ITEM_LOSSLESS (原图保留同样是纯无损链)。原图保留与无损
+ * 差量 (DCT_SUB) 统一为 ITEM_LOSSLESS: state 即链纯度,
+ * state == ITEM_LOSSLESS ⟺ 该图处于纯无损链 (可承诺字节级恢复),
+ * 链规则 ("DCT_SUB 只以无损为 base") 判定用 state != ITEM_LOSSY;
+ * "是否 base 图 (无差量)" 由 match_filepath / diff.compressed 区分,
+ * 不再占用 state。数值序 LOSSLESS(0) < LOSSY(1), 供候选比较"小者优"。 */
 typedef enum {
-    ITEM_UNCOMPRESSED = 0,   /* 未压缩: 原图保留 (无差量; calloc 默认值) */
-    ITEM_LOSSLESS     = 1,   /* 无损压缩: DCT_SUB 且 base 链无损 */
-    ITEM_LOSSY        = 2,   /* 有损压缩: SIGNED_QUANT/旋转翻转 或 base 链有损 */
+    ITEM_LOSSLESS = 0,   /* 无损: 原图保留 或 无损差量 DCT_SUB (纯无损链) */
+    ITEM_LOSSY    = 1,   /* 有损: SIGNED_QUANT/旋转翻转 或 base 链有损 */
 } item_state_t;
 
 /* 管道中传递的条目 */
@@ -327,11 +336,12 @@ struct pipe_item_s {
     int16_t  trans_ox;       /* base_t - cur 像素偏移 */
     int16_t  trans_oy;
 
-    /* 压缩状态 (三态): search 阶段预判, write 阶段权威化 (预判压缩但
-     * 反压缩放弃 → ITEM_UNCOMPRESSED)。统计在 write 计数 (权威口径);
-     * 链规则判定用 state != ITEM_LOSSY (见 item_state_t 注释)。
-     * g_feat_records 存的是 search 预判态, 供 reload 恢复: 预判与实际的
-     * 偏差只会是"更无损" (LOSSLESS→UNCOMPRESSED), 链判定不受影响。 */
+    /* 压缩状态 (二态 = 链纯度): search 阶段预判, write 阶段权威化
+     * (预判有损但反压缩放弃/无差量 → ITEM_LOSSLESS)。统计在 write
+     * 计数 (权威口径); 链规则判定用 state != ITEM_LOSSY
+     * (见 item_state_t 注释)。g_feat_records 存的是 search 预判态,
+     * 供 reload 恢复: 预判与实际的偏差只会是"更无损"
+     * (LOSSY→LOSSLESS), 链判定不受影响。 */
     item_state_t state;
 
     /* 差量链层数 (§7.7): 未压缩 = 第 1 层, 以第 n 层为 base = 第 n+1 层。
@@ -339,6 +349,12 @@ struct pipe_item_s {
      * write 阶段权威化: 放弃压缩 → 1, base 回退为未压缩 → 2。
      * 修正只改小、不回溯传播, 记录值 ≥ 真实值, M 仍为链长硬上界。 */
     int       chain_depth;
+
+    /* 角色交换重注入标记 (§7.9): 本 item 作为未压缩 base 完成过一次
+     * write 后, 因交换被转为差量项重走 diff/compress/write。
+     * write 端据此做统计净额修正 (撤销首次 base 计入, 按最终形态重计),
+     * 避免同一张图被重复计数。 */
+    uint8_t   swapped_recompress;
 };
 
 /* ============================================================
@@ -480,7 +496,10 @@ void pipe_select_cleanup(void);
 
 /* Pipe 6: search (自定义线程: 处理 reload 打回, 收尾同步 read) */
 gpointer pipe_search_stage_thread(gpointer arg);
-int pipe_search_process(pipe_item_t *item);
+/* rematch_out: 角色交换 (§7.9) 产生的重匹配项 (被取代的原 base, 已置
+ * RELOAD_CUR), 所有权交还调用方锁外发送 RELOAD_REQ_CUR 打回流水线
+ * 头部——不持 g_search_mutex 做队列操作。无交换时置 NULL。 */
+int pipe_search_process(pipe_item_t *item, pipe_item_t **rematch_out);
 int pipe_search_init(void);
 void pipe_search_cleanup(void);
 pipe_item_t *pipe_search_get_item(const char *filepath);

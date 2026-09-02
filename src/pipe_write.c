@@ -147,13 +147,17 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
 
     /* base 图片 (无差量): 不写输出文件, 但仍计入统计数据 */
     if (!item->diff.compressed || item->diff.compressed_len == 0) {
-        item->state = ITEM_UNCOMPRESSED;   /* write 权威化 (search 预判为压缩态的不会到这) */
+        item->state = ITEM_LOSSLESS;       /* write 权威化: 原图保留 = 无损链 */
         /* 差量链层数权威化 (§7.7): 未压缩 = 第 1 层; 原第 M 层者补入索引 */
         search_write_fallback_publish(item);
-        g_exp_stats.orig_total   += item->orig_jpg_size;
-        g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
-        g_exp_stats.base_images++;
-        g_exp_stats.total_images++;
+        /* 角色交换重注入项 (§7.9) 再走无差量 (diff skip/放弃) → 最终
+         * 形态仍是原图, 首次 write 已按 base 计过, 跳过统计防双计 */
+        if (!item->swapped_recompress) {
+            g_exp_stats.orig_total   += item->orig_jpg_size;
+            g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
+            g_exp_stats.base_images++;
+            g_exp_stats.total_images++;
+        }
         DPRINTF("[pipe_write] base 图片, 跳过: %s\n",
                 get_filename_from_path(item->filepath));
         diff_clear_all(item);
@@ -170,15 +174,19 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
                 get_filename_from_path(item->filepath));
         /* 统计上视同 base: 保持原样、不产生 cmp 输出, 计入 base 图片数,
          * 不计入非base压缩率 (避免同一张图既算 base 又算非base) */
-        item->state = ITEM_UNCOMPRESSED;   /* write 权威化: 预判压缩但实际放弃 */
+        item->state = ITEM_LOSSLESS;       /* write 权威化: 预判有损但实际放弃 = 无损链 */
         /* 差量链层数权威化 (§7.7): 放弃压缩 = 未压缩 = 第 1 层;
          * 原第 M 层者 (search 未入索引) 在此以第 1 层身份补入索引/表 */
         search_write_fallback_publish(item);
-        g_exp_stats.orig_total   += item->orig_jpg_size;
-        g_exp_stats.output_total += item->orig_jpg_size;
-        g_exp_stats.base_images++;
-        g_exp_stats.fallback_images++;
-        g_exp_stats.total_images++;
+        /* 角色交换重注入项 (§7.9) 反压缩放弃 → 最终形态仍是原图,
+         * 首次 write 已按 base 计过, 跳过统计防双计 */
+        if (!item->swapped_recompress) {
+            g_exp_stats.orig_total   += item->orig_jpg_size;
+            g_exp_stats.output_total += item->orig_jpg_size;
+            g_exp_stats.base_images++;
+            g_exp_stats.fallback_images++;
+            g_exp_stats.total_images++;
+        }
         diff_clear_all(item);
         return 0;
     }
@@ -238,14 +246,22 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
             search_write_fix_depth(item, 2);
     }
 
-    g_exp_stats.orig_total += item->orig_jpg_size;
-    g_exp_stats.output_total += item->diff.compressed_len;
+    /* 角色交换重注入项 (§7.9) 成功落盘: 统计净额修正——撤销首次
+     * write 的 base 口径 (output 计过原图大小、base_images++), 按
+     * 最终 cmp 形态重计; orig/total 已各计一次, 不再累加 */
+    if (item->swapped_recompress) {
+        g_exp_stats.output_total += item->diff.compressed_len - item->orig_jpg_size;
+        g_exp_stats.base_images--;
+    } else {
+        g_exp_stats.orig_total += item->orig_jpg_size;
+        g_exp_stats.output_total += item->diff.compressed_len;
+        g_exp_stats.total_images++;
+    }
     g_exp_stats.nonbase_orig += item->orig_jpg_size;
     g_exp_stats.nonbase_output += item->diff.compressed_len;
     g_exp_stats.nonbase_images++;
-    g_exp_stats.total_images++;
 
-    /* 压缩状态统计 (write 权威口径): 未压缩图已计入 base_images */
+    /* 压缩状态统计 (write 权威口径): 无差量的原图已计入 base_images */
     if (item->state == ITEM_LOSSY)
         g_exp_stats.lossy_images++;
     else
