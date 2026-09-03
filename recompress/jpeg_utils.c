@@ -43,6 +43,15 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
         return -1;
     }
 
+    /* 分量数感知: 1=灰度, 3=YCbCr; 4 分量 (CMYK/YCCK) 在 raw_data_out
+     * 模式下 libjpeg 按 num_components 索引行指针数组, 只提供 3 路会
+     * 越界写 (段错误), 直接拒绝。 */
+    int ncomp = cinfo.num_components;
+    if (ncomp < 1 || ncomp > 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     cinfo.out_color_space     = JCS_YCbCr;
     cinfo.raw_data_out        = TRUE;
     cinfo.do_fancy_upsampling = FALSE;
@@ -54,8 +63,8 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
 
     int width         = (int)cinfo.output_width;
     int height        = (int)cinfo.output_height;
-    int chroma_width  = (int)cinfo.comp_info[1].downsampled_width;
-    int chroma_height = (int)cinfo.comp_info[1].downsampled_height;
+    int chroma_width  = (ncomp >= 2) ? (int)cinfo.comp_info[1].downsampled_width : 0;
+    int chroma_height = (ncomp >= 2) ? (int)cinfo.comp_info[1].downsampled_height : 0;
 
     image_t *img = image_create(width, height, chroma_width, chroma_height);
     if (!img) {
@@ -72,12 +81,12 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
     int max_v_samp     = cinfo.max_v_samp_factor;
     int lines_per_mcu  = max_v_samp * DCTSIZE;
     int y_row_stride   = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
-    int cb_row_stride  = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
-    int cb_samp        = cinfo.comp_info[1].v_samp_factor;
+    int cb_row_stride  = (ncomp >= 2) ? cinfo.comp_info[1].width_in_blocks * DCTSIZE : 0;
+    int cb_samp        = (ncomp >= 2) ? cinfo.comp_info[1].v_samp_factor : 0;
     int cb_valid_lines = cb_samp * DCTSIZE;
 
     size_t y_buf_size  = (size_t)lines_per_mcu * y_row_stride;
-    size_t cb_buf_size = (size_t)lines_per_mcu * cb_row_stride;
+    size_t cb_buf_size = (ncomp >= 2) ? (size_t)lines_per_mcu * cb_row_stride : 1;
 
     uint8_t *y_buf  = malloc(y_buf_size);
     uint8_t *cb_buf = malloc(cb_buf_size);
@@ -150,6 +159,13 @@ int jpeg_decode_to_rgb(const uint8_t *data, size_t data_len,
     jpeg_mem_src(&cinfo, data, data_len);
 
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    /* 4 分量 (CMYK/YCCK) → RGB 是 libjpeg 不支持的色彩转换,
+     * 会触发 ERREXIT (默认 error_exit 直接 exit 整个进程), 必须拒绝 */
+    if (cinfo.num_components < 1 || cinfo.num_components > 3) {
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
@@ -487,14 +503,24 @@ int jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_o
         return -1;
     }
 
+    /* 分量数感知: 1=灰度, 3=YCbCr。comp_info/coef_arrays 由 libjpeg 按
+     * num_components 分配, 硬编码 3 路访问灰度图会越界读到垃圾指针;
+     * 4 分量 (CMYK/YCCK) 无法按 YCbCr 语义处理, 直接拒绝,
+     * 由 pipe_decode 的失败路径 (dec_dct=NULL) 兜底。 */
+    int ncomp = cinfo.num_components;
+    if (ncomp < 1 || ncomp > 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(&cinfo);
     if (!coef_arrays) {
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
 
-    int blocks_w[3], blocks_h[3];
-    for (int c = 0; c < 3; c++) {
+    int blocks_w[3] = {0, 0, 0}, blocks_h[3] = {0, 0, 0};
+    for (int c = 0; c < ncomp; c++) {
         blocks_w[c] = (int)cinfo.comp_info[c].width_in_blocks;
         blocks_h[c] = (int)cinfo.comp_info[c].height_in_blocks;
     }
@@ -505,7 +531,8 @@ int jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_o
         return -1;
     }
 
-    for (int c = 0; c < 3; c++) {
+    /* 灰度图: dct_coeff_create 对 0 块的路不分配 coeffs (NULL), 此处跳过 */
+    for (int c = 0; c < ncomp; c++) {
         JDIMENSION blocks_per_row = cinfo.comp_info[c].width_in_blocks;
         for (JDIMENSION blk_row = 0; blk_row < cinfo.comp_info[c].height_in_blocks; blk_row++) {
             JBLOCKARRAY row_buf = cinfo.mem->access_virt_barray(
@@ -590,17 +617,22 @@ int jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
      * 需从源解码器显式设置 (与主项目 image_utils.c 相同处理) */
     int max_h = srcinfo.max_h_samp_factor;
     int max_v = srcinfo.max_v_samp_factor;
-    int h_samp[3], v_samp[3];
-    for (int c = 0; c < 3; c++) {
+    /* 输出分量数与源一致 (1=灰度→灰度, 3=YCbCr); 越界分量防御性 clamp
+     * (正常流程 CMYK 已在解码端拒绝, 不会流入此处)。
+     * comp_info 由 libjpeg 按 num_components 分配, 访问必须以 ncomp 为界 */
+    int ncomp = (srcinfo.num_components >= 1 && srcinfo.num_components <= 3)
+                ? srcinfo.num_components : 3;
+    int h_samp[3] = {1, 1, 1}, v_samp[3] = {1, 1, 1};
+    for (int c = 0; c < ncomp; c++) {
         h_samp[c] = srcinfo.comp_info[c].h_samp_factor;
         v_samp[c] = srcinfo.comp_info[c].v_samp_factor;
     }
-    cinfo.num_components    = 3;
+    cinfo.num_components    = ncomp;
     cinfo.max_h_samp_factor = max_h;
     cinfo.max_v_samp_factor = max_v;
     cinfo.image_width       = srcinfo.image_width;
     cinfo.image_height      = srcinfo.image_height;
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         cinfo.comp_info[c].h_samp_factor = h_samp[c];
         cinfo.comp_info[c].v_samp_factor = v_samp[c];
     }
@@ -636,7 +668,7 @@ int jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
     JBLOCKROW *jbrow_ptrs[3] = {NULL, NULL, NULL};
     jvirt_barray_ptr coe[3] = {NULL, NULL, NULL};
 
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         JDIMENSION bw = (JDIMENSION)dct->blocks_w[c];
         JDIMENSION bh = (JDIMENSION)dct->blocks_h[c];
 
@@ -696,8 +728,9 @@ int jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
         coe[c] = (jvirt_barray_ptr)vc;
     }
 
-    coe[2]->next = coe[1];
-    coe[1]->next = coe[0];
+    /* 按 ncomp 串链 (jpeg_write_coefficients 期望 num_components 个虚拟数组) */
+    for (int c = ncomp - 1; c > 0; c--)
+        coe[c]->next = coe[c - 1];
     coe[0]->next = NULL;
 
     /* ---- 第5步: 编码 JPEG ---- */

@@ -43,6 +43,14 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
         return -1;
     }
 
+    /* 分量数感知: 仅支持 1=灰度 / 3=YCbCr。4 分量 (CMYK/YCCK) 在
+     * raw_data_out 模式下 libjpeg 按 num_components 索引行指针数组,
+     * 只提供 3 路会发生越界写 (段错误), 直接拒绝。 */
+    if (cinfo.num_components < 1 || cinfo.num_components > 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     cinfo.out_color_space     = JCS_YCbCr;
     cinfo.raw_data_out        = TRUE;
     cinfo.do_fancy_upsampling = FALSE;

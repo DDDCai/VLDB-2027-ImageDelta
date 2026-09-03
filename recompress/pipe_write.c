@@ -28,6 +28,13 @@ int pipe_write_process(pipe_item_t *item)
 
     ensure_dir_exists(odir);
 
+    /* 上游 (recompress) 失败时 output_path 未设置, 在拼接 out_path 前
+     * 先补全为 .jpg (回退保留原始 JPEG) */
+    if ((!item->cmp_data || item->cmp_len == 0) && item->output_path[0] == '\0') {
+        set_output_path_ext(item, ".jpg");
+        DPRINTF("[pipe_write] 上游失败, 回退保留原 JPEG: %s\n", item->filepath);
+    }
+
     char out_path[MAX_PATH_LEN];
     snprintf(out_path, sizeof(out_path), "%s/%s", odir, item->output_path);
 

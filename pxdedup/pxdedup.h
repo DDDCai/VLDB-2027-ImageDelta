@@ -58,8 +58,9 @@ typedef struct {
     uint8_t *data;          /* Y[height*width] + Cb[ch*cw] + Cr[ch*cw] */
     int      width;
     int      height;
-    int      chroma_width;
-    int      chroma_height;
+    int      chroma_width;  /* 灰度图为 0 */
+    int      chroma_height; /* 灰度图为 0 */
+    int      ncomp;         /* 实际分量数: 1=灰度, 3=YCbCr */
 } image_t;
 
 /* 指纹索引条目: 仅存路由信息 (不存像素数据) */
@@ -200,7 +201,8 @@ int restore_run(const char *input_dir, const char *output_dir);
 int  ensure_dir_exists(const char *dir_path);
 
 /* image 创建/销毁 */
-image_t *image_create(int width, int height, int chroma_width, int chroma_height);
+image_t *image_create(int width, int height, int chroma_width, int chroma_height,
+                      int ncomp);
 void      image_destroy(image_t *img);
 
 #endif /* PXDEDUP_H */

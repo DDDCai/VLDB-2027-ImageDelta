@@ -40,6 +40,15 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
         return -1;
     }
 
+    /* pxdedup 三路(Y/Cb/Cr)架构仅支持 1/3 分量。4 分量 (CMYK/YCCK) 图在
+     * raw_data_out 模式下, libjpeg 会按 num_components 索引行指针数组,
+     * 只提供 3 路将发生越界写 (段错误), 故直接拒绝;
+     * decode 失败后条目流转到 write 阶段自动回退保留原始 JPEG。 */
+    if (cinfo.num_components < 1 || cinfo.num_components > 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     cinfo.out_color_space     = JCS_YCbCr;
     cinfo.raw_data_out        = TRUE;
     cinfo.do_fancy_upsampling = FALSE;
@@ -49,12 +58,17 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
         return -1;
     }
 
+    /* 分量数感知: 1=灰度, 3=YCbCr。comp_info 由 libjpeg 按 num_components
+     * 分配, 访问必须以 ncomp 为界, 越界是未定义行为 (灰度图段错误的根源)。 */
+    int ncomp = (cinfo.num_components >= 1 && cinfo.num_components <= 3)
+                ? cinfo.num_components : 1;
+
     int width         = (int)cinfo.output_width;
     int height        = (int)cinfo.output_height;
-    int chroma_width  = (int)cinfo.comp_info[1].downsampled_width;
-    int chroma_height = (int)cinfo.comp_info[1].downsampled_height;
+    int chroma_width  = (ncomp >= 2) ? (int)cinfo.comp_info[1].downsampled_width : 0;
+    int chroma_height = (ncomp >= 2) ? (int)cinfo.comp_info[1].downsampled_height : 0;
 
-    image_t *img = image_create(width, height, chroma_width, chroma_height);
+    image_t *img = image_create(width, height, chroma_width, chroma_height, ncomp);
     if (!img) {
         jpeg_destroy_decompress(&cinfo);
         return -1;
@@ -69,12 +83,12 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
     int max_v_samp     = cinfo.max_v_samp_factor;
     int lines_per_mcu  = max_v_samp * DCTSIZE;
     int y_row_stride   = cinfo.comp_info[0].width_in_blocks * DCTSIZE;
-    int cb_row_stride  = cinfo.comp_info[1].width_in_blocks * DCTSIZE;
-    int cb_samp        = cinfo.comp_info[1].v_samp_factor;
+    int cb_row_stride  = (ncomp >= 2) ? cinfo.comp_info[1].width_in_blocks * DCTSIZE : 0;
+    int cb_samp        = (ncomp >= 2) ? cinfo.comp_info[1].v_samp_factor : 0;
     int cb_valid_lines = cb_samp * DCTSIZE;
 
     size_t y_buf_size  = (size_t)lines_per_mcu * y_row_stride;
-    size_t cb_buf_size = (size_t)lines_per_mcu * cb_row_stride;
+    size_t cb_buf_size = (ncomp >= 2) ? (size_t)lines_per_mcu * cb_row_stride : 1;
 
     uint8_t *y_buf  = malloc(y_buf_size);
     uint8_t *cb_buf = malloc(cb_buf_size);
@@ -319,26 +333,28 @@ int jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const u
     unsigned long enc_buf_sz = 0;
     jpeg_mem_dest(&ccinfo, &enc_buf, &enc_buf_sz);
 
-    /* 必须在 jpeg_set_defaults 前设置 num_components,
+    /* 用原始图像的采样因子覆盖默认值，保持色度子采样一致。
+     * 源格式分量数由 jpeg_head 决定: 1=灰度, 3=YCbCr, 输出与源保持一致。
+     * 必须在 jpeg_set_defaults 前设置 num_components,
      * 因为该版本的 jpeg_set_defaults 会提前校验 num_components > 0 */
-    ccinfo.num_components    = 3;
-    ccinfo.input_components  = 3;
-    ccinfo.in_color_space    = JCS_YCbCr;
+    int ncomp = (dcinfo.num_components >= 1 && dcinfo.num_components <= 3)
+                ? dcinfo.num_components : 1;
+
+    ccinfo.num_components    = ncomp;
+    ccinfo.input_components  = ncomp;
+    ccinfo.in_color_space    = (ncomp == 1) ? JCS_GRAYSCALE : JCS_YCbCr;
 
     /* 建立完整默认参数 (量化表默认值等, 稍后由 jpeg_set_quality 覆盖) */
     jpeg_set_defaults(&ccinfo);
 
-    /* 用原始图像的采样因子覆盖默认值，保持色度子采样一致 */
     ccinfo.max_h_samp_factor = dcinfo.max_h_samp_factor;
     ccinfo.max_v_samp_factor = dcinfo.max_v_samp_factor;
-    for (int i = 0; i < dcinfo.num_components; i++) {
+    for (int i = 0; i < ncomp; i++) {
         ccinfo.comp_info[i].h_samp_factor = dcinfo.comp_info[i].h_samp_factor;
         ccinfo.comp_info[i].v_samp_factor = dcinfo.comp_info[i].v_samp_factor;
     }
     ccinfo.image_width      = (JDIMENSION)w;
     ccinfo.image_height     = (JDIMENSION)h;
-    ccinfo.input_components = 3;
-    ccinfo.in_color_space   = JCS_YCbCr;
     ccinfo.raw_data_in      = TRUE;
     ccinfo.progressive_mode = FALSE;
 
@@ -350,11 +366,11 @@ int jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const u
     int max_v_samp    = ccinfo.max_v_samp_factor;
     int lines_per_mcu = max_v_samp * DCTSIZE;
     int y_row_stride  = ccinfo.comp_info[0].width_in_blocks * DCTSIZE;
-    int cb_row_stride = ccinfo.comp_info[1].width_in_blocks * DCTSIZE;
-    int cb_samp       = ccinfo.comp_info[1].v_samp_factor;
+    int cb_row_stride = (ncomp >= 2) ? ccinfo.comp_info[1].width_in_blocks * DCTSIZE : 0;
+    int cb_samp       = (ncomp >= 2) ? ccinfo.comp_info[1].v_samp_factor : 0;
 
     size_t y_buf_sz  = (size_t)lines_per_mcu * y_row_stride;
-    size_t cb_buf_sz = (size_t)lines_per_mcu * cb_row_stride;
+    size_t cb_buf_sz = (ncomp >= 2) ? (size_t)lines_per_mcu * cb_row_stride : 1;
     uint8_t *y_buf  = calloc(y_buf_sz, 1);
     uint8_t *cb_buf = calloc(cb_buf_sz, 1);
     uint8_t *cr_buf = calloc(cb_buf_sz, 1);

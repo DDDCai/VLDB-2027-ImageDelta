@@ -13,7 +13,8 @@
  *  image 创建/销毁
  * ============================================================ */
 
-image_t *image_create(int width, int height, int chroma_width, int chroma_height)
+image_t *image_create(int width, int height, int chroma_width, int chroma_height,
+                      int ncomp)
 {
     image_t *img = calloc(1, sizeof(image_t));
     if (!img) return NULL;
@@ -32,6 +33,7 @@ image_t *image_create(int width, int height, int chroma_width, int chroma_height
     img->height        = height;
     img->chroma_width  = chroma_width;
     img->chroma_height = chroma_height;
+    img->ncomp         = ncomp;
     return img;
 }
 

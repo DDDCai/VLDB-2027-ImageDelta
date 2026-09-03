@@ -28,6 +28,20 @@ int pipe_write_process(pipe_item_t *item)
 
     ensure_dir_exists(odir);
 
+    /* cmp 被放弃或上游 (decode/fp/dedup) 失败时, 需在拼接 out_path 前
+     * 先补全 output_path (上游失败时该字段未被设置) */
+    if ((!item->cmp_data || item->cmp_len == 0) && item->output_path[0] == '\0') {
+        const char *base = (item->rel_path[0] != '\0') ? item->rel_path
+                                                       : item->filepath;
+        size_t blen = strlen(base);
+        const char *dot = strrchr(base, '.');
+        if (dot) blen = (size_t)(dot - base);
+        if (blen > MAX_PATH_LEN - 5) blen = MAX_PATH_LEN - 5;
+        memcpy(item->output_path, base, blen);
+        memcpy(item->output_path + blen, ".jpg", 5);  /* 含 '\0' */
+        DPRINTF("[pipe_write] 上游失败, 回退保留原 JPEG: %s\n", item->filepath);
+    }
+
     char out_path[MAX_PATH_LEN];
     snprintf(out_path, sizeof(out_path), "%s/%s", odir, item->output_path);
 
@@ -43,7 +57,7 @@ int pipe_write_process(pipe_item_t *item)
     }
 
     if (!item->cmp_data || item->cmp_len == 0) {
-        /* cmp 被放弃, 直接复制原始 JPEG */
+        /* 回退: 直接复制原始 JPEG */
         FILE *src = fopen(item->filepath, "rb");
         if (!src) {
             fprintf(stderr, "[pipe_write] 无法打开源文件: %s\n", item->filepath);

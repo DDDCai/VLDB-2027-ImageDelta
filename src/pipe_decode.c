@@ -58,6 +58,16 @@ int pipe_decode_dct_process(pipe_item_t *item)
         return -1;
     }
 
+    /* 分量数感知: 仅支持 1=灰度 / 3=YCbCr。4 分量 (CMYK/YCCK) 无法按
+     * YCbCr 语义处理 (强行 clamp 会把 CMY 当 YCbCr 产生色彩错乱的输出),
+     * 直接拒绝, 由 pipeline 失败路径跳过该图。 */
+    if (cinfo.num_components < 1 || cinfo.num_components > 3) {
+        fprintf(stderr, "[pipe_dct_decode] 不支持的分量数 %d (仅支持灰度/YCbCr), 跳过: %s\n",
+                cinfo.num_components, item->filepath);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     /* 分量数在此采集 (1=灰度, 3=YCbCr): 解码时已知的事实随 item 传播,
      * 下游 diff/compress 直接消费, 不再重复解析 head */
     item->ncomp = (uint8_t)cinfo.num_components;
