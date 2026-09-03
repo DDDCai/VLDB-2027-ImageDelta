@@ -364,12 +364,16 @@ static int build_N(uint16_t *N, const uint8_t *quant, int data_w, int data_h,
 /* ============================================================
  *  相位拆分 (供 bits 阶段顺序 load)
  *
- *  Np[p][y][k] = N[y][p + 8k], p=0..7 (列按 mod 8 分 8 个相位)。
+ *  Np[p][y][k] = N[y][p + SUB_WIN·k], p=0..SUB_WIN-1
+ *  (列按 mod SUB_WIN 分 SUB_WIN 个相位; SUB_WIN 为编译期常量,
+ *   GCC 会把 %/ 优化为移位/乘法, 性能与旧版硬编码 8 时一致)。
  *  总大小 ≈ N (底层数据只存一次, 仅相位行宽向上取整的少量冗余)。
  *
- *  窗口 (X,Y) 行 r 列 c 的 N 元素:
- *    N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
+ *  窗口 (X,Y) 行 r 列 c 的 N 元素 (窗口 8 列相隔 SUB_WIN):
+ *    N[(Y+SUB_WIN·r)][X + SUB_WIN·c] = Np[X%SUB_WIN][Y+SUB_WIN·r][X/SUB_WIN + c]
  *  即 8 列在 Np 中连续 (16 字节), bits 阶段可用顺序 load 代替 gather。
+ *  注意: 相位基数必须等于 SUB_WIN (窗口列间隔), 不能写死 8——
+ *  否则 FEATURE_WIN_SIZE≠64 时 bits 阶段读错列且越界 (段错误)。
  * ============================================================ */
 static void build_N_phase(uint16_t *Np, int phase_w, int rows_N,
                           const uint16_t *N, int width_N)
@@ -377,7 +381,7 @@ static void build_N_phase(uint16_t *Np, int phase_w, int rows_N,
     for (int y = 0; y < rows_N; y++) {
         const uint16_t *src = N + (size_t)y * width_N;
         for (int x = 0; x < width_N; x++) {
-            int p = x & 7, k = x >> 3;
+            int p = x % SUB_WIN, k = x / SUB_WIN;
             Np[(size_t)p * rows_N * phase_w + (size_t)y * phase_w + k] = src[x];
         }
     }
@@ -438,8 +442,8 @@ static inline uint64_t window_bits_phase_scalar(const uint16_t *Np, int phase_w,
                                                 int rows_N,
                                                 int X, int Y, uint32_t avg)
 {
-    const int p = X & 7;
-    const int k0 = X >> 3;
+    const int p = X % SUB_WIN;
+    const int k0 = X / SUB_WIN;
     uint64_t bits = 0;
     for (int r = 0; r < 8; r++) {
         const uint16_t *row = Np
@@ -478,19 +482,19 @@ static uint64_t window_bits_phase_avx512(const uint16_t *Np, int phase_w,
                                          int rows_N,
                                          int X, int Y, uint32_t avg)
 {
-    const int p = X & 7;
-    const int k0 = X >> 3;
+    const int p = X % SUB_WIN;
+    const int k0 = X / SUB_WIN;
     const uint16_t *base = Np
         + ((size_t)p * rows_N + Y) * phase_w + k0;
 
     __m128i r0 = _mm_loadu_si128((const __m128i *)(base));
-    __m128i r1 = _mm_loadu_si128((const __m128i *)(base + 8 * phase_w));
-    __m128i r2 = _mm_loadu_si128((const __m128i *)(base + 16 * phase_w));
-    __m128i r3 = _mm_loadu_si128((const __m128i *)(base + 24 * phase_w));
-    __m128i r4 = _mm_loadu_si128((const __m128i *)(base + 32 * phase_w));
-    __m128i r5 = _mm_loadu_si128((const __m128i *)(base + 40 * phase_w));
-    __m128i r6 = _mm_loadu_si128((const __m128i *)(base + 48 * phase_w));
-    __m128i r7 = _mm_loadu_si128((const __m128i *)(base + 56 * phase_w));
+    __m128i r1 = _mm_loadu_si128((const __m128i *)(base + SUB_WIN * phase_w));
+    __m128i r2 = _mm_loadu_si128((const __m128i *)(base + 2 * SUB_WIN * phase_w));
+    __m128i r3 = _mm_loadu_si128((const __m128i *)(base + 3 * SUB_WIN * phase_w));
+    __m128i r4 = _mm_loadu_si128((const __m128i *)(base + 4 * SUB_WIN * phase_w));
+    __m128i r5 = _mm_loadu_si128((const __m128i *)(base + 5 * SUB_WIN * phase_w));
+    __m128i r6 = _mm_loadu_si128((const __m128i *)(base + 6 * SUB_WIN * phase_w));
+    __m128i r7 = _mm_loadu_si128((const __m128i *)(base + 7 * SUB_WIN * phase_w));
 
     __m512i lo = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(
                 _mm512_castsi128_si512(r0), r1, 1), r2, 2), r3, 3);
@@ -736,8 +740,8 @@ static void fp_s1_matrix(fp_work_t *w)
     free(quant);
 
     /* 相位拆分 (总大小 ≈ N): bits 阶段顺序 load 用 */
-    w->phase_w = (w->width_N + 7) / 8;
-    w->Np = (uint16_t *)malloc((size_t)8 * w->rows_N * w->phase_w * 2 + 16);
+    w->phase_w = (w->width_N + SUB_WIN - 1) / SUB_WIN;
+    w->Np = (uint16_t *)malloc((size_t)SUB_WIN * w->rows_N * w->phase_w * 2 + 16);
     build_N_phase(w->Np, w->phase_w, w->rows_N, w->N, w->width_N);
 
     int32_t *R = (int32_t *)malloc((size_t)w->scan_w * w->rows_N * 4);

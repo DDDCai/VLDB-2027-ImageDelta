@@ -106,16 +106,18 @@ quant (量化) → N (子窗口和) → [Np (相位拆分, bits 专用)] → R (
 bits 阶段每窗口要取 8 行 × 8 列共 64 个 N 元素。原布局下同行的 8 列相隔 `SUB_WIN=8`（16 字节），只能 gather。**相位拆分**把列按 `mod 8` 分成 8 个相位矩阵：
 
 ```
-Np[p][y][k] = N[y][p + 8k],   p=0..7, 总大小 ≈ N (底层数据只存一次)
+Np[p][y][k] = N[y][p + SUB_WIN·k],   p=0..SUB_WIN-1 (相位基数 = SUB_WIN, 非 8), 总大小 ≈ N
 ```
 
 于是窗口 `(X,Y)` 行 r 列 c 的 N 元素：
 
 ```
-N[(Y+8r)][X + 8c] = Np[X&7][Y+8r][X>>3 + c]
+N[(Y+SUB_WIN·r)][X + SUB_WIN·c] = Np[X%SUB_WIN][Y+SUB_WIN·r][X/SUB_WIN + c]
 ```
 
 **8 列在 Np 中连续（16 字节）**，bits 阶段用普通顺序 load 即可，彻底告别 gather。构建代价 O(rows_N × width_N) = O(N)，每图一次。
+
+> **注意**：相位基数必须是 `SUB_WIN`（窗口列间隔），不能写死 8——否则 `FEATURE_WIN_SIZE≠64` 时 bits 阶段读错列且越界（AVX512 版行偏移 `8*r*phase_w` 同理需改为 `SUB_WIN*r*phase_w`），`FEATURE_WIN_SIZE=32` 时会段错误。`SUB_WIN` 为编译期常量，`%/` 会被优化为移位/乘法，无性能损失；`WIN_SIZE=64` 时与旧版逐位一致。任意 8 的倍数窗口（含 SUB 非 2 的幂，如 48）均正确。
 
 ### 3.4 第 2 层：R 矩阵（一行 8 个相隔 SUB 的子窗口和）
 
