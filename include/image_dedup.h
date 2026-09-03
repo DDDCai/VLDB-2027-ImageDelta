@@ -232,16 +232,15 @@ typedef struct {
     uint8_t *cr_diff;       /* Cr 分量差量数据 */
     size_t   cr_diff_len;
 
-    /* 选择性差量额外数据 (PIXEL_SELECTIVE / PIXEL_ENTROPY 使用,
-     * 其他方法这些字段为 NULL/0) */
-    uint8_t *kept_bitmap;   /* 位图: 1=该子图保留DCT块, 0=差量 */
+    /* 选择性差量额外数据 (compass SIGNED_QUANT 路径使用,
+     * 其他路径这些字段为 NULL/0) */
+    uint8_t *kept_bitmap;   /* 位图: 1=该 DCT 块保留原样 (kept_jpeg 原样保存), 0=走像素差量 */
     size_t   kept_bitmap_len;
     uint8_t *kept_jpeg;     /* 保留区域DCT块的JPEG编码数据 */
     size_t   kept_jpeg_len;
-    int      sg_cols[3];    /* 各分量子图列数 */
-    int      sg_rows[3];    /* 各分量子图行数 */
-    int      grid_size;     /* 子图边长 (像素) */
-    int      kept_count;    /* 保留子图总数 */
+    int      bmp_cols[3];   /* 各分量块网格列数 (ceil(像素宽/8), 每块 8x8 像素) */
+    int      bmp_rows[3];   /* 各分量块网格行数 */
+    int      kept_count;    /* 保留块总数 */
 
     /* DCT残差: 像素差量区域的 原始DCT XOR 模拟DCT (保留区域填0)
      * 用于实现无损恢复 (PIXEL_SELECTIVE / PIXEL_ENTROPY 使用,

@@ -63,43 +63,6 @@ void compute_plane_sub_s16(const uint8_t *cur, int cur_w, int cur_h,
  */
 int selective_init_check(pipe_item_t *item, pipe_item_t **out_base_item);
 
-/**
- * selective_zero_kept_regions - 将差量图中被保留的子图区域填0
- */
-void selective_zero_kept_regions(uint8_t *diff, int plane_w, int plane_h,
-                                  int grid_size,
-                                  const uint8_t *kept_bmp,
-                                  int sg_cols, int sg_rows);
-
-/* 熵值判定共享函数 (diff_selective.c 中定义, 供 compass 的 SIGNED_QUANT 路径使用)
- * skip_bmp: 调用方已提前标记 kept 的子图位图 (如溢出扫描结果), 命中的子图
- *           跳过直方图/熵值计算 (必然保留, 判定无意义); 传 NULL 表示不跳过 */
-void entropy_scan_plane(const uint8_t *diff, int plane_w, int plane_h,
-                        int grid_size,
-                        uint32_t (*histograms)[256], int *sg_counts,
-                        int *subgrid_cols, int *subgrid_rows,
-                        int offset_x, int offset_y,
-                        int base_w, int base_h,
-                        const uint8_t *skip_bmp);
-
-void entropy_classify(const uint32_t (*histograms)[256], const int *sg_counts,
-                      int sg_cols, int sg_rows,
-                      double threshold,
-                      uint8_t *kept_bmp,
-                      int offset_x, int offset_y,
-                      int base_w, int base_h,
-                      int grid_size,
-                      const uint8_t *skip_bmp);
-
-/* entropy_classify_subgrids_merge - OR-merge 变体，供 compass SIGNED_QUANT 路径
- * 仅做 Y 平面熵分类; 色度位图段 (全 1, 整分量 kept) 由调用方事先置位 */
-int entropy_classify_subgrids_merge(pipe_item_t *item, int w, int h, int chr_w, int chr_h,
-                                     int16_t offset_x_px, int16_t offset_y_px,
-                                     const pipe_item_t *base_item,
-                                     uint8_t *kept_bmp,
-                                     int sg_y_cols, int sg_y_rows,
-                                     size_t bmp_y_len, size_t bmp_cb_len, size_t bmp_cr_len);
-
 /* selective_compute_pixel_diff_s16 - int16 版像素差量计算 (仅 Y 平面)
  * 色度差量已废除: 调用方需将色度所有子图标记为 kept (位图全 1) */
 int selective_compute_pixel_diff_s16(pipe_item_t *item,
@@ -112,10 +75,10 @@ int selective_compute_pixel_diff_s16(pipe_item_t *item,
  */
 void selective_finalize_output(pipe_item_t *item,
                                 uint8_t *kept_bmp, size_t total_bmp_len,
-                                int sg_y_cols, int sg_y_rows,
-                                int sg_cb_cols, int sg_cb_rows,
-                                int sg_cr_cols, int sg_cr_rows,
-                                int grid, int kept_count,
+                                int bmp_y_cols, int bmp_y_rows,
+                                int bmp_cb_cols, int bmp_cb_rows,
+                                int bmp_cr_cols, int bmp_cr_rows,
+                                int kept_count,
                                 size_t y_size);
 
 #endif /* DIFF_COMMON_H */

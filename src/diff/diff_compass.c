@@ -182,8 +182,8 @@ int diff_compass_process(pipe_item_t *item)
 
 int diff_compass_init(void)
 {
-    DPRINTF("[diff] 初始化完成 (方法: compass, 旋转/翻转自适应, grid=%d)\n",
-           SELECTIVE_SUBGRID_SIZE);
+    DPRINTF("[diff] 初始化完成 (方法: compass, 旋转/翻转自适应, 块级位图 %dx%d)\n",
+           DCTSIZE, DCTSIZE);
     return 0;
 }
 

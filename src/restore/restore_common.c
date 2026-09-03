@@ -617,7 +617,7 @@ int encode_jpeg_from_dct(const char *output_path,
     uint8_t *mem_outbuf = NULL;
     size_t mem_outbuf_sz = 0;
     if (jpeg_encode_dct_to_mem(dct, jpeg_head, jpeg_head_len,
-                               NULL, NULL, NULL, 0, 1, /* include_header=1 */
+                               NULL, NULL, NULL, 1, /* include_header=1 */
                                &mem_outbuf, &mem_outbuf_sz) != 0) {
         fprintf(stderr, "[restore] DCT编码为JPEG失败\n");
         return -1;

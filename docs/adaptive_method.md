@@ -128,11 +128,11 @@ flowchart TD
 |---|--------|------|
 | B1 | int16 像素差量 | `selective_compute_pixel_diff_s16`：按偏移做 `cur − base`（s16 保留符号），越界区 `diff = cur`；**仅 Y 平面**（色度差量已废除，见 §6） |
 | B2 | 色度废除 | 像素差量**完全不处理色度**：cb/cr 差量流为空（`cb_diff/cr_diff = NULL, len=0`），cmp 文件中 cb/cr 差量段恒写 0 长度；色度所有子图强制 kept（位图色度段恒全 1），恢复时整分量从 cur 原生 DCT（kept_jpeg）原样填充。理由见 §6 |
-| B3 | 子图网格 | `SELECTIVE_SUBGRID_SIZE=32`：`sg_cols=⌈w/32⌉`，`sg_rows=⌈h/32⌉`，Y/Cb/Cr 三段网格结构保留（色度段供 kept_jpeg/fill_kept_pixels 定位色度块），位图 `bmp_len=⌈sg_count/8⌉` |
+| B3 | 块网格 | 位图按 **DCT 块粒度**（每块 8×8 像素）：`bmp_cols=⌈w/8⌉`，`bmp_rows=⌈h/8⌉`，Y/Cb/Cr 三段网格结构保留（色度段供 kept_jpeg/fill_kept_pixels 定位色度块），位图 `bmp_len=⌈块数/8⌉`。**历史演进**：原为 32×32 像素的"子图"（`SELECTIVE_SUBGRID_SIZE` 可调），非零率判定使分类开销与粒度解耦后，判定粒度退化为 DCT 块（判定质量实测等价），子图概念与宏删除；MCU padding 块（≥⌈w/8⌉ 的部分）不进位图。注意 SQ 位图网格为"有效块网格"（⌈像素/8⌉），与 DCT_SUB 路径 A 的超范围块位图（padded 块网格 `blocks_w×blocks_h`）语义不同，两条路径各自自洽 |
 | B4 | 溢出扫描 | `scan_subgrid_overflow`：子图内任一点 `\|diff\|>127`（int8 载体放不下）→ 该子图标记 kept（走 DCT 恢复）；完全在重叠区外的子图也强制 kept；仅对 Y 执行 |
-| B5 | 量化压缩 | `convert_non_kept_to_uint8`：非 kept 子图 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8），**kept 区域填 0**；仅 Y。**设计决策记录（截断偏置的三次迭代）**：向零截断的残差恒与 d 同号，恢复 diff 被系统性拉向 base（非零级 MSE ≈ Q²/3，沿有损链线性累积）。① 编码端就近取整可将其降至 ≈ Q²/12，但实测（test/input-2）压缩率 35.64% → 46.70%、PSNR 持平——差量场高度集中于 \|d\|<10，归零区间从 \|d\|<10 缩到 \|d\|<5 使零游程碎化、非零密度近乎翻倍，且 B6 熵分类看到量化后直方图整体熵升 → kept 子图雪崩；PSNR 无收益是因为恢复误差由 kept DCT 重建与落盘重编码主导，量化残差被稀释。② 最终方案：**编码端保持截断（码流比特级不变），恢复端反量化时做重心重建**（`dequantize_diff_signed`，见 §4.1）——按截断残差区间质心 (Q-1)/2 加偏置，非零级 MSE 降至 ≈ (Q-1)²/12（约 90% 的就近取整收益），压缩率零代价，旧 cmp 文件同样受益。教训：本管线的压缩端对零密度（RLE）与子图熵（B6 分类）双重敏感，任何改变量化边界分布的方案都必须过实测；MSE 理论收益需与误差主导项（JPEG 重编码）对比权衡 |
-| B6 | 熵值 OR-合并 | `entropy_classify_subgrids_merge`：对量化后的 uint8 Y diff 扫 256-bin 直方图 → Shannon 熵 → **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；`熵 > 阈值 → kept`；结果 **OR** 合并进已有 bitmap（不覆盖溢出扫描的结果）。**已被提前标记 kept 的子图跳过熵判定**（`skip_bmp` 即已有 bitmap：无论因 `\|diff\|>OVERFLOW_THRESHOLD` 溢出、完全在重叠区外还是其他原因置 1 的子图都必然保留，熵值判定无意义 → 跳过直方图扫描与熵计算，OR 合并天然保留其已有位，输出与不跳过时逐位一致）。色度段为调用方预先置的全 1，不再扫描 |
-| B7 | 清零 kept 区域 | `selective_zero_kept_regions`：kept 子图的差量填 0，只留下"低熵、值得用像素差量表达"的区域，方便 RLE 压零；仅 Y |
+| B5 | 量化+非零率分类+清零融合（单遍流式） | `convert_non_kept_to_uint8_classify`（diff_adaptive.c，static）：逐块量化 `diff_u8 = (int8_t)(d / DELTA_QUANT_DIV)`（`DELTA_QUANT_DIV=10`，有符号除法向零舍入后截断 int8）**并顺手统计非零值个数** → 块收尾 O(1) 判定（无直方图、无浮点）→ 超阈值置 kept 位并**即时清零该块**（原 B7 内联）。已提前标记 kept 的块（溢出/重叠区外）跳过量化和判定，OR-merge 语义天然保持；色度段为调用方预置全 1，不进入融合循环。仅 Y。**判定标准演进（熵 → 非零率）**：Shannon 熵是一阶理想码率的代理，需 256-bin 直方图 + log2，每子图固定开销（memset/扫 bin/log2）与子图大小无关——SELECTIVE_SUBGRID_SIZE 32→8 时子图数 ×16，固定开销同倍放大（实测 2400 张 SQ 负载：熵版 g=8 diff 2.768s，非零率 g=8 2.427s，非零率 g=32 2.360s——g=8/g=32 持平即开销与粒度解耦）。且熵与 RLE+zstd 的真实行为只是间接对应；非零率与其直接对应（RLE 逐字节压零游程）。**判定质量实测（test/input-2）**：非base压缩率 19.71%→19.72%（+0.01pp），PSNR 39.6854/39.6854/39.0606→39.6854/39.6854/39.0645（≤0.004dB），等价。**设计决策记录（截断偏置的三次迭代）**：向零截断的残差恒与 d 同号，恢复 diff 被系统性拉向 base（非零级 MSE ≈ Q²/3，沿有损链线性累积）。① 编码端就近取整可将其降至 ≈ Q²/12，但实测（test/input-2）压缩率 35.64% → 46.70%、PSNR 持平——差量场高度集中于 \|d\|<10，归零区间从 \|d\|<10 缩到 \|d\|<5 使零游程碎化、非零密度近乎翻倍，且分类器看到量化后直方图整体熵升 → kept 子图雪崩；PSNR 无收益是因为恢复误差由 kept DCT 重建与落盘重编码主导，量化残差被稀释。② 最终方案：**编码端保持截断（码流比特级不变），恢复端反量化时做重心重建**（`dequantize_diff_signed`，见 §4.1）——按截断残差区间质心 (Q-1)/2 加偏置，非零级 MSE 降至 ≈ (Q-1)²/12（约 90% 的就近取整收益），压缩率零代价，旧 cmp 文件同样受益。教训：本管线的压缩端对零密度（RLE）与子图分类双重敏感，任何改变量化边界分布的方案都必须过实测；MSE 理论收益需与误差主导项（JPEG 重编码）对比权衡 |
+| B6 | 非零率阈值 | **动态阈值** `threshold = orig_jpg_size×8/total_pixels × SELECTIVE_THRESHOLD_FACTOR`（原图每像素位数）；判定 `非零率 × 8 > threshold → kept`——RLE 压零游程的差量流实际码率 ≈ 非零率×8 bpp（每个非零字节占 1B，零游程摊薄近零）。非零率×8 是 RLE 码率的**上界估计**（zstd 对集中分布的非零值仍有二次压缩），判定方向偏保守（略多 kept），只影响码率不影响正确性。原独立熵实现（`entropy_scan_plane` / `entropy_classify` / `entropy_classify_subgrids_merge`，diff_selective.c）已删除：三函数处理的子图集合与量化完全重合，融合后消除整遍 u8 diff 重读与 2MB 直方图中间内存（1080p 口径） |
+| B7 | kept 清零（已并入 B5） | 原独立函数 `selective_zero_kept_regions` 已删除：原有 kept 子图从未被量化写入（入口 memset 保证为 0），判定新增 kept 的子图在融合函数内即时清零——原 B7 的两半皆冗余。效果不变：差量流只留"低零率、值得用像素差量表达"的区域，方便 RLE 压零；仅 Y |
 | B8 | 收尾 | `selective_finalize_output`：设置 diff 结构（kept_bitmap/sg 网格/kept_count 等）+ 累计差量直方图统计（仅 Y）；cb/cr 差量字段清空 |
 | B9 | 标志 | `flags = 0`（无 ADAPTIVE_DCT_SUB；bit0 历史上为 PIXEL_LAYOUT_OPTIMIZED，该功能已移除，不再使用） |
 
@@ -196,7 +196,7 @@ flowchart TD
 |------|--------|------|--------|
 | `QUANT_DIV` | 2 | 特征像素量化 | Makefile |
 | `FEATURE_WIN_SIZE` | 64 | 特征窗口边长 | Makefile |
-| `SELECTIVE_SUBGRID_SIZE` | 32 | 子图网格边长（像素） | Makefile |
+| `SELECTIVE_SUBGRID_SIZE` | （已删除） | 原"子图"网格边长，判定粒度退化为 DCT 块后移除（见 §2 B3 历史演进） | — |
 | `DELTA_QUANT_DIV` | 10 | signed 差量量化因子 | Makefile |
 | `SELECTIVE_THRESHOLD_FACTOR` | 1 | 熵阈值缩放因子 | Makefile |
 | `CMP_FLAG_ADAPTIVE_DCT_SUB` | 0x0002 | 标记 DCT_SUB 路径 | image_dedup.h |

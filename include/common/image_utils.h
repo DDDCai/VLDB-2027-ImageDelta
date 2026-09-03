@@ -214,25 +214,20 @@ int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr
  * @dct:            DCT 系数
  * @jpeg_head:       JPEG 头部数据 (含量化表、Huffman表等)
  * @jpeg_head_len:    JPEG 头部长度
- * @kept_bmps:       保留区域位图数组 (NULL 表示保留所有块)
- * @sg_cols_arr:     各分量子图列数数组 (kept_bmps不为NULL时使用)
- * @sg_rows_arr:     各分量子图行数数组 (kept_bmps不为NULL时使用)
- * @grid_size:       子图边长(像素) (kept_bmps不为NULL时使用)
- * @include_header:   是否包含JPEG头部 (1=包含, 0=只返回扫描数据)
- * @out_data:        [输出] JPEG 数据 (调用者释放)
- * @out_len:         [输出] 数据长度
- * 返回:             0 成功, -1 失败
+ * @kept_bmps:       保留块位图数组 (NULL 表示保留所有块)
+ * @bmp_cols_arr:    各分量块网格列数数组 (kept_bmps不为NULL时使用)
+ * @bmp_rows_arr:    各分量块网格行数数组
  *
  * 说明:
  *   - 当 kept_bmps 为 NULL 时, 编码所有 DCT 块
- *   - 当 kept_bmps 不为 NULL 时, 只编码标记为保留的块
+ *   - 当 kept_bmps 不为 NULL 时, 只编码位图标记的 DCT 块
+ *     (位图按块网格索引: idx = by * bmp_cols + bx, 每 DCT 块 8x8 像素)
  *   - 当 include_header=0 时, 只返回 SOS (0xDA) 标记后的扫描数据
  */
 int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
                           const uint8_t *jpeg_head, size_t jpeg_head_len,
                           const uint8_t *kept_bmps[3],
-                          const int sg_cols_arr[3], const int sg_rows_arr[3],
-                          int grid_size, int include_header,
+                          const int bmp_cols_arr[3], const int bmp_rows_arr[3],
+                          int include_header,
                           uint8_t **out_data, size_t *out_len);
-
 #endif /* IMAGE_UTILS_H */

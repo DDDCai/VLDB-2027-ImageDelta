@@ -1,9 +1,11 @@
 /**
- * selective_common.c - PIXEL_ENTROPY / DELTA_JPEG 共享函数实现
+ * selective_common.c - compass SIGNED_QUANT 路径共享函数实现
  *
- * 提取两个方法的公共代码:
- *   - 压缩阶段: kept DCT编码, DCT残差压缩
- *   - 恢复阶段: 像素差量还原, kept区域填充, DCT残差应用
+ *   - 压缩阶段: kept 块 DCT 编码 (kept_jpeg)
+ *   - 恢复阶段: 像素差量还原, kept 块像素回填
+ *
+ * 位图网格: 每 DCT 块 1 位 (8x8 像素), 三分量 (Y/Cb/Cr) 段依次拼接,
+ * 网格尺寸 = ceil(分量像素宽/8) x ceil(分量像素高/8)。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +14,6 @@
 #include "../include/image_dedup.h"
 #include "../include/common/image_utils.h"
 #include "../include/common/selective_common.h"
-#include "../compress/compress_common.h"
 #include "../restore/restore_common.h"
 
 /* ============================================================
@@ -22,12 +23,8 @@
 int selective_encode_kept_dct(pipe_item_t *item)
 {
     if (item->diff.kept_count > 0 && item->dct && item->jpeg_head) {
-        int grid = item->diff.grid_size;
-        int sg_y_cols  = item->diff.sg_cols[0], sg_y_rows  = item->diff.sg_rows[0];
-        int sg_cb_cols = item->diff.sg_cols[1], sg_cb_rows = item->diff.sg_rows[1];
-
-        size_t bmp_y_len  = ((size_t)sg_y_cols * sg_y_rows + 7) / 8;
-        size_t bmp_cb_len = ((size_t)sg_cb_cols * sg_cb_rows + 7) / 8;
+        size_t bmp_y_len  = ((size_t)item->diff.bmp_cols[0] * item->diff.bmp_rows[0] + 7) / 8;
+        size_t bmp_cb_len = ((size_t)item->diff.bmp_cols[1] * item->diff.bmp_rows[1] + 7) / 8;
 
         uint8_t *bmp_y  = item->diff.kept_bitmap;
         uint8_t *bmp_cb = bmp_y + bmp_y_len;
@@ -38,7 +35,7 @@ int selective_encode_kept_dct(pipe_item_t *item)
         uint8_t *kept_jpeg = NULL;
         size_t kept_jpeg_len = 0;
         if (jpeg_encode_dct_to_mem(item->dct, item->jpeg_head, item->jpeg_head_len,
-                                  kept_bmps, item->diff.sg_cols, item->diff.sg_rows, grid,
+                                  kept_bmps, item->diff.bmp_cols, item->diff.bmp_rows,
                                   0, /* include_header = 0 */
                                   &kept_jpeg, &kept_jpeg_len) != 0) {
             fprintf(stderr, "[pipe_compress] 保留DCT块JPEG编码失败: %s\n",
@@ -49,79 +46,6 @@ int selective_encode_kept_dct(pipe_item_t *item)
         item->diff.kept_jpeg_len = kept_jpeg_len;
         DPRINTF("[pipe_compress] 保留DCT块JPEG扫描数据编码完成: %s (%zu bytes)\n",
                 get_filename_from_path(item->filepath), kept_jpeg_len);
-    }
-    return 0;
-}
-
-int compress_dct_residuals(pipe_item_t *item,
-                           uint8_t **yr_res_comp_out, size_t *yr_comp_len_out,
-                           uint8_t **cbr_res_comp_out, size_t *cbr_comp_len_out,
-                           uint8_t **crr_res_comp_out, size_t *crr_comp_len_out)
-{
-    *yr_res_comp_out = NULL;
-    *cbr_res_comp_out = NULL;
-    *crr_res_comp_out = NULL;
-    *yr_comp_len_out = 0;
-    *cbr_comp_len_out = 0;
-    *crr_comp_len_out = 0;
-
-    /* Y 分量: 紧凑存储, 只保留非 kept 块 */
-    if (item->diff.y_dct_res && item->diff.y_dct_res_len > 0 && item->diff.kept_bitmap) {
-        int bw = item->dct->blocks_w[0], bh = item->dct->blocks_h[0];
-        int grid = item->diff.grid_size;
-        int sg_cols = item->diff.sg_cols[0], sg_rows = item->diff.sg_rows[0];
-        int blocks_per_sg = grid / DCTSIZE;
-        size_t bmp_y_len = ((size_t)sg_cols * sg_rows + 7) / 8;
-        uint8_t *bmp_y = item->diff.kept_bitmap;
-
-        int non_kept_blocks = 0;
-        for (int by = 0; by < bh; by++) {
-            for (int bx = 0; bx < bw; bx++) {
-                int sgx = bx / blocks_per_sg, sgy = by / blocks_per_sg;
-                int sg_idx = sgy * sg_cols + sgx;
-                if (sg_idx / 8 < (int)bmp_y_len &&
-                    !(bmp_y[sg_idx / 8] & (1 << (sg_idx % 8))))
-                    non_kept_blocks++;
-            }
-        }
-
-        size_t y_compact_count = (size_t)non_kept_blocks * 64;
-        if (y_compact_count > 0) {
-            int16_t *y_compact = g_malloc(y_compact_count * sizeof(int16_t));
-            if (y_compact) {
-                int16_t *dst = y_compact;
-                for (int by = 0; by < bh; by++) {
-                    for (int bx = 0; bx < bw; bx++) {
-                        int sgx = bx / blocks_per_sg, sgy = by / blocks_per_sg;
-                        int sg_idx = sgy * sg_cols + sgx;
-                        if (sg_idx / 8 < (int)bmp_y_len &&
-                            !(bmp_y[sg_idx / 8] & (1 << (sg_idx % 8)))) {
-                            int16_t *src = &item->diff.y_dct_res[((size_t)by * bw + bx) * 64];
-                            memcpy(dst, src, 64 * sizeof(int16_t));
-                            dst += 64;
-                        }
-                    }
-                }
-                *yr_res_comp_out = compress_plane((const uint8_t *)y_compact,
-                                                   y_compact_count * sizeof(int16_t), yr_comp_len_out);
-                g_free(y_compact);
-            } else {
-                *yr_res_comp_out = compress_plane((const uint8_t *)item->diff.y_dct_res,
-                                                   item->diff.y_dct_res_len, yr_comp_len_out);
-            }
-        }
-    } else if (item->diff.y_dct_res && item->diff.y_dct_res_len > 0) {
-        *yr_res_comp_out = compress_plane((const uint8_t *)item->diff.y_dct_res,
-                                           item->diff.y_dct_res_len, yr_comp_len_out);
-    }
-
-    if (item->diff.cb_dct_res && item->diff.cb_dct_res_len > 0) {
-        *cbr_res_comp_out = compress_plane((const uint8_t *)item->diff.cb_dct_res,
-                                           item->diff.cb_dct_res_len, cbr_comp_len_out);
-    }
-    if (item->diff.cr_dct_res && item->diff.cr_dct_res_len > 0) {
-        *crr_res_comp_out = compress_plane((const uint8_t *)item->diff.cr_dct_res,
-                                           item->diff.cr_dct_res_len, crr_comp_len_out);
     }
     return 0;
 }
@@ -304,23 +228,22 @@ void fill_kept_pixels(const cmp_data_t *cmp,
      * 色度段循环按 cur_cw/cur_ch==0 天然跳过 */
     if (!kept->y || !cmp->kept_bitmap) return;
 
-    int grid = SELECTIVE_SUBGRID_SIZE;
     int cur_w = buf->w, cur_h = buf->h;
     int cur_cw = buf->cw, cur_ch = buf->ch;
 
-    /* Y 分量 */
-    int sg_y_cols = (cur_w + grid - 1) / grid;
-    int sg_y_rows = (cur_h + grid - 1) / grid;
-    size_t bmp_y_len = (sg_y_cols * sg_y_rows + 7) / 8;
+    /* Y 分量: 位图按块网格 (每块 8x8 像素) */
+    int bmp_y_cols = (cur_w + DCTSIZE - 1) / DCTSIZE;
+    int bmp_y_rows = (cur_h + DCTSIZE - 1) / DCTSIZE;
+    size_t bmp_y_len = ((size_t)bmp_y_cols * bmp_y_rows + 7) / 8;
 
-    for (int sgy = 0; sgy < sg_y_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_y_cols; sgx++) {
-            int idx = sgy * sg_y_cols + sgx;
+    for (int by = 0; by < bmp_y_rows; by++) {
+        for (int bx = 0; bx < bmp_y_cols; bx++) {
+            int idx = by * bmp_y_cols + bx;
             if (idx / 8 >= (int)bmp_y_len) continue;
             if (!(cmp->kept_bitmap[idx / 8] & (1 << (idx % 8)))) continue;
 
-            int px0 = sgx * grid, py0 = sgy * grid;
-            int px1 = px0 + grid, py1 = py0 + grid;
+            int px0 = bx * DCTSIZE, py0 = by * DCTSIZE;
+            int px1 = px0 + DCTSIZE, py1 = py0 + DCTSIZE;
             if (px1 > cur_w) px1 = cur_w;
             if (py1 > cur_h) py1 = cur_h;
 
@@ -334,18 +257,18 @@ void fill_kept_pixels(const cmp_data_t *cmp,
     }
 
     /* Cb 分量 */
-    int sg_cb_cols = (cur_cw + grid - 1) / grid;
-    int sg_cb_rows = (cur_ch + grid - 1) / grid;
-    size_t bmp_cb_len = (sg_cb_cols * sg_cb_rows + 7) / 8;
+    int bmp_cb_cols = (cur_cw + DCTSIZE - 1) / DCTSIZE;
+    int bmp_cb_rows = (cur_ch + DCTSIZE - 1) / DCTSIZE;
+    size_t bmp_cb_len = ((size_t)bmp_cb_cols * bmp_cb_rows + 7) / 8;
 
-    for (int sgy = 0; sgy < sg_cb_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cb_cols; sgx++) {
-            int idx = sgy * sg_cb_cols + sgx;
+    for (int by = 0; by < bmp_cb_rows; by++) {
+        for (int bx = 0; bx < bmp_cb_cols; bx++) {
+            int idx = by * bmp_cb_cols + bx;
             if (bmp_y_len + idx / 8 >= cmp->kept_bitmap_len) continue;
             if (!(cmp->kept_bitmap[bmp_y_len + idx / 8] & (1 << (idx % 8)))) continue;
 
-            int px0 = sgx * grid, py0 = sgy * grid;
-            int px1 = px0 + grid, py1 = py0 + grid;
+            int px0 = bx * DCTSIZE, py0 = by * DCTSIZE;
+            int px1 = px0 + DCTSIZE, py1 = py0 + DCTSIZE;
             if (px1 > cur_cw) px1 = cur_cw;
             if (py1 > cur_ch) py1 = cur_ch;
 
@@ -359,18 +282,16 @@ void fill_kept_pixels(const cmp_data_t *cmp,
     }
 
     /* Cr 分量 */
-    int sg_cr_cols = sg_cb_cols;
-    int sg_cr_rows = sg_cb_rows;
     size_t bmp_cr_off = bmp_y_len + bmp_cb_len;
 
-    for (int sgy = 0; sgy < sg_cr_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cr_cols; sgx++) {
-            int idx = sgy * sg_cr_cols + sgx;
+    for (int by = 0; by < bmp_cb_rows; by++) {
+        for (int bx = 0; bx < bmp_cb_cols; bx++) {
+            int idx = by * bmp_cb_cols + bx;
             if (bmp_cr_off + idx / 8 >= cmp->kept_bitmap_len) continue;
             if (!(cmp->kept_bitmap[bmp_cr_off + idx / 8] & (1 << (idx % 8)))) continue;
 
-            int px0 = sgx * grid, py0 = sgy * grid;
-            int px1 = px0 + grid, py1 = py0 + grid;
+            int px0 = bx * DCTSIZE, py0 = by * DCTSIZE;
+            int px1 = px0 + DCTSIZE, py1 = py0 + DCTSIZE;
             if (px1 > cur_cw) px1 = cur_cw;
             if (py1 > cur_ch) py1 = cur_ch;
 
@@ -384,222 +305,4 @@ void fill_kept_pixels(const cmp_data_t *cmp,
     }
 
     DPRINTF("[restore] 保留区域像素已填充到 cur 像素\n");
-}
-
-int decompress_dct_residuals(const cmp_data_t *cmp,
-                              const int cur_bw[3], const int cur_bh[3],
-                              const cur_pixel_buf_t *buf,
-                              dct_residual_t *res)
-{
-    memset(res, 0, sizeof(*res));
-
-    if (cmp->y_dct_res_comp && cmp->y_dct_res_comp_len > 0) {
-        size_t max_decomp = (size_t)cur_bw[0] * cur_bh[0] * 64 * sizeof(int16_t) * 2;
-        size_t decomp_len = 0;
-        uint8_t *decomp = cmp_decompress_plane(cmp->y_dct_res_comp,
-            cmp->y_dct_res_comp_len, max_decomp, cmp->compress_method, &decomp_len);
-        if (decomp && cmp->kept_bitmap) {
-            int grid = SELECTIVE_SUBGRID_SIZE;
-            int sg_y_cols = (buf->w + grid - 1) / grid;
-            int sg_y_rows = (buf->h + grid - 1) / grid;
-            int blocks_per_sg = grid / DCTSIZE;
-            size_t bmp_y_len = ((size_t)sg_y_cols * sg_y_rows + 7) / 8;
-            int total_blocks = cur_bw[0] * cur_bh[0];
-            size_t full_size = (size_t)total_blocks * 64 * sizeof(int16_t);
-            int16_t *full_res = g_malloc0(full_size);
-            if (full_res) {
-                int16_t *src = (int16_t *)decomp;
-                int16_t *src_end = (int16_t *)(decomp + decomp_len);
-                for (int by = 0; by < cur_bh[0]; by++) {
-                    for (int bx = 0; bx < cur_bw[0]; bx++) {
-                        int sgx = bx / blocks_per_sg, sgy = by / blocks_per_sg;
-                        int sg_idx = sgy * sg_y_cols + sgx;
-                        if (sg_idx / 8 < (int)bmp_y_len &&
-                            !(cmp->kept_bitmap[sg_idx / 8] & (1 << (sg_idx % 8)))) {
-                            if (src + 64 <= src_end) {
-                                memcpy(&full_res[((size_t)by * cur_bw[0] + bx) * 64],
-                                       src, 64 * sizeof(int16_t));
-                                src += 64;
-                            }
-                        }
-                    }
-                }
-                g_free(decomp);
-                res->y = full_res;
-                res->y_count = (size_t)total_blocks * 64;
-            } else {
-                res->y_count = decomp_len / sizeof(int16_t);
-                res->y = (int16_t *)decomp;
-            }
-        } else if (decomp) {
-            res->y_count = decomp_len / sizeof(int16_t);
-            res->y = (int16_t *)decomp;
-        }
-    }
-
-    if (cmp->cb_dct_res_comp && cmp->cb_dct_res_comp_len > 0) {
-        size_t max_decomp = (size_t)cur_bw[1] * cur_bh[1] * 64 * sizeof(int16_t) * 2;
-        size_t decomp_len = 0;
-        uint8_t *decomp = cmp_decompress_plane(cmp->cb_dct_res_comp,
-            cmp->cb_dct_res_comp_len, max_decomp, cmp->compress_method, &decomp_len);
-        if (decomp) {
-            res->cb_count = decomp_len / sizeof(int16_t);
-            res->cb = (int16_t *)decomp;
-        }
-    }
-
-    if (cmp->cr_dct_res_comp && cmp->cr_dct_res_comp_len > 0) {
-        size_t max_decomp = (size_t)cur_bw[2] * cur_bh[2] * 64 * sizeof(int16_t) * 2;
-        size_t decomp_len = 0;
-        uint8_t *decomp = cmp_decompress_plane(cmp->cr_dct_res_comp,
-            cmp->cr_dct_res_comp_len, max_decomp, cmp->compress_method, &decomp_len);
-        if (decomp) {
-            res->cr_count = decomp_len / sizeof(int16_t);
-            res->cr = (int16_t *)decomp;
-        }
-    }
-
-    if (res->y || res->cb || res->cr) {
-        DPRINTF("[restore] DCT残差解压完成: Y=%zu, Cb=%zu, Cr=%zu coeffs\n",
-               res->y_count, res->cb_count, res->cr_count);
-    }
-
-    return 0;
-}
-
-void apply_dct_residuals(dct_coeff_t *cur_dct,
-                         const dct_residual_t *res,
-                         const int cur_bw[3], const int cur_bh[3])
-{
-    (void)cur_bh;
-    if (!cur_dct) return;
-
-    if (res->y && res->y_count > 0) {
-        size_t total = (size_t)cur_bw[0] * cur_bh[0] * 64;
-        size_t count = res->y_count < total ? res->y_count : total;
-        for (size_t i = 0; i < count; i++) {
-            cur_dct->coeffs[0][i] ^= res->y[i];
-        }
-    }
-    if (res->cb && res->cb_count > 0) {
-        size_t total = (size_t)cur_bw[1] * cur_bh[1] * 64;
-        size_t count = res->cb_count < total ? res->cb_count : total;
-        for (size_t i = 0; i < count; i++) {
-            cur_dct->coeffs[1][i] ^= res->cb[i];
-        }
-    }
-    if (res->cr && res->cr_count > 0) {
-        size_t total = (size_t)cur_bw[2] * cur_bh[2] * 64;
-        size_t count = res->cr_count < total ? res->cr_count : total;
-        for (size_t i = 0; i < count; i++) {
-            cur_dct->coeffs[2][i] ^= res->cr[i];
-        }
-    }
-
-    if (res->y || res->cb || res->cr)
-        DPRINTF("[restore] DCT残差已应用, 非保留区域DCT系数已无损还原\n");
-}
-
-void apply_kept_dct(const cmp_data_t *cmp,
-                    const kept_data_t *kept,
-                    dct_coeff_t *cur_dct,
-                    const cur_pixel_buf_t *buf,
-                    const int cur_bw[3], const int cur_bh[3])
-{
-    if (!cur_dct || !kept->dct || !cmp->kept_bitmap) return;
-
-    int grid = SELECTIVE_SUBGRID_SIZE;
-    int blocks_per_sg = grid / DCTSIZE;
-    int cur_w = buf->w, cur_h = buf->h;
-    int cur_cw = buf->cw, cur_ch = buf->ch;
-
-    /* Y 分量 */
-    int sg_y_cols = (cur_w + grid - 1) / grid;
-    int sg_y_rows = (cur_h + grid - 1) / grid;
-    size_t bmp_y_len = (sg_y_cols * sg_y_rows + 7) / 8;
-
-    for (int sgy = 0; sgy < sg_y_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_y_cols; sgx++) {
-            int idx = sgy * sg_y_cols + sgx;
-            if (idx / 8 >= (int)bmp_y_len) continue;
-            if (!(cmp->kept_bitmap[idx / 8] & (1 << (idx % 8)))) continue;
-
-            int bx0 = sgx * blocks_per_sg;
-            int by0 = sgy * blocks_per_sg;
-            int bx1 = bx0 + blocks_per_sg;
-            int by1 = by0 + blocks_per_sg;
-            if (bx1 > cur_bw[0]) bx1 = cur_bw[0];
-            if (by1 > cur_bh[0]) by1 = cur_bh[0];
-
-            for (int by = by0; by < by1; by++) {
-                for (int bx = bx0; bx < bx1; bx++) {
-                    if (bx < kept->dct->blocks_w[0] && by < kept->dct->blocks_h[0]) {
-                        int16_t *src = &kept->dct->coeffs[0][((size_t)by * kept->dct->blocks_w[0] + bx) * 64];
-                        int16_t *dst = &cur_dct->coeffs[0][((size_t)by * cur_bw[0] + bx) * 64];
-                        memcpy(dst, src, 64 * sizeof(int16_t));
-                    }
-                }
-            }
-        }
-    }
-
-    /* Cb 分量 */
-    int sg_cb_cols = (cur_cw + grid - 1) / grid;
-    int sg_cb_rows = (cur_ch + grid - 1) / grid;
-    size_t bmp_cb_len = (sg_cb_cols * sg_cb_rows + 7) / 8;
-
-    for (int sgy = 0; sgy < sg_cb_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cb_cols; sgx++) {
-            int idx = sgy * sg_cb_cols + sgx;
-            if (bmp_y_len + idx / 8 >= cmp->kept_bitmap_len) continue;
-            if (!(cmp->kept_bitmap[bmp_y_len + idx / 8] & (1 << (idx % 8)))) continue;
-
-            int bx0 = sgx * blocks_per_sg;
-            int by0 = sgy * blocks_per_sg;
-            int bx1 = bx0 + blocks_per_sg;
-            int by1 = by0 + blocks_per_sg;
-            if (bx1 > cur_bw[1]) bx1 = cur_bw[1];
-            if (by1 > cur_bh[1]) by1 = cur_bh[1];
-
-            for (int by = by0; by < by1; by++) {
-                for (int bx = bx0; bx < bx1; bx++) {
-                    if (bx < kept->dct->blocks_w[1] && by < kept->dct->blocks_h[1]) {
-                        int16_t *src = &kept->dct->coeffs[1][((size_t)by * kept->dct->blocks_w[1] + bx) * 64];
-                        int16_t *dst = &cur_dct->coeffs[1][((size_t)by * cur_bw[1] + bx) * 64];
-                        memcpy(dst, src, 64 * sizeof(int16_t));
-                    }
-                }
-            }
-        }
-    }
-
-    /* Cr 分量 */
-    int sg_cr_cols = sg_cb_cols;
-    int sg_cr_rows = sg_cb_rows;
-    size_t bmp_cr_off = bmp_y_len + bmp_cb_len;
-
-    for (int sgy = 0; sgy < sg_cr_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cr_cols; sgx++) {
-            int idx = sgy * sg_cr_cols + sgx;
-            if (bmp_cr_off + idx / 8 >= cmp->kept_bitmap_len) continue;
-            if (!(cmp->kept_bitmap[bmp_cr_off + idx / 8] & (1 << (idx % 8)))) continue;
-
-            int bx0 = sgx * blocks_per_sg;
-            int by0 = sgy * blocks_per_sg;
-            int bx1 = bx0 + blocks_per_sg;
-            int by1 = by0 + blocks_per_sg;
-            if (bx1 > cur_bw[2]) bx1 = cur_bw[2];
-            if (by1 > cur_bh[2]) by1 = cur_bh[2];
-
-            for (int by = by0; by < by1; by++) {
-                for (int bx = bx0; bx < bx1; bx++) {
-                    if (bx < kept->dct->blocks_w[2] && by < kept->dct->blocks_h[2]) {
-                        int16_t *src = &kept->dct->coeffs[2][((size_t)by * kept->dct->blocks_w[2] + bx) * 64];
-                        int16_t *dst = &cur_dct->coeffs[2][((size_t)by * cur_bw[2] + bx) * 64];
-                        memcpy(dst, src, 64 * sizeof(int16_t));
-                    }
-                }
-            }
-        }
-    }
 }

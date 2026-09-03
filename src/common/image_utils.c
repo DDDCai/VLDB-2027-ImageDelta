@@ -1139,8 +1139,8 @@ struct jvirt_barray_control {
 int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
                           const uint8_t *jpeg_head, size_t jpeg_head_len,
                           const uint8_t *kept_bmps[3],
-                          const int sg_cols_arr[3], const int sg_rows_arr[3],
-                          int grid_size, int include_header,
+                          const int bmp_cols_arr[3], const int bmp_rows_arr[3],
+                          int include_header,
                           uint8_t **out_data, size_t *out_len)
 {
     if (!dct || !jpeg_head || jpeg_head_len == 0) {
@@ -1289,32 +1289,19 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
                 }
             }
         } else {
-            /* 只编码标记的块 (pipe_compress.c 模式) */
-            int sg_cols = sg_cols_arr[c];
-            int sg_rows = sg_rows_arr[c];
-            int blocks_per_sg = grid_size / DCTSIZE;
+            /* 只编码位图标记的 DCT 块 (位图按块网格索引, 每 DCT 块 8x8 像素;
+             * 网格尺寸 ceil(像素/8) ≤ padded 块数, MCU padding 块不进 kept) */
+            int bmp_cols = bmp_cols_arr[c];
+            int bmp_rows = bmp_rows_arr[c];
 
-            for (int sgy = 0; sgy < sg_rows; sgy++) {
-                for (int sgx = 0; sgx < sg_cols; sgx++) {
-                    int sg_idx = sgy * sg_cols + sgx;
-                    int byte_idx = sg_idx / 8;
-                    int bit_idx = sg_idx % 8;
-                    if (!(kept_bmps[c][byte_idx] & (1 << bit_idx)))
+            for (int by = 0; by < bmp_rows && by < (int)bh; by++) {
+                for (int bx = 0; bx < bmp_cols && bx < (int)bw; bx++) {
+                    int idx = by * bmp_cols + bx;
+                    if (!(kept_bmps[c][idx / 8] & (1 << (idx % 8))))
                         continue;
 
-                    int bx0 = sgx * blocks_per_sg;
-                    int by0 = sgy * blocks_per_sg;
-                    int bx1 = bx0 + blocks_per_sg;
-                    int by1 = by0 + blocks_per_sg;
-                    if (bx1 > (int)bw) bx1 = (int)bw;
-                    if (by1 > (int)bh) by1 = (int)bh;
-
-                    for (int by = by0; by < by1; by++) {
-                        for (int bx = bx0; bx < bx1; bx++) {
-                            const int16_t *src = &dct->coeffs[c][((size_t)by * bw + bx) * 64];
-                            memcpy(data_buf[(size_t)by * padded_bw + bx], src, 64 * sizeof(JCOEF));
-                        }
-                    }
+                    const int16_t *src = &dct->coeffs[c][((size_t)by * bw + bx) * 64];
+                    memcpy(data_buf[(size_t)by * padded_bw + bx], src, 64 * sizeof(JCOEF));
                 }
             }
         }
@@ -1426,9 +1413,8 @@ int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr
     /* 第2步: DCT → JPEG 数据 (编码所有块) */
     uint8_t *jpeg_data = NULL;
     size_t jpeg_data_len = 0;
-    int dummy_cols[3] = {0}, dummy_rows[3] = {0};
     ret = jpeg_encode_dct_to_mem(dct, jpeg_head, jpeg_head_len,
-                                  NULL, dummy_cols, dummy_rows, 0, 1, /* include_header=1 */
+                                  NULL, NULL, NULL, 1, /* include_header=1 */
                                   &jpeg_data, &jpeg_data_len);
     dct_coeff_destroy(dct);
     if (ret != 0 || !jpeg_data) {

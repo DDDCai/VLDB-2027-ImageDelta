@@ -166,7 +166,7 @@ void exp_stats_finish(void)
     fprintf(fp, "%-29s %d\n", "FEATURE_WIN_SIZE:", FEATURE_WIN_SIZE);
     fprintf(fp, "%-29s %d\n", "SEARCH_MATCH_THRESHOLD:", SEARCH_MATCH_THRESHOLD);
     fprintf(fp, "%-29s %d\n", "CHAIN_MAX_DEPTH:", CHAIN_MAX_DEPTH);
-    fprintf(fp, "%-29s %d\n", "SELECTIVE_SUBGRID_SIZE:", SELECTIVE_SUBGRID_SIZE);
+    fprintf(fp, "%-29s %d\n", "KEPT_BITMAP_BLOCK_SIZE:", 8);
     fprintf(fp, "%-29s %d\n", "DELTA_QUANT_DIV:", DELTA_QUANT_DIV);
 #ifdef _OPENMP
     fprintf(fp, "%-29s %d\n", "USE_OPENMP:", 1);

@@ -139,11 +139,11 @@ run_single() {
     time "${compress_cmd[@]}" > "${compress_log}" 2>&1
 
     # 恢复
-    echo "[3/4] 恢复..."
-    mkdir -p "${restore_dir}"
-    local restore_log="${restore_dir}/restore.log"
-    "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
-    echo "      日志: ${restore_log}"
+    # echo "[3/4] 恢复..."
+    # mkdir -p "${restore_dir}"
+    # local restore_log="${restore_dir}/restore.log"
+    # "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
+    # echo "      日志: ${restore_log}"
 
     # 统计
     echo "[4/4] 统计..."

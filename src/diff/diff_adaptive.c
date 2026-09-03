@@ -280,18 +280,20 @@ int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
  * ============================================================ */
 
 /* 前向声明 signed_quant 内部函数 */
-static void scan_subgrid_overflow(const int16_t *diff_s16,
-                                   int w, int h, int grid,
-                                   int offset_x, int offset_y,
-                                   int base_w, int base_h,
-                                   uint8_t *kept_bmp,
-                                   int sg_cols, int sg_rows);
+static void scan_block_overflow(const int16_t *diff_s16,
+                                 int w, int h,
+                                 int offset_x, int offset_y,
+                                 int base_w, int base_h,
+                                 uint8_t *kept_bmp,
+                                 int bmp_cols, int bmp_rows);
 
-static void convert_non_kept_to_uint8(const int16_t *diff_s16,
-                                       uint8_t *diff_u8,
-                                       int w, int h, int grid,
-                                       const uint8_t *kept_bmp,
-                                       int sg_cols, int sg_rows);
+static void convert_non_kept_to_uint8_classify(const int16_t *diff_s16,
+                                                uint8_t *diff_u8,
+                                                int w, int h,
+                                                uint8_t *kept_bmp,
+                                                int bmp_cols, int bmp_rows,
+                                                double threshold,
+                                                int *new_kept_out);
 
 int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
                                int16_t offset_x_px, int16_t offset_y_px)
@@ -316,22 +318,21 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
                                                 &y_s16, &y_s16_size);
     if (ret < 0) return -1;
 
-    /* 2. 构建子图网格 + 分配 kept_bitmap
+    /* 2. 构建块网格 (每 DCT 块 8x8 像素) + 分配 kept_bitmap
      * 色度段网格保留 (kept_jpeg/fill_kept 需按其定位色度块), 内容恒全 1 */
-    int grid = SELECTIVE_SUBGRID_SIZE;
-    int sg_y_cols  = (w + grid - 1) / grid;
-    int sg_y_rows  = (h + grid - 1) / grid;
-    int sg_cb_cols = (chr_w + grid - 1) / grid;
-    int sg_cb_rows = (chr_h + grid - 1) / grid;
-    int sg_cr_cols = sg_cb_cols;
-    int sg_cr_rows = sg_cb_rows;
+    int bmp_y_cols  = (w + DCTSIZE - 1) / DCTSIZE;
+    int bmp_y_rows  = (h + DCTSIZE - 1) / DCTSIZE;
+    int bmp_cb_cols = (chr_w + DCTSIZE - 1) / DCTSIZE;
+    int bmp_cb_rows = (chr_h + DCTSIZE - 1) / DCTSIZE;
+    int bmp_cr_cols = bmp_cb_cols;
+    int bmp_cr_rows = bmp_cb_rows;
 
-    size_t sg_y_count  = (size_t)sg_y_cols * sg_y_rows;
-    size_t sg_cb_count = (size_t)sg_cb_cols * sg_cb_rows;
+    size_t bmp_y_count  = (size_t)bmp_y_cols * bmp_y_rows;
+    size_t bmp_cb_count = (size_t)bmp_cb_cols * bmp_cb_rows;
 
-    size_t bmp_y_len  = (sg_y_count + 7) / 8;
-    size_t bmp_cb_len = (sg_cb_count + 7) / 8;
-    size_t bmp_cr_len = (sg_cb_count + 7) / 8;
+    size_t bmp_y_len  = (bmp_y_count + 7) / 8;
+    size_t bmp_cb_len = (bmp_cb_count + 7) / 8;
+    size_t bmp_cr_len = (bmp_cb_count + 7) / 8;
     size_t total_bmp_len = bmp_y_len + bmp_cb_len + bmp_cr_len;
 
     uint8_t *kept_bmp = g_malloc0(total_bmp_len);
@@ -351,15 +352,15 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
     int y_base_w = base_img->width;
     int y_base_h = base_img->height;
 
-    /* 4. 扫描溢出子图 (|diff| > 127 → kept, 仅 Y)
+    /* 4. 扫描溢出块 (|diff| > 127 → kept, 仅 Y)
      * 色度整分量标记 kept (恢复时全部从 cur 原生 DCT 原样恢复) */
-    scan_subgrid_overflow(y_s16, w, h, grid,
-                          y_off_x, y_off_y, y_base_w, y_base_h,
-                          bmp_y, sg_y_cols, sg_y_rows);
+    scan_block_overflow(y_s16, w, h,
+                        y_off_x, y_off_y, y_base_w, y_base_h,
+                        bmp_y, bmp_y_cols, bmp_y_rows);
     memset(bmp_cb, 0xFF, bmp_cb_len);
     memset(bmp_cr, 0xFF, bmp_cr_len);
 
-    /* 5. 分配 uint8 差量缓冲区 + 转换非 overflow 子图 （在此量化, 仅 Y） */
+    /* 5. 分配 uint8 差量缓冲区 (仅 Y) */
     item->diff.y_diff = g_malloc0(y_size);
     if (!item->diff.y_diff) {
         g_free(y_s16);
@@ -367,29 +368,54 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
         return -1;
     }
 
-    convert_non_kept_to_uint8(y_s16, item->diff.y_diff, w, h, grid,
-                               bmp_y, sg_y_cols, sg_y_rows);
+    /* 6. 动态阈值 (原 B6): 原图每像素位数 */
+    size_t total_pixels = (size_t)w * h + 2 * (size_t)chr_w * chr_h;
+    double threshold = (total_pixels > 0)
+        ? (double)item->orig_jpg_size * 8.0 / (double)total_pixels * SELECTIVE_THRESHOLD_FACTOR
+        : SELECTIVE_ENTROPY_THRESHOLD;
+    DPRINTF("[pipe_diff:signed_quant] 动态阈值=%.2f bits/symbol\n", threshold);
+
+#if DEBUG_PRINTF
+    /* 提前被标记 kept 的 Y 块数 (溢出 / 重叠区外, 在判定前统计) */
+    int y_pre_kept = 0;
+    for (size_t i = 0; i < bmp_y_len; i++)
+        y_pre_kept += __builtin_popcount(bmp_y[i]);
+#endif
+
+    /* 7. 量化 + 非零率分类 + kept 清零融合 (原 B5+B6+B7, 单遍, 仅 Y):
+     * 量化时顺手统计非零值个数, 块收尾 O(1) 判定, kept 块即时清零。
+     * 已提前标记 kept 的块 (溢出/重叠区外) 跳过量化和判定,
+     * OR-merge 语义天然保持; 色度段已置全 1, 不进入融合循环 */
+    int new_kept = 0;
+    convert_non_kept_to_uint8_classify(y_s16, item->diff.y_diff, w, h,
+                                        bmp_y, bmp_y_cols, bmp_y_rows,
+                                        threshold, &new_kept);
 
     g_free(y_s16);
 
-    /* 6. 熵值分类 OR-merge (仅 Y; 色度段已置全 1) */
-    int kept_count = entropy_classify_subgrids_merge(item, w, h, chr_w, chr_h,
-                                                      offset_x_px, offset_y_px,
-                                                      base_item,
-                                                      kept_bmp,
-                                                      sg_y_cols, sg_y_rows,
-                                                      bmp_y_len, bmp_cb_len, bmp_cr_len);
+    /* kept_count: Y 段 + 色度段 popcount (色度全 1 含 padding, 口径与原版一致) */
+    int kept_count = 0;
+    for (size_t i = 0; i < bmp_y_len; i++)  kept_count += __builtin_popcount(bmp_y[i]);
+    for (size_t i = 0; i < bmp_cb_len; i++) kept_count += __builtin_popcount(bmp_cb[i]);
+    for (size_t i = 0; i < bmp_cr_len; i++) kept_count += __builtin_popcount(bmp_cr[i]);
 
-    /* 7. 清零 kept 子图区域 (仅 Y; 色度无差量流) */
-    selective_zero_kept_regions(item->diff.y_diff, w, h, grid,
-                                bmp_y, sg_y_cols, sg_y_rows);
+#if DEBUG_PRINTF
+    {
+        size_t bmp_cb_count_p = (size_t)bmp_cb_len * 8;
+        size_t bmp_cr_count_p = (size_t)bmp_cr_len * 8;
+        int total_blocks = (int)(bmp_y_count + bmp_cb_count_p + bmp_cr_count_p);
+        DPRINTF("[pipe_diff:signed_quant] 块统计: 保留 %d/%d (%.1f%%), Y提前kept %d + 判定新增 %d\n",
+               kept_count, total_blocks, total_blocks > 0 ? 100.0 * kept_count / total_blocks : 0,
+               y_pre_kept, new_kept);
+    }
+#endif
 
     /* 8. 最终输出 (色度差量流置空) */
     selective_finalize_output(item, kept_bmp, total_bmp_len,
-                               sg_y_cols, sg_y_rows,
-                               sg_cb_cols, sg_cb_rows,
-                               sg_cr_cols, sg_cr_rows,
-                               grid, kept_count,
+                               bmp_y_cols, bmp_y_rows,
+                               bmp_cb_cols, bmp_cb_rows,
+                               bmp_cr_cols, bmp_cr_rows,
+                               kept_count,
                                y_size);
 
     DPRINTF("[diff:adaptive] SIGNED_QUANT路径 (offset=%d,%d) Y:%zu 色度整分量kept kept:%d\n",
@@ -402,25 +428,25 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
  *  signed_quant 内部辅助函数
  * ============================================================ */
 
-static void scan_subgrid_overflow(const int16_t *diff_s16,
-                                   int w, int h, int grid,
-                                   int offset_x, int offset_y,
-                                   int base_w, int base_h,
-                                   uint8_t *kept_bmp,
-                                   int sg_cols, int sg_rows)
+static void scan_block_overflow(const int16_t *diff_s16,
+                                 int w, int h,
+                                 int offset_x, int offset_y,
+                                 int base_w, int base_h,
+                                 uint8_t *kept_bmp,
+                                 int bmp_cols, int bmp_rows)
 {
-    for (int sgy = 0; sgy < sg_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cols; sgx++) {
-            int x0 = sgx * grid;
-            int y0 = sgy * grid;
-            int x1 = x0 + grid; if (x1 > w)  x1 = w;
-            int y1 = y0 + grid; if (y1 > h) y1 = h;
+    for (int by = 0; by < bmp_rows; by++) {
+        for (int bx = 0; bx < bmp_cols; bx++) {
+            int x0 = bx * DCTSIZE;
+            int y0 = by * DCTSIZE;
+            int x1 = x0 + DCTSIZE; if (x1 > w)  x1 = w;
+            int y1 = y0 + DCTSIZE; if (y1 > h) y1 = h;
 
-            int idx = sgy * sg_cols + sgx;
+            int idx = by * bmp_cols + bx;
             int byte_idx = idx / 8;
             int bit_idx  = idx % 8;
 
-            /* subgrid entirely outside overlap → must keep DCT */
+            /* block entirely outside overlap → must keep DCT */
             if (x1 + offset_x <= 0 || x0 + offset_x >= base_w ||
                 y1 + offset_y <= 0 || y0 + offset_y >= base_h) {
                 kept_bmp[byte_idx] |= (uint8_t)(1 << bit_idx);
@@ -446,37 +472,81 @@ static void scan_subgrid_overflow(const int16_t *diff_s16,
     }
 }
 
-static void convert_non_kept_to_uint8(const int16_t *diff_s16,
-                                       uint8_t *diff_u8,
-                                       int w, int h, int grid,
-                                       const uint8_t *kept_bmp,
-                                       int sg_cols, int sg_rows)
+/**
+ * convert_non_kept_to_uint8_classify - 量化 + 非零率分类 + kept 清零融合 (仅 Y)
+ *
+ * 原 convert_non_kept_to_uint8 (量化) 与熵分类 (独立扫描 + Shannon 熵 + OR-merge)
+ * + selective_zero_kept_regions (kept 清零) 的融合: 三者处理的块集合完全
+ * 一致 (均为非 kept 块), 合并为单遍流式:
+ *
+ *   - 已 kept 块 (溢出 / 重叠区外) 跳过: 差量恒 0 (入口 memset 保证),
+ *     判定对其无意义 (必然保留), OR-merge 语义天然保持
+ *   - 量化时顺手统计非零值个数, 块收尾 O(1) 判定:
+ *     RLE 压零游程的差量流实际码率 ≈ 非零率 × 8 bit/px (每个非零字节占
+ *     1B, 零游程摊薄近零), 非零率 × 8 > 动态阈值 (bpp) → kept。
+ *     相比 Shannon 熵 (一阶理想码率代理): 免 256-bin 直方图与 log2, 每块
+ *     固定开销 O(1); 且非零率与 RLE+zstd 的真实行为直接对应, 熵只是间接代理
+ *   - 判 kept 的块立即清零刚写入的差量 (原 B7 内联)
+ *
+ * 注: 非零率 × 8 是 RLE 码率的上界估计 (zstd 对集中分布的非零值仍有二次
+ * 压缩), 判定方向偏保守 (略多 kept), 只影响码率不影响正确性。
+ */
+static void convert_non_kept_to_uint8_classify(const int16_t *diff_s16,
+                                                uint8_t *diff_u8,
+                                                int w, int h,
+                                                uint8_t *kept_bmp,
+                                                int bmp_cols, int bmp_rows,
+                                                double threshold,
+                                                int *new_kept_out)
 {
     memset(diff_u8, 0, (size_t)w * h);
 
-    for (int sgy = 0; sgy < sg_rows; sgy++) {
-        for (int sgx = 0; sgx < sg_cols; sgx++) {
-            int idx = sgy * sg_cols + sgx;
+    int new_kept = 0;
+
+    for (int by = 0; by < bmp_rows; by++) {
+        for (int bx = 0; bx < bmp_cols; bx++) {
+            int idx = by * bmp_cols + bx;
+
+            /* already marked kept by caller (overflow / outside overlap):
+             * 差量恒 0 (入口 memset 保证), 判定无意义 → 跳过
+             * (OR-merge 语义: 保留其已有位, 不触碰) */
             if (kept_bmp[idx / 8] & (1 << (idx % 8)))
                 continue;
 
-            int x0 = sgx * grid;
-            int y0 = sgy * grid;
-            int x1 = x0 + grid; if (x1 > w)  x1 = w;
-            int y1 = y0 + grid; if (y1 > h) y1 = h;
+            int x0 = bx * DCTSIZE;
+            int y0 = by * DCTSIZE;
+            int x1 = x0 + DCTSIZE; if (x1 > w)  x1 = w;
+            int y1 = y0 + DCTSIZE; if (y1 > h) y1 = h;
 
+            /* 量化 + 非零计数: 单遍完成, 无直方图 */
+            int count = 0, nz = 0;
             for (int y = y0; y < y1; y++) {
                 for (int x = x0; x < x1; x++) {
                     int16_t d = diff_s16[y * w + x];
                     /* 向零截断: 残差恒与 d 同号。系统性偏置不由编码端修正——
-                     * 就近取整实验证实零游程碎化 + 熵分类雪崩使压缩率大幅
+                     * 就近取整实验证实零游程碎化 + 分类雪崩使压缩率大幅
                      * 退化; 偏置由恢复端重心重建修正 (dequantize_diff_signed),
                      * 码流保持比特级不变。 */
-                    diff_u8[y * w + x] = (uint8_t)(int8_t)(d / DELTA_QUANT_DIV);
+                    uint8_t q = (uint8_t)(int8_t)(d / DELTA_QUANT_DIV);
+                    diff_u8[y * w + x] = q;
+                    if (q != 0) nz++;
+                    count++;
                 }
+            }
+
+            /* 非零率判定: 实际码率 (nz/count × 8 bpp) 超过动态阈值 → kept。
+             * 块收尾 O(1), 无 256-bin 扫描与 log2 */
+            if ((double)nz * 8.0 > (double)count * threshold) {
+                /* kept: 置位 + 立即清零刚写入的差量 (原 B7 内联) */
+                kept_bmp[idx / 8] |= (uint8_t)(1 << (idx % 8));
+                for (int y = y0; y < y1; y++)
+                    memset(diff_u8 + (size_t)y * w + x0, 0, (size_t)(x1 - x0));
+                new_kept++;
             }
         }
     }
+
+    *new_kept_out = new_kept;
 }
 
 /* ============================================================

@@ -1,7 +1,9 @@
 /**
- * selective_common.h - PIXEL_ENTROPY / DELTA_JPEG 共享数据结构与函数声明
+ * selective_common.h - compass SIGNED_QUANT 路径共享数据结构与函数声明
  *
- * 两个方法共用: 保留区域编码、DCT残差压缩/解压、像素恢复等步骤。
+ * 压缩阶段: kept 块 DCT 编码; 恢复阶段: 像素差量还原, kept 区域填充。
+ * 位图网格: 每 DCT 块 1 位 (8x8 像素), 三分量 (Y/Cb/Cr) 段依次拼接,
+ * 网格尺寸 = ceil(分量像素宽/8) x ceil(分量像素高/8)。
  */
 #ifndef SELECTIVE_COMMON_H
 #define SELECTIVE_COMMON_H
@@ -37,28 +39,12 @@ typedef struct {
     int      w, h, cw, ch;
 } kept_data_t;
 
-/* DCT 残差 */
-typedef struct {
-    int16_t *y;
-    int16_t *cb;
-    int16_t *cr;
-    size_t   y_count;
-    size_t   cb_count;
-    size_t   cr_count;
-} dct_residual_t;
-
 /* ============================================================
  *  压缩阶段共享函数
  * ============================================================ */
 
 /* 编码保留区域的 DCT 块为 JPEG 扫描数据 */
 int selective_encode_kept_dct(pipe_item_t *item);
-
-/* 压缩 DCT 残差 (紧凑+ZSTD) */
-int compress_dct_residuals(pipe_item_t *item,
-                           uint8_t **yr_res_comp_out, size_t *yr_comp_len_out,
-                           uint8_t **cbr_res_comp_out, size_t *cbr_comp_len_out,
-                           uint8_t **crr_res_comp_out, size_t *crr_comp_len_out);
 
 /* ============================================================
  *  恢复阶段共享函数
@@ -88,23 +74,5 @@ int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept);
 void fill_kept_pixels(const cmp_data_t *cmp,
                       const kept_data_t *kept,
                       cur_pixel_buf_t *buf);
-
-/* 解压 DCT 残差 */
-int decompress_dct_residuals(const cmp_data_t *cmp,
-                              const int cur_bw[3], const int cur_bh[3],
-                              const cur_pixel_buf_t *buf,
-                              dct_residual_t *res);
-
-/* 应用 DCT 残差 (XOR 无损恢复) */
-void apply_dct_residuals(dct_coeff_t *cur_dct,
-                         const dct_residual_t *res,
-                         const int cur_bw[3], const int cur_bh[3]);
-
-/* 用 kept_dct 覆盖保留区域 */
-void apply_kept_dct(const cmp_data_t *cmp,
-                    const kept_data_t *kept,
-                    dct_coeff_t *cur_dct,
-                    const cur_pixel_buf_t *buf,
-                    const int cur_bw[3], const int cur_bh[3]);
 
 #endif /* SELECTIVE_COMMON_H */
