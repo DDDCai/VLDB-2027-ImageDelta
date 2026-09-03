@@ -51,6 +51,19 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len,
         return -1;
     }
 
+    /* 采样一致性: 本函数的色度缓冲与输出平面均按 comp_info[1] (Cb)
+     * 的几何分配, 隐含 Cb/Cr 采样因子相同 (所有标准 4:2:0/4:2:2/4:4:4
+     * 均满足)。Cb 与 Cr 不同的非常规 JPEG (如 OpenImages 的 Cr=2x2/
+     * Cb=1x1) 会使 Cr 实际解码尺寸 (宽×高各 2 倍) 远超缓冲 → libjpeg
+     * 解码越界写破坏堆 (曾致 restore SIGABRT: free corrupted unsorted
+     * chunks), 直接拒绝, 调用方按失败处理 (压缩端跳图/恢复端计 errors)。 */
+    if (cinfo.num_components == 3 &&
+        (cinfo.comp_info[1].h_samp_factor != cinfo.comp_info[2].h_samp_factor ||
+         cinfo.comp_info[1].v_samp_factor != cinfo.comp_info[2].v_samp_factor)) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     cinfo.out_color_space     = JCS_YCbCr;
     cinfo.raw_data_out        = TRUE;
     cinfo.do_fancy_upsampling = FALSE;

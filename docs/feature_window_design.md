@@ -192,7 +192,7 @@ N[(Y+SUB_WIN·r)][X + SUB_WIN·c] = Np[X%SUB_WIN][Y+SUB_WIN·r][X/SUB_WIN + c]
 | 10 | M 矩阵解耦 + OpenMP 只并行 bits/compass | 结构清晰，M 独立计时，并行范围聚焦瓶颈 |
 | 11 | 运行时分派（AVX512/BMI2 检测） | 不支持时自动回退，可移植 |
 | 12 | **图像级 6 阶段软件流水线 + 有界背压队列** | 单图多阶段重叠执行（见 §9） |
-| 13 | **子阶段计时（exp_stats 各Pipe耗时子行）** | 每阶段 CPU 耗时/瓶颈可视化（见 §9.3） |
+| 13 | **子阶段计时（exp_stats 各Pipe耗时子行）** | 每子阶段纯处理墙钟累计/瓶颈可视化（见 §9.3） |
 | 14 | **选方向并入选起点**（判据由行/列"边"改为起点相邻"角块"，同 k 单次判定） | 方向零额外 popcount；流水线 6→5 阶段；`s_dir_mask_*`/`build_dir_masks` 删除（见 §3.7） |
 | 15 | **单次检查 k=4 固定**（去掉多尺度递增/递减、`s_corner_ring` 外圈掩码与 k 范围调参；k=4 由实验固定） | 起点/方向各 4 次 popcount 一次算完；实测速度快很多、压缩率差别不大（见 §3.7） |
 | 16 | **S3/S4 阶段内 OpenMP 并行 + 方向判定 branchless** | S3/S4 每窗口独立，`USE_OPENMP=1` 时各自并行（机器核多收益近线性，实测 input-5 0.074s→0.039s，结果逐位一致）；方向判定去分支（见 §3.7/§9.1） |
@@ -299,6 +299,7 @@ write             1.429      1.7%     103220
    | 位置 | 指令集 | intrinsic / 指令 | 运行时检测 | 回退 | 风险 |
    |---|---|---|---|---|---|
    | `feature_window.c` `window_bits_phase_avx512` | AVX512F+BW | `_mm512_inserti32x4` / `_mm512_cmp_epu16_mask` | `__builtin_cpu_supports("avx512bw")` | 标量 `window_bits_phase_scalar` | 有（已隔离） |
+   | `feature_common.c` `select_features_linear_avx512` | AVX512F+DQ | `_mm512_mullo_epi64` / `_mm512_cmplt_epu64_mask` / 掩码 blend argmin | `__builtin_cpu_supports("avx512f"+"avx512dq")` | 标量 `select_features_scalar`（1M 候选微基准 1.77×，瓶颈 SKX vpmullq 吞吐：依赖链 14 拍 vs 多链吞吐 2.6 拍/条） | 有（已隔离） |
    | `feature_window.c` `assemble_hash_pshufb` | SSSE3 | `_mm_shuffle_epi8` | `__builtin_cpu_supports("ssse3")` | BMI2 pext → 查表 | 无（2006+ 全平台, 仅防御） |
    | `feature_window.c` `assemble_hash_pext` | BMI2 | `_pext_u64` | `__builtin_cpu_supports("bmi2")` | 查表拼装 | 有（已隔离） |
    | `feature_window.c` L783-786 `__builtin_popcountll`（`-mpopcnt`→`popcnt`，S3） | POPCNT（SSE4.2） | `popcnt` 指令 | **无**（2008+ x86-64 标配，风险可忽略） | — | 极低 |
@@ -346,7 +347,11 @@ S3/S4 由原"选起点+方向"单阶段拆分而来：原 S3 74.7s 是 feature �
 
 ### 9.3 子阶段计时
 
-- **feature 主行 = 阶段墙钟**（首 item 入队 → 末 item 出队），与其它单线程阶段（read/decode/…）同量纲。不用 per-item"投递→收集"累加——并行流水线里每 item 停留时间之和 = 平均在途数 × 墙钟，会虚高数倍。
-- **子阶段行 = 各阶段线程 CPU 累计**（每阶段唯一线程本地累计、退出时写自己的槽，无锁无竞争），用于定位瓶颈阶段。子阶段合计 > feature 墙钟是并行特性（各阶段并行执行）。
+口径与代码对应（`exp_stats.c` `exp_stats_pipe_start/end`、`feature_window.c` `fp_stage_thread`）：
+
+- **主 pipe 行（read/dct_decode/…）= 该阶段线程的纯处理墙钟累计**：逐 item 用单调墙钟包住 `stage->process(item)` 累加（`pipeline.c`），**不含**在队列里阻塞等待的时间。各主行是并行线程的各自累计，互不重叠、不可相加；占比分母统一为总耗时。
+- **feature 主行不输出**：feature 阶段线程要存活到哨兵到来，其存活墙钟 ≈ 流水线总时长，无区分度（`exp_stats` 跳过全零行；实际计算量由 S1~S5 子阶段行呈现，`feat_count` 供 Item 列）。
+- **子阶段行（S1~S5）= feature 内部各子阶段线程的纯处理墙钟累计**：逐 item `t0 → proc → t1` 累加（`g_get_monotonic_time`，非 CPU 时间——USE_OPENMP=0 时与 CPU 累计近似，开 OpenMP 后 S3/S4 并行使墙钟累计 < CPU 累计）；每子阶段唯一线程本地累计、退出时写一次自己的槽，无锁无竞争。5 个子阶段线程同一时刻各算各的图，**五行之和远大于 feature 一级对外占用，不可相加**；feature 一级吞吐 = 1 / max(S1..S5 每图时间)。
+- **瓶颈判断**：各阶段处理 item 集合可能不同（reload 透传 item 不进内部流水线、不计入 S1~S5 的 Item 数），须把"每图纯处理时间"按各自 Item 数归一到同一图数口径后取 max，不能直接比"每 item 时间"或行耗时。
 - **select 行 = 独立 pipe 墙钟**（单线程，逐 item 消费 candidates 做线性变换），正比于候选集规模。
-- 输出到 exp_stats"各Pipe耗时"表，feature 子阶段随 feature 行缩进（`exp_stats_subpipe_record`），现为 **S1~S5 共 5 行**（`EXP_SUBPIPE_COUNT=5`）。
+- 输出到 exp_stats"各Pipe耗时"表，S1~S5 共 5 行（`EXP_SUBPIPE_COUNT=5`，`exp_stats_subpipe_record`），缩进打印在 feature 位置之后。§6.1 的示例输出为旧版口径（含 feature 主行、子行标注 CPU），仅作历史快照。

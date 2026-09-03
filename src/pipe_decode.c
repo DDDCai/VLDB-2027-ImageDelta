@@ -68,6 +68,23 @@ int pipe_decode_dct_process(pipe_item_t *item)
         return -1;
     }
 
+    /* 采样一致性: 本管线的色度几何 (image_t 平面 / kept_jpeg 恢复侧的
+     * libjpeg raw 解码) 均假设 Cb/Cr 采样因子相同——所有标准 4:2:0/
+     * 4:2:2/4:4:4 满足。Cb 与 Cr 不同的非常规 JPEG (如 OpenImages 的
+     * Cr=2x2/Cb=1x1) 压缩端虽可 DCT 编码, 但恢复端 kept 像素解码会
+     * 失败 (jpeg_decode_to_pixels 拒绝, 见其注释) → 产物不可恢复。
+     * 压缩必须保证可恢复, 在 decode 入口即跳过。 */
+    if (cinfo.num_components == 3 &&
+        (cinfo.comp_info[1].h_samp_factor != cinfo.comp_info[2].h_samp_factor ||
+         cinfo.comp_info[1].v_samp_factor != cinfo.comp_info[2].v_samp_factor)) {
+        fprintf(stderr, "[pipe_dct_decode] 不支持的色度采样 (Cb h%dv%d != Cr h%dv%d), 跳过: %s\n",
+                cinfo.comp_info[1].h_samp_factor, cinfo.comp_info[1].v_samp_factor,
+                cinfo.comp_info[2].h_samp_factor, cinfo.comp_info[2].v_samp_factor,
+                item->filepath);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
     /* 分量数在此采集 (1=灰度, 3=YCbCr): 解码时已知的事实随 item 传播,
      * 下游 diff/compress 直接消费, 不再重复解析 head */
     item->ncomp = (uint8_t)cinfo.num_components;

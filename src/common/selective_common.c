@@ -188,7 +188,16 @@ int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept)
     }
 
     image_t *kept_img = NULL;
-    if (jpeg_decode_to_pixels(full_jpeg, full_jpeg_len, &kept_img) == 0) {
+    /* 像素解码失败必须整体失败 (返回 -1): kept->y/cb/cr 是
+     * fill_kept_pixels 的必需品, 静默忽略会产出色度缺失的错误图。
+     * 典型失败源: kept_jpeg 为 Cb/Cr 采样不同的非常规 JPEG
+     * (jpeg_decode_to_pixels 拒绝, 见其注释)。 */
+    if (jpeg_decode_to_pixels(full_jpeg, full_jpeg_len, &kept_img) != 0) {
+        fprintf(stderr, "[restore] kept 像素解码失败\n");
+        g_free(full_jpeg);
+        return -1;
+    }
+    {
         kept->w = kept_img->width;
         kept->h = kept_img->height;
         kept->cw = kept_img->chroma_width;

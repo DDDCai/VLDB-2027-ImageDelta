@@ -126,7 +126,7 @@ run_single() {
          ITEM_TABLE_MAX_MEMORY="${item_table_max_memory}" 2>&1 | tail -1
 
     # 清理并准备输出目录
-    rm -rf "${out_dir}" "${restore_dir}"
+    rm -rf "${out_dir}"
     mkdir -p "${out_dir}"
 
     # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 Makefile)
@@ -139,11 +139,12 @@ run_single() {
     time "${compress_cmd[@]}" > "${compress_log}" 2>&1
 
     # 恢复
-    # echo "[3/4] 恢复..."
-    # mkdir -p "${restore_dir}"
-    # local restore_log="${restore_dir}/restore.log"
-    # "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
-    # echo "      日志: ${restore_log}"
+    echo "[3/4] 恢复..."
+    rm -rf "${restore_dir}"
+    mkdir -p "${restore_dir}"
+    local restore_log="${restore_dir}/restore.log"
+    "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
+    echo "      日志: ${restore_log}"
 
     # 统计
     echo "[4/4] 统计..."
