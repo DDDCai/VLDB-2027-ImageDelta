@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$HOME/data/syn_oi"
 
 # EXP_DIR="$ROOT/dct"
-# RUN_SH="/home/dc/atc26/run_experiment.sh"
+# RUN_SH="/home/dc/atc26/exp_scripts/run_experiment.sh"
 
 # datasets=(
 #     "0_reencode-none"
@@ -38,7 +38,7 @@ ROOT="$HOME/data/syn_oi"
 
 
 EXP_DIR="$ROOT/pixel"
-RUN_SH="/home/dc/atc26/run_experiment.sh"
+RUN_SH="/home/dc/atc26/exp_scripts/run_experiment.sh"
 
 datasets=(
     "0_1-32"
@@ -82,7 +82,7 @@ done
 
 
 # EXP_DIR="$ROOT/dct"
-# RUN_SH="/home/dc/atc26/run_experiment.sh"
+# RUN_SH="/home/dc/atc26/exp_scripts/run_experiment.sh"
 
 # datasets=(
 #     "5_reencode-none"
@@ -137,7 +137,7 @@ done
 
 
 # EXP_DIR="$ROOT/pixel"
-# RUN_SH="/home/dc/atc26/run_experiment.sh"
+# RUN_SH="/home/dc/atc26/exp_scripts/run_experiment.sh"
 
 # datasets=(
 #     "5_1-32"

@@ -7,56 +7,19 @@ LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib'
 PROJECT_ROOT ?= $(shell pwd)
 
 # ============================================================
-#  总方法开关 (替代原来的 FEATURE_METHOD / DIFF_METHOD / COMPRESS_METHOD)
-#  可选值:
-#    3  = METHOD_IMDEDUP          (DCT块去重 + zstd)
-#    10 = METHOD_COMPASS          (旋转/翻转自适应: 特征投票检测变换,
-#                                  再走 adaptive 双路径 DCT_SUB/SIGNED_QUANT)
-#  注意: ID 编号与历史版本一致, 其余旧实验方法已删除。
+#  可调实验参数统一放在 config.mk: 调参只改 config.mk,
+#  不要再修改本 Makefile。命令行 `make VAR=value` 仍可临时覆盖。
 # ============================================================
-METHOD ?= 10
+include config.mk
 
-# 特征提取参数
-QUANT_DIV ?= 1
-FEATURE_WIN_SIZE ?= 64
-SEARCH_MATCH_THRESHOLD ?= 2
-# 每张图提取的特征个数 (1..32, 见 image_dedup.h 注释; 改变后需重跑压缩)
-NUM_FEATURES ?= 16
-
-# 差量链最大层数 M (§7.7): 未压缩 = 第 1 层, 以第 n 层为 base = 第 n+1 层;
-# 第 M 层的图不入特征索引 (不允许再被当作 base)
-CHAIN_MAX_DEPTH ?= 8
-
-# 选择性差量参数
-SELECTIVE_THRESHOLD_FACTOR ?= 1
-SELECTIVE_ENTROPY_THRESHOLD ?= 0.1 # useless
-DELTA_QUANT_DIV ?= 10
-
-# 特征窗口计算并行化 (OpenMP, 按窗口列并行; 0=关闭, 1=开启)
-USE_OPENMP ?= 0
-
-# OpenMP 线程数 (编译期宏, 经 -DCOMPASS_NTHREADS 传入; 0=不干预, 用 OpenMP 默认)
-COMPASS_NTHREADS ?= 16
-
-# 特征计算 SIMD 加速 (统一开关: 0=全部标量 1=启用 SIMD 路径)
-# 编译进 AVX512 版本, 运行时检测 CPU, 不支持自动回退标量
-USE_SIMD ?= 1
-
-# Debug 开关
-DEBUG_DIFF_DISTRIBUTION ?= 0
-DEBUG_SECTION_SIZE ?= 0
-DEBUG_PRINTF ?= 0
-
+# 注: QUANT_DIV / FEATURE_WIN_SIZE / SEARCH_MATCH_THRESHOLD /
+#     SELECTIVE_THRESHOLD_FACTOR / SELECTIVE_ENTROPY_THRESHOLD 等固定宏
+#     已移入 include/image_dedup.h, 不再经命令行传入
 CFLAGS += -DMETHOD=$(METHOD) \
             -DDEBUG_DIFF_DISTRIBUTION=$(DEBUG_DIFF_DISTRIBUTION) \
             -DDEBUG_SECTION_SIZE=$(DEBUG_SECTION_SIZE) \
             -DDEBUG_PRINTF=$(DEBUG_PRINTF) \
-            -DSELECTIVE_THRESHOLD_FACTOR=$(SELECTIVE_THRESHOLD_FACTOR) \
-            -DSELECTIVE_ENTROPY_THRESHOLD=$(SELECTIVE_ENTROPY_THRESHOLD) \
             -DDELTA_QUANT_DIV=$(DELTA_QUANT_DIV) \
-            -DQUANT_DIV=$(QUANT_DIV) \
-            -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE) \
-            -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD) \
             -DNUM_FEATURES=$(NUM_FEATURES) \
             -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
@@ -116,14 +79,30 @@ SRCS = $(SRC_DIR)/main.c \
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 TARGET = $(BIN_DIR)/image_dedup
 
-# 注: IQA 工具由 iqa/iqa.sh 负责编译, 不在此 Makefile 构建
+# ============================================================
+#  编译配置戳: make 不跟踪 -D 宏变化 (修改 config.mk 或命令行
+#  覆盖 VAR= 后, 增量编译会误判"无需重编"而沿用旧二进制)。
+#  把所有影响编译的宏值写入戳文件:
+#    内容变化 -> 戳更新 -> 全部对象自动重编;
+#    内容不变 -> 戳 mtime 不动 -> 不触发无谓重编。
+# ============================================================
+BUILD_FLAGS_STAMP = $(OBJ_DIR)/.build_flags
 
-.PHONY: all clean clangd iqa
+$(BUILD_FLAGS_STAMP): config.mk Makefile | dirs
+	@printf '%s\n' '$(METHOD) $(NUM_FEATURES) $(CHAIN_MAX_DEPTH) $(DELTA_QUANT_DIV) $(DEBUG_DIFF_DISTRIBUTION) $(DEBUG_SECTION_SIZE) $(DEBUG_PRINTF) $(USE_OPENMP) $(COMPASS_NTHREADS) $(USE_SIMD) $(ITEM_TABLE_MAX_MEMORY) $(PROJECT_ROOT_DIR)' > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+$(OBJS): $(BUILD_FLAGS_STAMP)
+
+# 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
+
+.PHONY: all clean clangd iqa bench_restore
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
 iqa:
-	@echo "IQA 工具请使用 iqa/iqa.sh 编译 (例如: bash iqa.sh -i <dir> -o <dir> -m psnr)"
+	@echo "IQA 工具请使用 exp_scripts/iqa.sh 编译 (例如: bash exp_scripts/iqa.sh -i <dir> -o <dir> -m psnr)"
 	@exit 1
 
 dirs:
@@ -131,6 +110,16 @@ dirs:
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+# 恢复时延 bench (bench/ 目录): 复用主程序全部对象, 仅以 bench_restore.c 替换 main.c
+BENCH_SRC = bench/bench_restore.c
+BENCH_OBJ = $(OBJ_DIR)/bench_restore.o
+
+bench_restore: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_OBJ) | dirs
+	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
+
+$(OBJ_DIR)/bench_restore.o: $(BENCH_SRC) $(BUILD_FLAGS_STAMP)
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -159,12 +148,7 @@ clangd:
 	  echo "    - -DDEBUG_DIFF_DISTRIBUTION=$(DEBUG_DIFF_DISTRIBUTION)"; \
 	  echo "    - -DDEBUG_SECTION_SIZE=$(DEBUG_SECTION_SIZE)"; \
 	  echo "    - -DDEBUG_PRINTF=$(DEBUG_PRINTF)"; \
-	  echo "    - -DSELECTIVE_THRESHOLD_FACTOR=$(SELECTIVE_THRESHOLD_FACTOR)"; \
-	  echo "    - -DSELECTIVE_ENTROPY_THRESHOLD=$(SELECTIVE_ENTROPY_THRESHOLD)"; \
 	  echo "    - -DDELTA_QUANT_DIV=$(DELTA_QUANT_DIV)"; \
-	  echo "    - -DQUANT_DIV=$(QUANT_DIV)"; \
-	  echo "    - -DFEATURE_WIN_SIZE=$(FEATURE_WIN_SIZE)"; \
-	  echo "    - -DSEARCH_MATCH_THRESHOLD=$(SEARCH_MATCH_THRESHOLD)"; \
 	  echo "    - -DNUM_FEATURES=$(NUM_FEATURES)"; \
 	  echo "    - -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH)"; \
 	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \

@@ -22,8 +22,9 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-RECOMPRESS_DIR="${SCRIPT_DIR}/recompress"
+# 脚本位于 exp_scripts/, 项目根目录为其上一级
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RECOMPRESS_DIR="${PROJECT_ROOT}/recompress"
 BIN="${RECOMPRESS_DIR}/bin/recompress"
 MAKE_DIR="${RECOMPRESS_DIR}"
 
@@ -115,7 +116,7 @@ case "${METHOD}" in
         ;;
 esac
 
-cd "${SCRIPT_DIR}"
+cd "${PROJECT_ROOT}"
 
 # 确定输出目录
 if [ -z "${OUTPUT_DIR+x}" ]; then

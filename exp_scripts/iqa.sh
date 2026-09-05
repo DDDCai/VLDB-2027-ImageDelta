@@ -23,12 +23,13 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-IQA_SRC_DIR="${SCRIPT_DIR}/iqa"
-IQA_BIN_DIR="${SCRIPT_DIR}/iqa/bin"
+# 脚本位于 exp_scripts/, 项目根目录为其上一级
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IQA_SRC_DIR="${PROJECT_ROOT}/iqa"
+IQA_BIN_DIR="${PROJECT_ROOT}/iqa/bin"
 IQA_BIN="${IQA_BIN_DIR}/iqa"
 IQA_BUILD_STAMP="${IQA_BIN_DIR}/.build_flags"
-JPEG_TURBO_DIR="${SCRIPT_DIR}/libjpeg-turbo-1.5.2/install-simd"
+JPEG_TURBO_DIR="${PROJECT_ROOT}/libjpeg-turbo-1.5.2/install-simd"
 
 INPUT_DIR=""
 ORIG_DIR=""
@@ -74,7 +75,7 @@ if [ -z "${INPUT_DIR}" ] || [ -z "${ORIG_DIR}" ] || [ -z "${METHOD}" ]; then
     usage
 fi
 
-cd "${SCRIPT_DIR}"
+cd "${PROJECT_ROOT}"
 
 # ---- 编译 IQA C 工具 (psnr/ssim 需要) ----
 compile_iqa() {
@@ -84,7 +85,7 @@ compile_iqa() {
     # IQA_DEBUG_PER_IMAGE: 始终输出逐文件分值, 供本脚本统计箱线图数据
     local cflags="-Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -DIQA_DEBUG_PER_IMAGE -I${IQA_SRC_DIR} -I${JPEG_TURBO_DIR}/include"
 
-    local ldflags="-L${JPEG_TURBO_DIR}/lib -Wl,-rpath,\$ORIGIN/../../${JPEG_TURBO_DIR#${SCRIPT_DIR}/}/lib -ljpeg -lm"
+    local ldflags="-L${JPEG_TURBO_DIR}/lib -Wl,-rpath,\$ORIGIN/../../${JPEG_TURBO_DIR#${PROJECT_ROOT}/}/lib -ljpeg -lm"
 
     gcc ${cflags} -o "${IQA_BIN}" \
         "${IQA_SRC_DIR}/main.c" \

@@ -22,13 +22,17 @@
 #define MAX_PATH_LEN      512
 #define FEATURE_DIM       8       /* 特征向量维度 (8 字节 = 64-bit hash) */
 
-/* 每张图提取的特征个数 (Makefile -DNUM_FEATURES 可调)。
+/* 每张图提取的特征个数 (config.mk 可调)。
  * 约束: 1..32——特征线性变换参数表 g_lin_k/g_lin_b (feature_common.c)
  * 各备有 32 组 (k,b), 且有 _Static_assert 保证表长 ≥ NUM_FEATURES。
  * 改变该值会改变特征索引/匹配行为, 产出的 cmp 与既有特征索引不兼容,
  * 需重跑压缩。 */
 #ifndef NUM_FEATURES
 #define NUM_FEATURES      8
+#endif
+/* 特征窗口大小: 每图按 FEATURE_WIN_SIZE x FEATURE_WIN_SIZE 划窗 (固定值) */
+#ifndef FEATURE_WIN_SIZE
+#define FEATURE_WIN_SIZE 64
 #endif
 #define PIPE_QUEUE_LIMIT  256     /* 管道间队列最大深度 */
 
@@ -39,12 +43,28 @@
 #define SEARCH_MATCH_THRESHOLD  2
 #endif
 
+/* 特征量化除数: 提特征时窗口 y 像素先除以该值再量化 (固定值) */
+#ifndef QUANT_DIV
+#define QUANT_DIV  1
+#endif
+
+/* 选择性差量固定参数:
+ * SELECTIVE_THRESHOLD_FACTOR: 每像素预估码率阈值 =
+ *   orig_jpg_size*8/total_pixels * 该因子;
+ * SELECTIVE_ENTROPY_THRESHOLD: 旧熵阈值, 已弃用 (恒取 0.1) */
+#ifndef SELECTIVE_THRESHOLD_FACTOR
+#define SELECTIVE_THRESHOLD_FACTOR  1
+#endif
+#ifndef SELECTIVE_ENTROPY_THRESHOLD
+#define SELECTIVE_ENTROPY_THRESHOLD  0.1
+#endif
+
 /* g_item_table 内存上限 */
 #ifndef ITEM_TABLE_MAX_MEMORY
 #define ITEM_TABLE_MAX_MEMORY  (64ULL * 1024 * 1024 * 1024)
 #endif
 
-/* 差量链最大层数 M (§7.7): 未压缩原图 = 第 1 层, 以第 n 层为 base 的
+/* 差量链最大层数 M (§7.7, config.mk 可调): 未压缩原图 = 第 1 层, 以第 n 层为 base 的
  * 图 = 第 n+1 层。第 M 层的图不得加入特征索引 (不允许再被当作 base,
  * 因此也不必存入 g_item_table)。层数记录只会虚高不会虚低 (write 回退
  * 修正滞后传播), 故 M 始终是链长的硬上界。 */
@@ -109,7 +129,7 @@ extern compress_mode_t g_compress_mode;
 
 /* DELTA_QUANT 差量量化因子 (diff /= DELTA_QUANT_DIV 后再做熵值分类) */
 #ifndef DELTA_QUANT_DIV
-#define DELTA_QUANT_DIV 4
+#define DELTA_QUANT_DIV 1
 #endif
 
 /* ============================================================

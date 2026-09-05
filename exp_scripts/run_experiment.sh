@@ -3,17 +3,27 @@
 # 图像去重实验脚本 - 对不同 METHOD 进行批量实验
 #
 # 用法:
-#   ./run_experiment.sh                    # 运行所有默认实验
-#   ./run_experiment.sh -d <输入目录>      # 指定输入目录
-#   ./run_experiment.sh -o <输出目录>      # 指定实验结果输出目录
-#   ./run_experiment.sh -r <恢复目录>      # 指定恢复结果目录
-#   ./run_experiment.sh -l                 # 只列出实验配置, 不运行
-#   ./run_experiment.sh -e <实验编号>      # 只运行指定编号的实验 (逗号分隔, 如 0,2,4)
-#   ./run_experiment.sh -m <策略>          # 压缩策略 auto|dct|pixel (默认: auto)
+#   exp_scripts/run_experiment.sh          # 运行所有默认实验 (脚本位于 exp_scripts/)
+#   exp_scripts/run_experiment.sh -d <输入目录>      # 指定输入目录
+#   exp_scripts/run_experiment.sh -o <输出目录>      # 指定实验结果输出目录
+#   exp_scripts/run_experiment.sh -r <恢复目录>      # 指定恢复结果目录
+#   exp_scripts/run_experiment.sh -l                 # 只列出实验配置, 不运行
+#   exp_scripts/run_experiment.sh -e <实验编号>      # 只运行指定编号的实验 (逗号分隔, 如 0,2,4)
+#   exp_scripts/run_experiment.sh -m <策略>          # 压缩策略 auto|dct|pixel (默认: auto)
 #
 # 实验结果默认保存在 test/output/<实验名>/ 目录下
+#
+# 压缩部分已剥离为独立脚本 run_compress.sh (可直接单独运行):
+#   exp_scripts/run_compress.sh -d <输入目录> -o <输出目录> [-m auto|dct|pixel] [-b <二进制>]
+# 恢复部分已剥离为独立脚本 run_restore.sh (两种模式: 批量恢复 / bench_restore):
+#   exp_scripts/run_restore.sh -d <cmp目录|单个.cmp> -o <恢复输出目录> [-B] [...]
+# 编译部分剥离为独立脚本 build.sh:
+#   exp_scripts/build.sh [-c] [-t <target>] [VAR=value ...]
 
 set -euo pipefail
+
+# 脚本所在目录 (exp_scripts/), 用于定位同级脚本
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ==================== 配置区 ====================
 
@@ -27,6 +37,9 @@ COMPRESS_MODE=""
 
 BIN="./bin/image_dedup"
 
+# 压缩执行脚本 (剥离出的独立压缩入口, 见 run_compress.sh)
+COMPRESS_SCRIPT="${SCRIPT_DIR}/run_compress.sh"
+
 # 实验配置列表:
 #   格式: "METHOD编号|名称|说明"
 # METHOD (仅保留稳定方法, ID 与历史版本一致):
@@ -38,30 +51,6 @@ EXPERIMENTS=(
 )
 
 # ==================== 函数定义 ====================
-
-# 检测机器物理内存, 分配 70% 作为 ITEM_TABLE_MAX_MEMORY (单位: 字节)
-# 优先读 /proc/meminfo (Linux), 失败时回退到 64 GiB
-detect_item_table_max_memory() {
-    # /proc/meminfo 的 MemTotal 单位是 kB (1 kB = 1024 字节)
-    local mem_kb
-    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)
-
-    local max_bytes
-    if [ -n "${mem_kb}" ] && [ "${mem_kb}" -gt 0 ] 2>/dev/null; then
-        # 取 70% 机器内存, 再减去 5 GiB 安全余量 (结果单位: 字节)
-        max_bytes=$(( mem_kb * 1024 * 70 / 100 - 5 * 1024 * 1024 * 1024 ))
-    else
-        # 读不到内存信息时回退默认 64 GiB (单位: 字节)
-        max_bytes=$(( 64 * 1024 * 1024 * 1024 ))
-    fi
-
-    # 下限保护: 防止小内存机器减出 0 或负数
-    if [ "${max_bytes}" -lt $(( 1024 * 1024 * 1024 )) ]; then
-        max_bytes=$(( 1024 * 1024 * 1024 ))
-    fi
-
-    echo "${max_bytes}"
-}
 
 usage() {
     echo "用法: $0 [选项]"
@@ -116,67 +105,23 @@ run_single() {
     echo "  压缩策略: ${COMPRESS_MODE:-auto}"
     echo "============================================================"
 
-    # 编译
-    # echo "[1/4] 编译..."
-    # make clean > /dev/null 2>&1
-    # local item_table_max_memory
-    # item_table_max_memory=$(detect_item_table_max_memory)
-    # echo "      ITEM_TABLE_MAX_MEMORY=${item_table_max_memory} bytes (机器内存的 70%)"
-    # make METHOD="${id}" \
-    #      ITEM_TABLE_MAX_MEMORY="${item_table_max_memory}" 2>&1 | tail -1
+    # 编译 (已剥离为独立脚本 build.sh: 自动探测 ITEM_TABLE_MAX_MEMORY,
+    # 传入 METHOD= 时自动 clean 后全量重编。需要每个实验用各自 METHOD
+    # 独立编译时取消注释)
+    # echo "[1/4] 编译 (METHOD=${id})..."
+    # "${SCRIPT_DIR}/build.sh" METHOD="${id}"
 
-    # 清理并准备输出目录
-    rm -rf "${out_dir}"
-    mkdir -p "${out_dir}"
-
-    # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 Makefile)
-    echo "[2/4] 压缩..."
-    local compress_log="${out_dir}/compress.log"
-    local compress_cmd=("${BIN}" -c "${INPUT_DIR}" "${out_dir}")
+    # 压缩 + 统计: 委托给独立压缩脚本 run_compress.sh (其他实验亦可直接调用)
+    # 该脚本会: 清空并重建输出目录 -> 压缩 (日志: compress.log) -> 打印统计框图
+    local compress_args=(-d "${INPUT_DIR}" -o "${out_dir}")
     if [ -n "${COMPRESS_MODE}" ]; then
-        compress_cmd+=(-m "${COMPRESS_MODE}")
+        compress_args+=(-m "${COMPRESS_MODE}")
     fi
-    time "${compress_cmd[@]}" > "${compress_log}" 2>&1
+    "${COMPRESS_SCRIPT}" "${compress_args[@]}"
 
-    # 恢复
-    echo "[3/4] 恢复..."
-    rm -rf "${restore_dir}"
-    mkdir -p "${restore_dir}"
-    local restore_log="${restore_dir}/restore.log"
-    "${BIN}" -r "${out_dir}" "${restore_dir}" > "${restore_log}" 2>&1
-    echo "      日志: ${restore_log}"
-
-    # 统计
-    echo "[4/4] 统计..."
-    local total_images base_images nonbase_images
-    local orig_total output_total overall_ratio nonbase_ratio
-
-    local info_line
-    info_line=$(grep '总图片数:' "${compress_log}" || true)
-    total_images=$(echo "${info_line}" | sed -n 's/.*总图片数:\s*\([0-9]*\).*/\1/p')
-    base_images=$(echo "${info_line}" | sed -n 's/.*base:\s*\([0-9]*\),.*/\1/p')
-    nonbase_images=$(echo "${info_line}" | sed -n 's/.*非base:\s*\([0-9]*\).*/\1/p')
-    total_images=${total_images:-?}
-    base_images=${base_images:-?}
-    nonbase_images=${nonbase_images:-?}
-
-    orig_total=$(grep '原始总大小:' "${compress_log}" | grep -oP '原始总大小:\s*\K[0-9.]+' || echo "?")
-    output_total=$(grep '输出总大小:' "${compress_log}" | grep -oP '输出总大小:\s*\K[0-9.]+' || echo "?")
-    overall_ratio=$(grep '整体压缩率:' "${compress_log}" | grep -oP '整体压缩率:\s*\K[0-9.]+' || echo "?")
-    nonbase_ratio=$(grep '非base压缩率:' "${compress_log}" | grep -oP '非base压缩率:\s*\K[0-9.]+' || echo "?")
-
-    local cmp_count
-    cmp_count=$(find "${out_dir}" -name "*.cmp" | wc -l)
-
-    echo ""
-    echo "  ┌───────────────────────────────────────────────┐"
-    echo "  │ 总图片数:     ${total_images} (base: ${base_images}, 非base: ${nonbase_images})"
-    echo "  │ 原始总大小:   ${orig_total:-?} MB"
-    echo "  │ 输出总大小:   ${output_total:-?} MB"
-    echo "  │ 整体压缩率:   ${overall_ratio:-?}%  (输出/原始, 均含base图)"
-    echo "  │ 非base压缩率: ${nonbase_ratio:-?}%  (非base输出/非base原始, 均不含base图)"
-    echo "  │ CMP文件数:    ${cmp_count}"
-    echo "  └───────────────────────────────────────────────┘"
+    # 恢复 (已剥离为独立脚本 run_restore.sh: 默认批量恢复, 加 -B 为
+    # bench_restore 时延基准。其他实验亦可直接调用; 取消注释以启用)
+    # "${SCRIPT_DIR}/run_restore.sh" -d "${out_dir}" -o "${restore_dir}"
 
     echo ""
 }
@@ -199,7 +144,8 @@ while getopts "d:lo:r:e:hm:" opt; do
     esac
 done
 
-cd "$(dirname "$0")"
+# cd 到项目根目录 (脚本位于 exp_scripts/, 相对路径均按项目根解析)
+cd "$(dirname "$0")/.."
 
 # 校验压缩策略取值 (与二进制 parse_compress_mode 一致)
 case "${COMPRESS_MODE}" in
@@ -217,6 +163,12 @@ for cmd in make gcc; do
         exit 1
     fi
 done
+
+# 检查独立压缩脚本
+if [ ! -x "${COMPRESS_SCRIPT}" ]; then
+    echo "错误: 找不到可执行的压缩脚本: ${COMPRESS_SCRIPT}"
+    exit 1
+fi
 
 if [ ! -d "${INPUT_DIR}" ]; then
     echo "错误: 输入目录不存在: ${INPUT_DIR}"

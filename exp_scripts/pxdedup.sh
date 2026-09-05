@@ -10,8 +10,9 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PXDEDUP_DIR="${SCRIPT_DIR}/pxdedup"
+# 脚本位于 exp_scripts/, 项目根目录为其上一级
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PXDEDUP_DIR="${PROJECT_ROOT}/pxdedup"
 BIN="${PXDEDUP_DIR}/bin/pxdedup"
 MAKE_DIR="${PXDEDUP_DIR}"
 
@@ -73,7 +74,7 @@ else
     INPUT_DIR=""  # 恢复模式不需要原始图片目录
 fi
 
-cd "${SCRIPT_DIR}"
+cd "${PROJECT_ROOT}"
 
 # ---- 编译 ----
 echo "[build] 编译..."

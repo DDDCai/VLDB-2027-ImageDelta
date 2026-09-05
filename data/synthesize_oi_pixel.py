@@ -6,13 +6,14 @@ synthesize_oi_pixel.py
 参考 synthesize_oi_dct.py，对 /home/dc/data/openimages_validation/high/ 下的图片
 做 16 次转化，复用同目录 synthesize_crop.py 的裁剪 + 旋转/翻转逻辑。
 
-16 次 = 质量下降 q ∈ {0, 10, 20, 40} × 裁剪比例 area ∈ {1/32, 1/16, 1/8, 1/4}：
+共执行两遍生成，每遍 = 质量下降 q × 裁剪比例 area 的所有组合（见 DELTAS / AREAS）：
   - 裁剪：四边各裁 x 像素，使被剪掉面积占比 ≈ area
   - 质量：生成质量 = 原图 Q - q（4:2:0 采样）
-  - 旋转/翻转：顺时针 0/90/180/270 度等概率 + 1/2 概率水平翻转（由 --seed 决定）
+  - 第 1 遍（正常）：顺时针 0/90/180/270 度等概率旋转 + 1/2 概率水平翻转（由 --seed 决定）
+  - 第 2 遍（固定）：不旋转不翻转，文件名保持原名，输出目录名加后缀 "_fixed"
 
-输出：/home/dc/data/oi/pixel/<q>_<area>/ 下，
-文件名 <q>_<area>_<rot>_<flip>_<原名>.jpg（area 中的 '/' 写作 '-'，如 1-32）。
+输出：<output>/<q>_<area>[_fixed]/ 下，
+文件名 <q>_<area>_<rot>_<flip>_<原名>.jpg（area 中的 '/' 写作 '-'，如 1-32；固定遍恒为 rot=0, flip=0）。
 
 用法：
   python3 synthesize_oi_pixel.py                 # 全量 16 次转化
@@ -74,40 +75,57 @@ def main():
     if not files:
         sys.exit(f"输入目录下没有图片：{input_dir}")
 
-    total_combos = len(DELTAS) * len(AREAS)
+    # 两遍生成: 第 1 遍正常 (旋转/翻转由 seed 决定), 第 2 遍固定不旋转不翻转,
+    # 输出目录名追加后缀 "_fixed" 以示区分
+    passes = [
+        (False, ""),         # 正常生成
+        (True, "_fixed"),    # 无旋转/翻转
+    ]
+
     print(f"输入：{input_dir}（{len(files)} 张图）")
     print(f"输出：{output_dir}")
-    print(f"组合：{len(DELTAS)} 种质量 × {len(AREAS)} 种裁剪比例 = {total_combos} 次转化")
+    print(f"共 2 遍 × {len(DELTAS)} 种质量 × {len(AREAS)} 种裁剪比例 = "
+          f"{2 * len(DELTAS) * len(AREAS)} 个输出目录")
     print("-" * 60)
 
     t0 = time.time()
     ok = failed = 0
 
-    for q in DELTAS:
-        for area_str, ratio in AREAS:
-            area_tag = area_str.replace("/", "-")
-            out_dir = output_dir / f"{q}_{area_tag}"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            print(f"[{q:>2}_{area_tag:<4}] -> {out_dir}")
+    for fixed, dir_suffix in passes:
+        desc = "无旋转/翻转 (输出目录名加 _fixed)" if fixed else "正常 (含旋转/翻转)"
+        print("=" * 60)
+        print(f"开始生成: {desc}")
+        print("=" * 60)
 
-            for i, src in enumerate(files, 1):
-                rng = random.Random(f"{args.seed}:{src.name}:{area_str}:{q}")
-                rot = rng.choice([0, 90, 180, 270])
-                flip = 1 if rng.random() < 0.5 else 0
-                dst = out_dir / f"{q}_{area_tag}_{rot}_{flip}_{src.name}"
-                if dst.exists():
-                    continue
-                try:
-                    process(src, dst, ratio, q, rot, flip)
-                    ok += 1
-                except Exception as e:  # noqa: BLE001
-                    failed += 1
-                    print(f"  [失败] {src.name} ({q}_{area_str}): {e}",
-                          file=sys.stderr)
+        for q in DELTAS:
+            for area_str, ratio in AREAS:
+                area_tag = area_str.replace("/", "-")
+                out_dir = output_dir / f"{q}_{area_tag}{dir_suffix}"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                print(f"[{q:>2}_{area_tag:<4}] -> {out_dir}")
 
-                if i % 500 == 0 or i == len(files):
-                    print(f"  {q}_{area_tag}: {i}/{len(files)} "
-                          f"(累计成功 {ok}, 失败 {failed}, 用时 {time.time() - t0:.0f}s)")
+                for i, src in enumerate(files, 1):
+                    if fixed:
+                        # 固定遍: 不旋转不翻转 (rot=0, flip=0), 文件名格式与正常遍一致
+                        rot = flip = 0
+                    else:
+                        rng = random.Random(f"{args.seed}:{src.name}:{area_str}:{q}")
+                        rot = rng.choice([0, 90, 180, 270])
+                        flip = 1 if rng.random() < 0.5 else 0
+                    dst = out_dir / f"{q}_{area_tag}_{rot}_{flip}_{src.name}"
+                    if dst.exists():
+                        continue
+                    try:
+                        process(src, dst, ratio, q, rot, flip)
+                        ok += 1
+                    except Exception as e:  # noqa: BLE001
+                        failed += 1
+                        print(f"  [失败] {src.name} ({q}_{area_str}{dir_suffix}): {e}",
+                              file=sys.stderr)
+
+                    if i % 500 == 0 or i == len(files):
+                        print(f"  {q}_{area_tag}{dir_suffix}: {i}/{len(files)} "
+                              f"(累计成功 {ok}, 失败 {failed}, 用时 {time.time() - t0:.0f}s)")
 
     print("-" * 60)
     print(f"完成：成功 {ok}，失败 {failed}，总用时 {time.time() - t0:.1f}s")

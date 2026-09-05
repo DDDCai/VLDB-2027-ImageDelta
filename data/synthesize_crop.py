@@ -99,11 +99,11 @@ def compute_crop_x(w: int, h: int, ratio: float) -> int:
 
 def apply_geom(im: Image.Image, rot: int, flip: int) -> Image.Image:
     """应用顺时针旋转 rot 度 + 可选水平翻转。"""
-    # t = ROT_TRANSFORMS[rot]
-    # if t is not None:
-    #     im = im.transpose(t)
-    # if flip:
-    #     im = im.transpose(FLIP_TRANSFORM)
+    t = ROT_TRANSFORMS[rot]
+    if t is not None:
+        im = im.transpose(t)
+    if flip:
+        im = im.transpose(FLIP_TRANSFORM)
     return im
 
 

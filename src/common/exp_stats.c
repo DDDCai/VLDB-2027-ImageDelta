@@ -63,6 +63,17 @@ static const char *method_name(void)
     return m ? m->name : "Unknown";
 }
 
+/* 压缩策略短名 (用于结果文件名): auto/dct/pixel
+ * g_compress_mode 由 main 解析 CLI -m 后设置, 先于 exp_stats_init */
+static const char *compress_mode_tag(void)
+{
+    switch (g_compress_mode) {
+        case COMPRESS_MODE_DCT:   return "dct";
+        case COMPRESS_MODE_PIXEL: return "pixel";
+        default:                  return "auto";
+    }
+}
+
 /* ============================================================
  *  公开 API
  * ============================================================ */
@@ -110,16 +121,24 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
     g_exp_stats.diff_dist_enabled = DEBUG_DIFF_DISTRIBUTION;
     g_exp_stats.sec_stats_enabled = DEBUG_SECTION_SIZE;
 
-    /* 创建结果文件: exp_results/<时间>+<feature>+<diff>.txt */
+    /* 创建结果文件: <结果目录>/<时间>+<方法>+<压缩策略>.txt
+     * 结果目录默认 <项目根>/exp_results, 可用环境变量 EXP_STATS_DIR 覆盖
+     * (供实验脚本把压缩日志重定向到自定义目录, 如 compress_results/<数据集>) */
     char dir[600];
-    snprintf(dir, sizeof(dir), "%s/exp_results", PROJECT_ROOT_DIR);
+    const char *env_stats_dir = getenv("EXP_STATS_DIR");
+    if (env_stats_dir && env_stats_dir[0]) {
+        snprintf(dir, sizeof(dir), "%s", env_stats_dir);
+    } else {
+        snprintf(dir, sizeof(dir), "%s/exp_results", PROJECT_ROOT_DIR);
+    }
     ensure_dir(dir);
 
     snprintf(g_exp_stats.result_filepath, sizeof(g_exp_stats.result_filepath),
-             "%s/exp_results/%s+%s.txt",
-             PROJECT_ROOT_DIR,
+             "%s/%s+%s+%s.txt",
+             dir,
              g_exp_stats.start_time,
-             method_name());
+             method_name(),
+             compress_mode_tag());
 
     g_result_fp = fopen(g_exp_stats.result_filepath, "w");
     if (g_result_fp) {

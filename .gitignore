@@ -11,3 +11,8 @@ libjxl-0.7.2/
 __pycache__/
 models/
 tools/
+output/
+restore/
+compress_results/
+iqa_results/
+restore_results/
