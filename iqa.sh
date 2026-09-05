@@ -16,6 +16,10 @@
 #   ./run_iqa.sh -i test/restore/exp1 -o test/input -m diff
 #   ./run_iqa.sh -i test/restore/exp1 -o test/input -m psnr -v
 #
+# 箱线图数据: 打分方法 (psnr/ssim/alex/vgg/squeeze) 额外输出
+#   失真样本数及失真值明细 (按固定阈值划分, 非离群点算法: psnr<20 dB; ssim<0.8; lpips>0.3)
+#   及非失真样本的 最大值/最小值/25%分位/中位值/75%分位/平均值
+#
 
 set -euo pipefail
 
@@ -23,7 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IQA_SRC_DIR="${SCRIPT_DIR}/iqa"
 IQA_BIN_DIR="${SCRIPT_DIR}/iqa/bin"
 IQA_BIN="${IQA_BIN_DIR}/iqa"
-IQA_VERBOSE_MARKER="${IQA_BIN_DIR}/.verbose"
+IQA_BUILD_STAMP="${IQA_BIN_DIR}/.build_flags"
 JPEG_TURBO_DIR="${SCRIPT_DIR}/libjpeg-turbo-1.5.2/install-simd"
 
 INPUT_DIR=""
@@ -40,6 +44,11 @@ usage() {
     echo "  -m <方法>    IQA 方法: psnr | ssim | alex | vgg | squeeze | diff"
     echo "  -v           详细输出 (每个文件的 IQA 值)"
     echo "  -h           帮助"
+    echo ""
+    echo "箱线图数据 (psnr/ssim/alex/vgg/squeeze 自动输出):"
+    echo "  失真样本: psnr<20 dB; ssim<0.8; lpips>0.3 (固定阈值, 非离群点算法)"
+    echo "  失真值明细: 输出全部失真样本分值 (升序, 供作图标记)"
+    echo "  非失真样本: 最大值/最小值/25%分位/中位值/75%分位/平均值"
     echo ""
     echo "示例:"
     echo "  $0 -i test/restore/exp1 -o test/input -m psnr"
@@ -69,17 +78,11 @@ cd "${SCRIPT_DIR}"
 
 # ---- 编译 IQA C 工具 (psnr/ssim 需要) ----
 compile_iqa() {
-    local verbose_flag="$1"  # 0 or 1
     echo "[build] 编译 iqa ..."
     mkdir -p "${IQA_BIN_DIR}"
 
-    local cflags="-Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -I${IQA_SRC_DIR} -I${JPEG_TURBO_DIR}/include"
-    if [ "${verbose_flag}" = "1" ]; then
-        cflags="${cflags} -DIQA_DEBUG_PER_IMAGE"
-        touch "${IQA_VERBOSE_MARKER}"
-    else
-        rm -f "${IQA_VERBOSE_MARKER}"
-    fi
+    # IQA_DEBUG_PER_IMAGE: 始终输出逐文件分值, 供本脚本统计箱线图数据
+    local cflags="-Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -DIQA_DEBUG_PER_IMAGE -I${IQA_SRC_DIR} -I${JPEG_TURBO_DIR}/include"
 
     local ldflags="-L${JPEG_TURBO_DIR}/lib -Wl,-rpath,\$ORIGIN/../../${JPEG_TURBO_DIR#${SCRIPT_DIR}/}/lib -ljpeg -lm"
 
@@ -89,6 +92,7 @@ compile_iqa() {
         "${IQA_SRC_DIR}/iqa_ssim.c" \
         ${ldflags} 2>&1
 
+    echo "IQA_DEBUG_PER_IMAGE" > "${IQA_BUILD_STAMP}"
     echo "      编译完成: ${IQA_BIN}"
 }
 
@@ -111,14 +115,13 @@ case "${METHOD}" in
             || [ "${IQA_SRC_DIR}/iqa_ssim.c" -nt "${IQA_BIN}" ]; then
             _needs_recompile=1
         fi
-        # verbose 状态变化也需要重新编译
-        if [ "${VERBOSE}" = 1 ] && [ ! -f "${IQA_VERBOSE_MARKER}" ]; then
-            _needs_recompile=1
-        elif [ "${VERBOSE}" = 0 ] && [ -f "${IQA_VERBOSE_MARKER}" ]; then
+        # 编译选项变化 (如新增 IQA_DEBUG_PER_IMAGE) 也需要重新编译
+        if [ ! -f "${IQA_BUILD_STAMP}" ] \
+            || [ "$(cat "${IQA_BUILD_STAMP}" 2>/dev/null)" != "IQA_DEBUG_PER_IMAGE" ]; then
             _needs_recompile=1
         fi
         if [ "${_needs_recompile}" = 1 ]; then
-            compile_iqa "${VERBOSE}"
+            compile_iqa
         fi
         ;;
     alex|vgg|squeeze)
@@ -155,14 +158,29 @@ if [ "${IMG_COUNT}" -eq 0 ]; then
 fi
 
 # ---- 执行 ----
+# 逐文件分值捕获到临时文件, 供箱线图数据统计
+TMP_OUT="$(mktemp)"
+TMP_SORTED="$(mktemp)"
+trap 'rm -f "${TMP_OUT}" "${TMP_SORTED}"' EXIT
+
 case "${METHOD}" in
     psnr|ssim)
-        "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}"
+        if [ "${VERBOSE}" = 1 ]; then
+            "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" | tee "${TMP_OUT}"
+        else
+            # 逐文件分值写入临时文件供统计, 界面仅显示汇总
+            "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" > "${TMP_OUT}"
+            grep -v ' = ' "${TMP_OUT}" || true
+        fi
         ;;
     alex|vgg|squeeze)
-        extra_args=()
-        [ "${VERBOSE}" = 1 ] && extra_args=("--verbose")
-        python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" "${extra_args[@]}"
+        # 始终输出逐文件分值 (--verbose) 供统计; 非 verbose 时过滤显示
+        if [ "${VERBOSE}" = 1 ]; then
+            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose | tee "${TMP_OUT}"
+        else
+            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose > "${TMP_OUT}"
+            grep -v ' = ' "${TMP_OUT}" || true
+        fi
         ;;
     diff)
         total=0
@@ -198,5 +216,72 @@ case "${METHOD}" in
         echo "  汇总: ${total} 文件, ${same} 相同, ${diff_count} 不同, ${missing} 跳过"
         ;;
 esac
+
+# ---- 箱线图数据统计 ----
+# 失真区域按固定阈值划分 (非离群点算法):
+#   psnr < 20 dB / ssim < 0.8 / lpips > 0.3 记为失真值, 不参与箱线图统计
+case "${METHOD}" in
+    psnr)             DISTORT_MODE="lt"; DISTORT_THR="20";  DISTORT_UNIT=" dB" ;;
+    ssim)             DISTORT_MODE="lt"; DISTORT_THR="0.8"; DISTORT_UNIT="" ;;
+    alex|vgg|squeeze) DISTORT_MODE="gt"; DISTORT_THR="0.3"; DISTORT_UNIT="" ;;
+    *)                DISTORT_MODE="" ;;
+esac
+
+if [ -n "${DISTORT_MODE}" ]; then
+    # 从逐文件行 "  <file>  <method> = <value>[ unit]" 提取分值并升序排序
+    LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_OUT}" \
+        | LC_ALL=C sort -g > "${TMP_SORTED}"
+
+    if [ -s "${TMP_SORTED}" ]; then
+        awk -v method="${METHOD}" -v mode="${DISTORT_MODE}" \
+            -v thr="${DISTORT_THR}" -v unit="${DISTORT_UNIT}" '
+        function pct(p,    idx, lo, frac) {   # 线性插值分位数 (同 numpy 默认)
+            if (nd <= 1) return a[1]
+            idx  = (nd - 1) * p
+            lo   = int(idx)
+            frac = idx - lo
+            if (lo + 1 >= nd) return a[nd]
+            return a[lo + 1] + frac * (a[lo + 2] - a[lo + 1])
+        }
+        {
+            if (NF == 0) next
+            v = $1 + 0
+            if ((mode == "lt" && v < thr) || (mode == "gt" && v > thr)) {
+                bad++
+                bn++
+                bs[bn] = $1        # 保留工具输出的原始精度
+            } else { nd++; a[nd] = v; sum += v }
+        }
+        END {
+            print ""
+            print "============================================================"
+            print "  箱线图数据 (失真区域按固定阈值划分, 非离群点算法)"
+            print "============================================================"
+            if (mode == "lt")
+                printf "  失真值 (%s < %s%s) : %d 张\n", method, thr, unit, bad
+            else
+                printf "  失真值 (%s > %s%s) : %d 张\n", method, thr, unit, bad
+            if (bn > 0) {
+                printf "  失真值明细 (共 %d 张, 升序, 供作图标记):\n", bn
+                for (i = 1; i <= bn; i++)
+                    printf "    %s\n", bs[i]
+            } else {
+                print "  失真值明细: 无"
+            }
+            printf "  非失真样本: %d 张\n", nd
+            if (nd > 0) {
+                printf "  非失真统计:\n"
+                printf "    最大值    : %.4f%s\n", a[nd], unit
+                printf "    最小值    : %.4f%s\n", a[1], unit
+                printf "    25%%分位   : %.4f%s\n", pct(0.25), unit
+                printf "    中位值    : %.4f%s\n", pct(0.50), unit
+                printf "    75%%分位   : %.4f%s\n", pct(0.75), unit
+                printf "    平均值    : %.4f%s\n", sum / nd, unit
+            } else {
+                print "  无非失真样本, 无法计算箱线图统计"
+            }
+        }' "${TMP_SORTED}"
+    fi
+fi
 
 echo ""

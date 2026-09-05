@@ -22,7 +22,7 @@
 #define MAX_PATH_LEN   512
 #define PIPE_QUEUE_LIMIT 16
 
-#define PXDEDUP_QUANT_DIV 16
+#define PXDEDUP_QUANT_DIV 5
 
 #define CMP_MAGIC      "PXDD"
 #define CMP_MAGIC_LEN   4

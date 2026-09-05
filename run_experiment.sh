@@ -39,7 +39,7 @@ EXPERIMENTS=(
 
 # ==================== 函数定义 ====================
 
-# 检测机器物理内存, 分配 60% 作为 ITEM_TABLE_MAX_MEMORY (单位: 字节)
+# 检测机器物理内存, 分配 70% 作为 ITEM_TABLE_MAX_MEMORY (单位: 字节)
 # 优先读 /proc/meminfo (Linux), 失败时回退到 64 GiB
 detect_item_table_max_memory() {
     # /proc/meminfo 的 MemTotal 单位是 kB (1 kB = 1024 字节)
@@ -48,8 +48,8 @@ detect_item_table_max_memory() {
 
     local max_bytes
     if [ -n "${mem_kb}" ] && [ "${mem_kb}" -gt 0 ] 2>/dev/null; then
-        # 取 60% 机器内存, 再减去 5 GiB 安全余量 (结果单位: 字节)
-        max_bytes=$(( mem_kb * 1024 * 60 / 100 - 5 * 1024 * 1024 * 1024 ))
+        # 取 70% 机器内存, 再减去 5 GiB 安全余量 (结果单位: 字节)
+        max_bytes=$(( mem_kb * 1024 * 70 / 100 - 5 * 1024 * 1024 * 1024 ))
     else
         # 读不到内存信息时回退默认 64 GiB (单位: 字节)
         max_bytes=$(( 64 * 1024 * 1024 * 1024 ))
@@ -117,13 +117,13 @@ run_single() {
     echo "============================================================"
 
     # 编译
-    echo "[1/4] 编译..."
-    make clean > /dev/null 2>&1
-    local item_table_max_memory
-    item_table_max_memory=$(detect_item_table_max_memory)
-    echo "      ITEM_TABLE_MAX_MEMORY=${item_table_max_memory} bytes (机器内存的 60%)"
-    make METHOD="${id}" \
-         ITEM_TABLE_MAX_MEMORY="${item_table_max_memory}" 2>&1 | tail -1
+    # echo "[1/4] 编译..."
+    # make clean > /dev/null 2>&1
+    # local item_table_max_memory
+    # item_table_max_memory=$(detect_item_table_max_memory)
+    # echo "      ITEM_TABLE_MAX_MEMORY=${item_table_max_memory} bytes (机器内存的 70%)"
+    # make METHOD="${id}" \
+    #      ITEM_TABLE_MAX_MEMORY="${item_table_max_memory}" 2>&1 | tail -1
 
     # 清理并准备输出目录
     rm -rf "${out_dir}"
