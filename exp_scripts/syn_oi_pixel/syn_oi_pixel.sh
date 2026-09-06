@@ -28,6 +28,13 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INPUT_DIR="${HOME}/data/syn_oi/pixel"  # 数据集根目录 (含原图池 openimages_validation_high)
 COMPRESS_MODE="pixel"                  # 压缩策略 (固定 pixel)
 
+# 编译参数 (透传给 build.sh 的 make 变量):
+#   METHOD=10          compass (旋转/翻转自适应)
+#   CHAIN_MAX_DEPTH=8  差量链最大层数 (链条长度)
+#   NUM_FEATURES=16    每张图提取的特征个数
+#   DELTA_QUANT_DIV=10 选择性差量: 量化系数 (diff 阶段除, restore 阶段乘回)
+BUILD_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=16 DELTA_QUANT_DIV=10)
+
 # ==================== 函数定义 ====================
 
 # 转绝对路径 (helper 脚本内部会 cd 到项目根, 相对路径须在本脚本先展开)
@@ -99,10 +106,10 @@ echo "数据集根: ${INPUT_DIR}"
 echo "原图池:   ${POOL_DIR}"
 echo "结果根:   ${EXP_DIR}"
 
-# ---- 编译: compass (METHOD=10) ----
+# ---- 编译: compass + 链条长度 8 + 特征数量 16 + 量化系数 10 ----
 echo ""
-echo "[1/2] 编译 (METHOD=10 Compass)..."
-"${EXP_SCRIPTS}/build.sh" METHOD=10
+echo "[1/2] 编译 (METHOD=10 Compass, CHAIN_MAX_DEPTH=8, NUM_FEATURES=16, DELTA_QUANT_DIV=10)..."
+"${EXP_SCRIPTS}/build.sh" "${BUILD_ARGS[@]}"
 
 # ---- 单趟遍历: 每个数据集 mv 入原图池 -> 压缩 -> mv 出 ----
 # $1 = 趟标签 (results 子目录名);  $2 = 数据集名后缀 ("" 或 "_fixed")

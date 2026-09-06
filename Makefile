@@ -12,6 +12,11 @@ PROJECT_ROOT ?= $(shell pwd)
 # ============================================================
 include config.mk
 
+# 默认目标显式指定: 下方 BUILD_FLAGS_STAMP 规则在 all 之前定义,
+# 若不指定 .DEFAULT_GOAL, make 无参数时的默认目标会错位成 stamp
+# (只跑 mkdir + 检查戳文件, 源码改动不触发重编)
+.DEFAULT_GOAL := all
+
 # 注: QUANT_DIV / FEATURE_WIN_SIZE / SEARCH_MATCH_THRESHOLD /
 #     SELECTIVE_THRESHOLD_FACTOR / SELECTIVE_ENTROPY_THRESHOLD 等固定宏
 #     已移入 include/image_dedup.h, 不再经命令行传入
@@ -97,7 +102,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore
+.PHONY: all clean clangd iqa bench_restore dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则

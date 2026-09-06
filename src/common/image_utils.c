@@ -1153,7 +1153,7 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
                           const uint8_t *jpeg_head, size_t jpeg_head_len,
                           const uint8_t *kept_bmps[3],
                           const int bmp_cols_arr[3], const int bmp_rows_arr[3],
-                          int include_header,
+                          int include_header, int optimize_coding,
                           uint8_t **out_data, size_t *out_len)
 {
     if (!dct || !jpeg_head || jpeg_head_len == 0) {
@@ -1219,35 +1219,46 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
         /* ---- 渐进式 head (SOF2) ----
          * 用渐进式编码 (progressive_mode + jpeg_simple_progression) 保证像素无损,
          * 并拷贝 head 的 Huffman 表 (与基线分支相同的先例), 使熵编码尽量接近原始。
-         * encode_jpeg_from_dct 会拼接原始 head 的 APP 元数据段, 保留 EXIF 等。 */
+         * encode_jpeg_from_dct 会拼接原始 head 的 APP 元数据段, 保留 EXIF 等。
+         * optimize_coding=TRUE 时表由本图符号频率重新生成 (必覆盖), 跳过拷贝。 */
         cinfo.progressive_mode = TRUE;
-        cinfo.optimize_coding = FALSE;
+        cinfo.optimize_coding = optimize_coding ? TRUE : FALSE;
         jpeg_simple_progression(&cinfo);
 
-        /* 拷贝 head 的 Huffman 表 (与基线分支相同的先例) */
-        for (int i = 0; i < 4; i++) {
-            if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
-                memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-                cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
-            }
-            if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
-                memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-                cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+        if (!optimize_coding) {
+            /* 拷贝 head 的 Huffman 表 (与基线分支相同的先例) */
+            for (int i = 0; i < 4; i++) {
+                if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+                    memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                    cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+                }
+                if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+                    memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                    cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+                }
             }
         }
     } else {
         /* ---- 基线 head (SOF0) ----
          * 复制 head 的 Huffman 表, 使扫描数据用与 head 相同的表熵编码,
          * 这样 encode_jpeg_from_dct 用 head 替换头部后整个文件与原始一致
-         * (文件级无损)。 */
-        for (int i = 0; i < 4; i++) {
-            if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
-                memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-                cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
-            }
-            if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
-                memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-                cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+         * (文件级无损)。
+         * optimize_coding=TRUE 时表由本图符号频率重新生成 (必覆盖): 用于
+         * 编码内容 != 原图系数的场景 (kept 块清零改变 DC 差分链), head 的
+         * 窄优化表可能缺符号, libjpeg 对缺码符号静默丢码字 (ehufsi=0 的
+         * PUT_BITS(code,0)) 导致熵流错位。 */
+        if (optimize_coding) {
+            cinfo.optimize_coding = TRUE;
+        } else {
+            for (int i = 0; i < 4; i++) {
+                if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+                    memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                    cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
+                }
+                if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+                    memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
+                    cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
+                }
             }
         }
     }
@@ -1428,6 +1439,7 @@ int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr
     size_t jpeg_data_len = 0;
     ret = jpeg_encode_dct_to_mem(dct, jpeg_head, jpeg_head_len,
                                   NULL, NULL, NULL, 1, /* include_header=1 */
+                                  0, /* optimize_coding=0: 原图系数, head 表覆盖 */
                                   &jpeg_data, &jpeg_data_len);
     dct_coeff_destroy(dct);
     if (ret != 0 || !jpeg_data) {

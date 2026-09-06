@@ -330,7 +330,13 @@ struct pipe_item_s {
     uint8_t  *jpeg_head;
     size_t    jpeg_head_len;
     size_t    orig_jpg_size;
-    gint64    last_access;
+    /* LRU 链节点 (search_item_table.c 的 g_lru 维护): 在 g_item_table
+     * 中 ⟺ 非空。store/hold 移到链头 (链头 = 最近访问), 逐出/remove
+     * O(1) 摘链; item 销毁前必须已摘链 (value_destroy 兜底防御)。 */
+    GList    *lru_link;
+    /* 入表时的内存估算缓存 (store 时 pipe_item_estimate_memory 一次):
+     * image/dct/jpeg_head 在表期间不可变, 逐出/remove 直接扣减不重算 */
+    size_t    est_mem;
     gint      ref_count;
     int       reload_state;    /* reload_state_t: reload 打回机制状态 */
 

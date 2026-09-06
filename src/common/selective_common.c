@@ -36,7 +36,10 @@ int selective_encode_kept_dct(pipe_item_t *item)
         size_t kept_jpeg_len = 0;
         if (jpeg_encode_dct_to_mem(item->dct, item->jpeg_head, item->jpeg_head_len,
                                   kept_bmps, item->diff.bmp_cols, item->diff.bmp_rows,
-                                  0, /* include_header = 0 */
+                                  1, /* include_header = 1: 自包含完整 JPEG */
+                                  1, /* optimize_coding = TRUE: 表按本图符号生成
+                                      * (非 kept 块清零改变 DC 差分链, 原 head 的
+                                      * 窄优化表可能缺符号, libjpeg 会静默丢码字) */
                                   &kept_jpeg, &kept_jpeg_len) != 0) {
             fprintf(stderr, "[pipe_compress] 保留DCT块JPEG编码失败: %s\n",
                     get_filename_from_path(item->filepath));
@@ -44,7 +47,7 @@ int selective_encode_kept_dct(pipe_item_t *item)
         }
         item->diff.kept_jpeg     = kept_jpeg;
         item->diff.kept_jpeg_len = kept_jpeg_len;
-        DPRINTF("[pipe_compress] 保留DCT块JPEG扫描数据编码完成: %s (%zu bytes)\n",
+        DPRINTF("[pipe_compress] 保留DCT块JPEG编码完成: %s (%zu bytes)\n",
                 get_filename_from_path(item->filepath), kept_jpeg_len);
     }
     return 0;
@@ -172,18 +175,13 @@ int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept)
         return 0;
     }
 
-    size_t full_jpeg_len = cmp->jpeg_head_len + cmp->kept_jpeg_len;
-    uint8_t *full_jpeg = g_malloc(full_jpeg_len);
-    if (!full_jpeg) {
-        fprintf(stderr, "[restore] 无法分配内存拼接 kept_jpeg\n");
-        return -1;
-    }
-    memcpy(full_jpeg, cmp->jpeg_head, cmp->jpeg_head_len);
-    memcpy(full_jpeg + cmp->jpeg_head_len, cmp->kept_jpeg, cmp->kept_jpeg_len);
-
-    if (jpeg_decode_dct_from_mem(full_jpeg, full_jpeg_len, &kept->dct) != 0) {
+    /* kept_jpeg 为自包含完整 JPEG (SOI 起头, 含 optimize_coding 生成的
+     * DHT), 直接解码。不再与 jpeg_head 拼接: 旧格式 (纯扫描数据) 复用
+     * head 的 Huffman 表, 而 kept 块清零改变 DC 差分链后符号可能超出
+     * head 窄优化表的覆盖, libjpeg 对缺码符号 (ehufsi=0) 静默丢码字,
+     * 熵流错位导致解码端 Corrupt JPEG data 警告与系数损坏。 */
+    if (jpeg_decode_dct_from_mem(cmp->kept_jpeg, cmp->kept_jpeg_len, &kept->dct) != 0) {
         fprintf(stderr, "[restore] kept DCT 解码失败\n");
-        g_free(full_jpeg);
         return -1;
     }
 
@@ -192,9 +190,8 @@ int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept)
      * fill_kept_pixels 的必需品, 静默忽略会产出色度缺失的错误图。
      * 典型失败源: kept_jpeg 为 Cb/Cr 采样不同的非常规 JPEG
      * (jpeg_decode_to_pixels 拒绝, 见其注释)。 */
-    if (jpeg_decode_to_pixels(full_jpeg, full_jpeg_len, &kept_img) != 0) {
+    if (jpeg_decode_to_pixels(cmp->kept_jpeg, cmp->kept_jpeg_len, &kept_img) != 0) {
         fprintf(stderr, "[restore] kept 像素解码失败\n");
-        g_free(full_jpeg);
         return -1;
     }
     {
@@ -218,8 +215,6 @@ int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept)
         }
         image_destroy(kept_img);
     }
-
-    g_free(full_jpeg);
 
     DPRINTF("[restore] kept_jpeg 解码完成: DCT %s, 像素 %s (%dx%d, CbCr %dx%d)\n",
            kept->dct ? "OK" : "FAIL",

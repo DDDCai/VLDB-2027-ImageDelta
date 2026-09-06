@@ -16,3 +16,5 @@ restore/
 compress_results/
 iqa_results/
 restore_results/
+plot/
+describe_results/

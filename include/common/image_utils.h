@@ -217,6 +217,10 @@ int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr
  * @kept_bmps:       保留块位图数组 (NULL 表示保留所有块)
  * @bmp_cols_arr:    各分量块网格列数数组 (kept_bmps不为NULL时使用)
  * @bmp_rows_arr:    各分量块网格行数数组
+ * @optimize_coding:  TRUE=编码器按本图符号频率生成 Huffman 表 (必覆盖,
+ *                    须配 include_header=1 让表随输出写出); FALSE=复用
+ *                    head 的 Huffman 表 (要求表能覆盖全部编码符号, 否则
+ *                    libjpeg 静默丢码字使熵流错位)
  *
  * 说明:
  *   - 当 kept_bmps 为 NULL 时, 编码所有 DCT 块
@@ -228,6 +232,6 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
                           const uint8_t *jpeg_head, size_t jpeg_head_len,
                           const uint8_t *kept_bmps[3],
                           const int bmp_cols_arr[3], const int bmp_rows_arr[3],
-                          int include_header,
+                          int include_header, int optimize_coding,
                           uint8_t **out_data, size_t *out_len);
 #endif /* IMAGE_UTILS_H */

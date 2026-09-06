@@ -118,10 +118,10 @@ void         search_item_table_cleanup(void);
 /* 查表 (要求持锁, 不加引用) */
 pipe_item_t *search_item_table_find(const char *filepath);
 
-/* 查表 + 引用++ + 刷新访问时间 (要求持锁); 不存在返回 NULL */
+/* 查表 + 引用++ + 移到 LRU 链头 (要求持锁); 不存在返回 NULL */
 pipe_item_t *search_item_table_hold(const char *filepath);
 
-/* item 正常入库: ref_count = 2 (表 + pipeline), 刷新访问时间,
+/* item 正常入库: ref_count = 2 (表 + pipeline), 移到 LRU 链头,
  * 计入内存统计, 超限则 LRU 逐出最近最少访问的 50% (要求持锁) */
 void         search_item_table_store(pipe_item_t *item);
 

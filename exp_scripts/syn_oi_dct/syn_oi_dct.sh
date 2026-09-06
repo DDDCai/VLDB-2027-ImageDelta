@@ -29,6 +29,13 @@ INPUT_DIR="${HOME}/data/syn_oi/dct"   # 数据集根目录, 其下每个子目�
 COMPRESS_MODES=(dct pixel)            # 依次执行的压缩策略 (方法循环为最外层)
 IQA_METHOD=""                         # iqa 方法 psnr|ssim|alex|vgg|squeeze|diff (用户指定)
 
+# 编译参数 (透传给 build.sh 的 make 变量):
+#   METHOD=10          compass (旋转/翻转自适应)
+#   CHAIN_MAX_DEPTH=8  差量链最大层数 (链条长度)
+#   NUM_FEATURES=16    每张图提取的特征个数
+#   DELTA_QUANT_DIV=10 选择性差量: 量化系数 (diff 阶段除, restore 阶段乘回)
+BUILD_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=16 DELTA_QUANT_DIV=10)
+
 # ==================== 函数定义 ====================
 
 # 转绝对路径 (helper 脚本内部会 cd 到项目根, 相对路径须在本脚本先展开)
@@ -110,11 +117,13 @@ echo "IQA 方法: ${IQA_METHOD}"
 echo "数据集根: ${INPUT_DIR}"
 echo "结果根:   ${EXP_DIR}"
 
-# ---- 编译: compass (METHOD=10), 并保持 bench_restore 二进制一致 ----
+# ---- 编译: compass + 链条长度 8 + 特征数量 16 + 量化系数 10, 并保持 bench_restore 二进制一致 ----
 echo ""
-echo "[1/4] 编译 (METHOD=10 Compass)..."
-"${EXP_SCRIPTS}/build.sh" METHOD=10
-"${EXP_SCRIPTS}/build.sh" -t bench_restore
+echo "[1/4] 编译 (METHOD=10 Compass, CHAIN_MAX_DEPTH=8, NUM_FEATURES=16, DELTA_QUANT_DIV=10)..."
+"${EXP_SCRIPTS}/build.sh" "${BUILD_ARGS[@]}"
+# 补编 bench_restore: 不带 METHOD= (build.sh 检测到 METHOD= 会 clean, 连带删除
+# 上面刚编好的 image_dedup); 对象已按同一组参数编译, 此处仅编 bench_restore.o 并链接
+"${EXP_SCRIPTS}/build.sh" -t bench_restore CHAIN_MAX_DEPTH=8 NUM_FEATURES=16 DELTA_QUANT_DIV=10
 
 # ---- 外层: 压缩策略循环 (每种策略完整跑一遍 compress -> restore -> iqa) ----
 for mode in "${COMPRESS_MODES[@]}"; do
