@@ -6,6 +6,9 @@
  *   2. g_reload_feedback_queue: search 发来的 reload 请求, 优先消费,
  *      保证被逐出的 base 尽快重新入库
  *
+ * 处理顺序: 正常路径按 mtime 老→新排序后消费, 老图先入库充当 base
+ * (与压缩端 base 选取逻辑一致)
+ *
  * reload 请求按类型分派:
  *   - BASE 请求: 创建新 item (RELOAD_BASE), 读文件填 raw_data, 正常进入解码
  *   - CUR 请求 : cur 原样透传 (RELOAD_CUR, 数据完整, 无需重读/重解码)
@@ -19,6 +22,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "image_dedup.h"
 
 /* 正常文件路径队列 (init 预扫描填充) */
@@ -78,7 +82,50 @@ static int dir_stack_pop(char *out, size_t out_size)
     return -1;
 }
 
-/* 预扫描: 递归收集所有 JPEG 文件路径入 g_path_queue */
+/* 预扫描条目: 路径 + mtime (处理顺序键) */
+typedef struct {
+    char  *path;    /* 绝对路径 (g_strdup, 排序入队后所有权转交 g_path_queue) */
+    time_t m_sec;   /* mtime 秒: 老→新排序键 (老图先入库充当 base) */
+    long   m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的先后 */
+} path_ent_t;
+
+static path_ent_t *g_ents  = NULL;
+static size_t      g_nents = 0, g_cap = 0;
+
+/* 条目入数组 (动态扩容), 返回 0 成功 */
+static int ents_push(const char *path, const struct stat *st)
+{
+    if (g_nents == g_cap) {
+        size_t ncap = g_cap ? g_cap * 2 : 4096;
+        path_ent_t *ne = realloc(g_ents, ncap * sizeof(path_ent_t));
+        if (!ne) {
+            fprintf(stderr, "[pipe_read] 预扫描条目扩容失败, 忽略: %s\n", path);
+            return -1;
+        }
+        g_ents = ne;
+        g_cap = ncap;
+    }
+    char *p = g_strdup(path);
+    if (!p) return -1;
+    g_ents[g_nents].path  = p;
+    g_ents[g_nents].m_sec  = st->st_mtim.tv_sec;
+    g_ents[g_nents].m_nsec = st->st_mtim.tv_nsec;
+    g_nents++;
+    return 0;
+}
+
+/* 排序键: mtime 老→新 (老图先处理, 在去重链中充当 base);
+ * 同刻按路径字典序保持确定性 */
+static int ents_time_asc(const void *a, const void *b)
+{
+    const path_ent_t *ea = a, *eb = b;
+    if (ea->m_sec != eb->m_sec) return ea->m_sec < eb->m_sec ? -1 : 1;
+    if (ea->m_nsec != eb->m_nsec) return ea->m_nsec < eb->m_nsec ? -1 : 1;
+    return strcmp(ea->path, eb->path);
+}
+
+/* 预扫描: 递归收集所有 JPEG 文件, 按 mtime 老→新排序后入 g_path_queue
+ * (老图先被读入, 作为去重链的 base; 同刻按路径字典序保持确定) */
 static void preload_paths(void)
 {
     char next_dir[MAX_PATH_LEN];
@@ -108,12 +155,17 @@ static void preload_paths(void)
             }
 
             if (S_ISREG(st.st_mode) && is_jpeg_file(e->d_name))
-                g_async_queue_push(g_path_queue, g_strdup(full_path));
+                ents_push(full_path, &st);
         }
         closedir(d);
     }
 
-    DPRINTF("[pipe_read] 预扫描完成, 共 %d 个文件\n",
+    /* mtime 老→新排序后入队, 路径所有权转交 g_path_queue */
+    qsort(g_ents, g_nents, sizeof(path_ent_t), ents_time_asc);
+    for (size_t i = 0; i < g_nents; i++)
+        g_async_queue_push(g_path_queue, g_ents[i].path);
+
+    DPRINTF("[pipe_read] 预扫描完成, 共 %d 个文件 (mtime 老→新)\n",
             g_async_queue_length(g_path_queue));
 }
 
@@ -320,6 +372,12 @@ void pipe_read_cleanup(void)
     g_dir_stack = NULL;
     g_dir_stack_top = -1;
     g_dir_stack_cap = 0;
+
+    /* 释放预扫描条目数组 (路径所有权已在入队时转交 g_path_queue) */
+    free(g_ents);
+    g_ents  = NULL;
+    g_nents = 0;
+    g_cap   = 0;
 
     DPRINTF("[pipe_read] 资源已释放\n");
 }

@@ -23,7 +23,7 @@ flowchart TD
         B2C["角色交换: cur质量更优且base为未引用原图<br/>→ cur当base, 原base重走差量 (§7.9)"]
         B2C2["压缩状态二态预判 (§7.4)"]
         B2D["差量链层数 = base层数+1 (§7.7)<br/>第 M 层不入索引/不入表"]
-        B3["匹配到已逐出的 base → 打回流水线 reload"]
+        B3["匹配到已逐出的 base → 副本预判 (§7.2)<br/>不可靠/纯DCT不可压 → 免reload按未匹配入库<br/>否则打回流水线 reload"]
         B1 --> B2 --> B2B --> B2C --> B2C2 --> B2D
         B2D --> B3
     end
@@ -240,6 +240,7 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 
 `g_item_table` 受 `ITEM_TABLE_MAX_MEMORY` 限制，超限按 LRU 逐出 50%（**特征索引与特征副本永不逐出**，被逐出的 base 仍可被匹配到）。当 cur 匹配到的 base 已被逐出时，不再在 diff 阶段就地重读文件，而是**打回流水线头部重载**：
 
+0. **reload 前预判（副本通道，零 IO 成本）**：打回前先用常驻特征副本（`item_feature_record_t`：特征字段/宽高/state，永不逐出）做一次判定——变换检测 votes 门控与纯 DCT 模式的无损条件所需的全部信息都在副本中，且 reload 后重查的正式判定信息源与此**相同**（特征与 state 经 `record_restore` 从副本恢复，宽高是同文件的确定性解码值），预判结果与重查判定恒一致。预判为"不可靠匹配"（votes<2，各模式同理）或"纯 DCT 模式下不可压缩"（无损条件不满足）时直接按未匹配入库：该 reload 必然白费（重查后同样否决），免去 base 的读取+解码与 cur 的整圈打回；预判通过才进入下述打回流程，重查后的完整判定（角色交换/state 分派）不变。时序安全：逐出仅取 `ref_count==1` 的 item（write 已完成的静止 item），其副本 state 在逐出后不再被 write 路径修改，预判读到的即权威值。宽高为 0（imdedup 无像素，对应 `image==NULL` 门控）时无从检测，维持打回路径。
 1. 首个触发者：向 read 发 BASE 请求（base 路径），并把自己作为 CUR 请求打回；后续触发者（base 正在 reload）只打回自己。
 2. read 优先消费 reload 请求：BASE 生成 `RELOAD_BASE` item 重读文件（走正常解码管道，跳过特征计算），CUR 为 `RELOAD_CUR` item 原样透传。
 3. 打回的 cur 回到 search 重新查索引（防止 reload 期间有更相似的图加入索引）；base 未完成则再次打回，完成则正常入库——**打回的 cur 在 base 重查成功前不加入特征索引**。
@@ -253,7 +254,7 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 `search_transform_detect`（`search/search_transform.c`，原 `compass_detect_transform`，随 search 模块化重组迁入）在 search 匹配成功并持有 `held_base` 引用后执行，结果存入 `item->trans_rot/flip/ox/oy`，diff 阶段直接消费做路径分派。**枚举 D4 对称群全部 8 个变换（4 旋转 × {无, 水平翻转}）**：垂直翻转 = 顺时针 180° + 水平翻转（rot=2, flip=1），与水平翻转族等价，不单独枚举。
 
 - **为什么提前**：差量链条规则（"DCT_SUB 只以无损为 base"）要求选 base 时即判定候选 base 的链性质，判定必须在 search 闭合，等 diff 就晚了。
-- **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。base 被逐出时走 reload 打回，重查成功后 `image` 完整，宽高总是可用（无需给常驻特征副本加宽高字段）。
+- **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。宽高同时保存于常驻特征副本（`item_feature_record_t.width/height`），base 被逐出时 `search_transform_detect_record` 用副本在 reload 前预判（§7.2 步骤 0）——reload 恢复的特征来自同一副本、宽高是同文件的确定性解码值，信息源逐位相同，预判与重查判定结果恒一致。
 - **votes < 2**（变换投票不足）：在 search 即按未匹配处理——清 `match_filepath`、状态记无损（原图保留）、正常入库。**base 引用必须在锁外释放**：`pipe_search_put_item` 内部会加 `g_db_mutex`，锁内调用即非递归锁自死锁（search 全程持锁）。
 - **回归性质**：检测输入在两个时刻相同且只读，迁移前后 diff 路径分布应逐图一致（可用于回归比对）。
 
@@ -268,7 +269,7 @@ typedef enum {
 
 原三态中的"未压缩"（原图保留）与"无损"（DCT_SUB 差量）合并为 `ITEM_LOSSLESS`——**state 即链纯度**；"是否 base 图（无差量）"由 `match_filepath` / `diff.compressed` 区分，不再占用 state。
 
-- **预判（search）**：未匹配/黑名单/变换检测 votes<2 → LOSSLESS（原图保留）；恒等变换且 DCT 对齐且 base 非有损链 → LOSSLESS（DCT_SUB）；否则降级 SIGNED_QUANT → LOSSY。**diff 阶段按预判 state 分派路径**（LOSSLESS → DCT_SUB，LOSSY → SIGNED_QUANT），state 与落盘 flags 严格一一对应。
+- **预判（search）**：未匹配/黑名单/reload 前预判否决（§7.2 步骤 0）/变换检测 votes<2 → LOSSLESS（原图保留）；恒等变换且 DCT 对齐且 base 非有损链 → LOSSLESS（DCT_SUB）；否则降级 SIGNED_QUANT → LOSSY。**diff 阶段按预判 state 分派路径**（LOSSLESS → DCT_SUB，LOSSY → SIGNED_QUANT），state 与落盘 flags 严格一一对应。
 - **权威化（write）**：反压缩放弃或无差量 → 强制 LOSSLESS。预判偏差方向单一（只会"更无损"：diff 内部失败、反压缩都退回原图），无损链纯度不被破坏——因此 search 预判可直接用于链判定，write 权威值仅用于统计。
 - **与链纯度的对应**：宽松策略下 `state == ITEM_LOSSLESS ⟺ 该图处于纯无损链`（恢复可承诺字节级一致）。"DCT_SUB 只以无损为 base"已由 state 驱动的 diff 分派实现（判定即 `base->state != ITEM_LOSSY`；无损候选挂有损 base 不拒绝匹配，降级 SIGNED_QUANT 记 LOSSY）。"换次优无损 base"由 §7.9 的角色交换承担。
 - **统计口径**：write 权威三桶——无差量原图 = `base_images`（与 fallback 统计不矛盾），另计 `lossless_images / lossy_images`（正常落盘时计数）。角色交换重注入项（§7.9）的统计做净额修正（`swapped_recompress` 标记），同一张图不重复计数。
@@ -298,7 +299,7 @@ typedef enum {
 
 全部相等时保持先到先得（结果确定）。
 
-比较信息的数据来源：候选仍在 `g_item_table` 中 → 取 item 实时值（state/层数已被 write 权威化）；候选已被 LRU 逐出 → 回退**常驻特征副本**（`item_feature_record_t` 已扩展 `chain_depth / lum_quant_sum / pixel_count / child_count` 字段，state 为 search 预判态，偏差方向只会"更无损"，层数偏差只会虚高，对排序均无实质影响）。特征索引永不逐出，被逐出者仍可被匹配到，故副本通道是必需的。
+比较信息的数据来源：候选仍在 `g_item_table` 中 → 取 item 实时值（state/层数已被 write 权威化）；候选已被 LRU 逐出 → 回退**常驻特征副本**（`item_feature_record_t` 已扩展 `chain_depth / lum_quant_sum / pixel_count / width / height / child_count` 字段，state 为 search 预判态，偏差方向只会"更无损"，层数偏差只会虚高，对排序均无实质影响；`width/height` 供 §7.2 步骤 0 的 reload 前预判做变换检测）。特征索引永不逐出，被逐出者仍可被匹配到，故副本通道是必需的。
 
 **曾经考虑后否决的方案（现已在受控条件下实现）**：base/cur 角色交换（cur 质量更优时取代未压缩 base）——原否决理由是"未压缩 base 可能已被其他图引用（其 jpg 可能已被复制或将被引用者经 base_path 引用），交换会使既有引用关系失效"。该否决只在 base **已有子代**时成立；现以常驻副本的 `child_count` 门控（无任何子代引用才交换）加上其余安全门实现，见 §7.9。
 

@@ -37,8 +37,10 @@
 
 /* ---- 条目收集 (路径超长则跳过并告警) ---- */
 typedef struct {
-    char abs[MAX_PATH_LEN * 2];
-    char rel[MAX_PATH_LEN];
+    char   abs[MAX_PATH_LEN * 2];
+    char   rel[MAX_PATH_LEN];
+    time_t m_sec;   /* mtime 秒: 处理顺序键 */
+    long   m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的链序节点 */
 } cmp_ent_t;
 
 static cmp_ent_t *g_ents  = NULL;
@@ -50,7 +52,7 @@ static int is_cmp_file(const char *name)
     return ext && strcasecmp(ext, ".cmp") == 0;
 }
 
-static int ents_push(const char *abs, const char *rel)
+static int ents_push(const char *abs, const char *rel, const struct stat *st)
 {
     if (g_nents == g_cap) {
         size_t ncap = g_cap ? g_cap * 2 : 4096;
@@ -65,13 +67,20 @@ static int ents_push(const char *abs, const char *rel)
         fprintf(stderr, "[bench] 路径过长, 跳过: %s\n", abs);
         return 0;
     }
+    e->m_sec  = st->st_mtim.tv_sec;
+    e->m_nsec = st->st_mtim.tv_nsec;
     g_nents++;
     return 0;
 }
 
-static int ents_rel_cmp(const void *a, const void *b)
+/* 排序键: mtime 新→旧, 与 restore 目录模式语义一致 (压缩端 write FIFO
+ * 保证 base 先于引用者落盘, 新→旧 ≈ 链层深→浅); 同刻按 rel 字典序保持确定 */
+static int ents_time_desc(const void *a, const void *b)
 {
-    return strcmp(((const cmp_ent_t *)a)->rel, ((const cmp_ent_t *)b)->rel);
+    const cmp_ent_t *ea = a, *eb = b;
+    if (ea->m_sec != eb->m_sec) return ea->m_sec > eb->m_sec ? -1 : 1;
+    if (ea->m_nsec != eb->m_nsec) return ea->m_nsec > eb->m_nsec ? -1 : 1;
+    return strcmp(ea->rel, eb->rel);
 }
 
 /* 递归收集全树 .cmp (rel 为相对数据集根的路径) */
@@ -98,7 +107,7 @@ static void collect_cmps(const char *dir, const char *rel_prefix)
             continue;
         }
         if (S_ISREG(st.st_mode) && is_cmp_file(e->d_name))
-            ents_push(full, rel);
+            ents_push(full, rel, &st);
     }
     closedir(d);
 }
@@ -302,7 +311,7 @@ int main(int argc, char *argv[])
             return 1;
         }
         const char *base = strrchr(input, '/');
-        ents_push(input, base ? base + 1 : input);
+        ents_push(input, base ? base + 1 : input, &st);
     } else if (S_ISDIR(st.st_mode)) {
         collect_cmps(input, "");
     } else {
@@ -314,7 +323,8 @@ int main(int argc, char *argv[])
         free(g_ents);
         return 1;
     }
-    qsort(g_ents, g_nents, sizeof(cmp_ent_t), ents_rel_cmp);
+    /* 处理顺序: mtime 新→旧 (与 restore 目录模式一致) */
+    qsort(g_ents, g_nents, sizeof(cmp_ent_t), ents_time_desc);
 
     const method_desc_t *m = method_get_current();
     printf("[bench] 方法: %s (ID=%d)\n", m->name, m->method_id);

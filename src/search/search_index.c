@@ -327,6 +327,8 @@ void search_index_publish(pipe_item_t *item)
     rec->chain_depth = item->chain_depth;
     rec->lum_quant_sum = item->lum_quant_sum;
     rec->pixel_count = pixel_area(item->image);
+    rec->width  = item->image ? item->image->width  : 0;
+    rec->height = item->image ? item->image->height : 0;
     rec->child_count = child_count;
     g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
 }
@@ -402,6 +404,12 @@ gboolean search_index_record_restore(pipe_item_t *item)
     item->state = rec->state;
     item->chain_depth = rec->chain_depth;
     return TRUE;
+}
+
+const item_feature_record_t *search_index_record_find(const char *filepath)
+{
+    return (const item_feature_record_t *)g_hash_table_lookup(g_feat_records,
+                                                              filepath);
 }
 
 void search_index_debug_dump_matched(const pipe_item_t *item,

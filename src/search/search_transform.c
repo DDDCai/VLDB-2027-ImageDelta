@@ -11,8 +11,10 @@
  *
  * 可行性: 检测仅依赖双方特征字段与 base 宽高 (不需要 DCT/像素数据),
  * 且特征只读——search/diff 两时刻输入相同, 预计算与 diff 端原判定
- * 逐条一致。base 被逐出时走 reload 打回, 重查成功后 image 完整,
- * 宽高总是可用 (无需给常驻特征副本加宽高字段)。
+ * 逐条一致。base 宽高同时保存于常驻特征副本 (item_feature_record_t.
+ * width/height): base 被逐出时 detect_record 用副本在 reload 前预判,
+ * reload 后的判定信息源 (record_restore 恢复的特征 + 同文件确定性
+ * 解码的宽高) 与副本逐位相同——预判与重查判定结果恒一致。
  *
  * (原 compass_detect_transform, 自 diff_common.c 移入 search 模块)
  */
@@ -84,13 +86,19 @@ static int best_vote(int16_t *votes_x, int16_t *votes_y, int nv,
     return best_count;
 }
 
-int search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
-                            int *out_rot, int *out_flip,
-                            int16_t *out_ox, int16_t *out_oy)
+/**
+ * transform_vote_core - D4 变换投票核心: 仅依赖双方特征数组与 base 宽高。
+ * item 侧与常驻副本侧的同名字段逐位相同 (副本是 publish 时的 memcpy,
+ * 也是 reload 恢复的来源), 两个入口共用此核心保证结果一致。
+ */
+static int transform_vote_core(const feature_t *cur_feats,
+                               const int16_t *cur_fx, const int16_t *cur_fy,
+                               const feature_t *base_feats,
+                               const int16_t *base_fx, const int16_t *base_fy,
+                               int base_w, int base_h,
+                               int *out_rot, int *out_flip,
+                               int16_t *out_ox, int16_t *out_oy)
 {
-    int base_w = base->image->width;
-    int base_h = base->image->height;
-
     int best_votes = 0;
     int best_rot = 0, best_flip = 0;
     int16_t best_ox = 0, best_oy = 0;
@@ -103,21 +111,21 @@ int search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
             int nv = 0;
 
             for (int i = 0; i < NUM_FEATURES; i++) {
-                if (cur->feat_x[i] < 0 || cur->feat_y[i] < 0) continue;
-                if (base->feat_x[i] < 0 || base->feat_y[i] < 0) continue;
-                if (!feature_equal(&cur->features[i], &base->features[i])) continue;
+                if (cur_fx[i] < 0 || cur_fy[i] < 0) continue;
+                if (base_fx[i] < 0 || base_fy[i] < 0) continue;
+                if (!feature_equal(&cur_feats[i], &base_feats[i])) continue;
 
                 /* 将 base 特征坐标按当前情况变换 (特征窗口左上角语义) */
                 int nx, ny, nw, nh;
-                transform_feature_point(base->feat_x[i], base->feat_y[i],
+                transform_feature_point(base_fx[i], base_fy[i],
                                         base_w, base_h, FEATURE_WIN_SIZE,
                                         rot, flip,
                                         &nx, &ny, &nw, &nh);
                 /* offset 语义与 detect_crop_offset (diff 端) 一致:
                  * 特征点相同 → cur 坐标 + offset = base_t 坐标,
                  * 即 offset = base_t - cur = nx - cur_feat。 */
-                int16_t ox = (int16_t)(nx - cur->feat_x[i]);
-                int16_t oy = (int16_t)(ny - cur->feat_y[i]);
+                int16_t ox = (int16_t)(nx - cur_fx[i]);
+                int16_t oy = (int16_t)(ny - cur_fy[i]);
                 votes_x[nv] = ox;
                 votes_y[nv] = oy;
                 nv++;
@@ -140,4 +148,25 @@ int search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
     *out_ox = best_ox;
     *out_oy = best_oy;
     return best_votes;
+}
+
+int search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
+                            int *out_rot, int *out_flip,
+                            int16_t *out_ox, int16_t *out_oy)
+{
+    return transform_vote_core(cur->features, cur->feat_x, cur->feat_y,
+                               base->features, base->feat_x, base->feat_y,
+                               base->image->width, base->image->height,
+                               out_rot, out_flip, out_ox, out_oy);
+}
+
+int search_transform_detect_record(const pipe_item_t *cur,
+                                   const item_feature_record_t *rec,
+                                   int *out_rot, int *out_flip,
+                                   int16_t *out_ox, int16_t *out_oy)
+{
+    return transform_vote_core(cur->features, cur->feat_x, cur->feat_y,
+                               rec->features, rec->feat_x, rec->feat_y,
+                               rec->width, rec->height,
+                               out_rot, out_flip, out_ox, out_oy);
 }

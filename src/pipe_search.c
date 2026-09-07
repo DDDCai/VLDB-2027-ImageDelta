@@ -20,7 +20,10 @@
  *
  * reload 打回机制 (详见 search_reload.c): 匹配到的 base 被 LRU 逐出时,
  * cur 打回流水线头部, base 经 read 重读后回到本阶段重新入库。
- * 打回的 cur 始终在流水线队列中受背压约束, 不额外驻留内存。
+ * 打回前先用常驻特征副本预判可压缩性 (§7.2): 预判为"不可靠匹配/不可
+ * 压缩"时直接按未匹配入库, 免去必然白费的 reload (base 读取+解码 +
+ * cur 整圈打回)。打回的 cur 始终在流水线队列中受背压约束, 不额外驻留
+ * 内存。
  *
  * 对外 API (pipe_search_get_item / take_held_base / put_item) 供 diff
  * 阶段获取/归还 base item, 实现转调 search_item_table.c。
@@ -347,6 +350,46 @@ int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
         settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
         return 0;
+    }
+
+    /* ④' reload 前预判 (常驻特征副本, 零 IO 成本): 可压缩性判定所需的
+     * 全部信息——特征字段、宽高、state——都在副本中, 且 reload 后的
+     * 正式判定信息源与此相同 (特征与 state 经 record_restore 从副本
+     * 恢复, 宽高是同文件的确定性解码值), 预判结果 = 重查后的判定结果。
+     * 预判为"不可靠匹配" (votes 不足, 各模式同理) 或"纯 DCT 模式下
+     * 不可压缩" (无损条件不满足) 时直接按未匹配入库: 该 reload 必然
+     * 白费 (重查后同样否决), 免去 base 的读取+解码与 cur 的整圈打回。
+     * 预判通过仍走打回, 重查后的完整判定流程 (角色交换/state 分派等)
+     * 保持不变。宽高为 0 (imdedup 无像素, 对应 image==NULL 门控) 时
+     * 无从检测, 维持原打回路径。
+     * 时序安全: 被逐出 item 的 write 必已完成 (逐出仅取 ref_count==1),
+     * 其副本 state 在逐出后不再被 write 路径修改, 预判读到的即权威值。 */
+    const item_feature_record_t *rec =
+        search_index_record_find(best_filepath);
+    if (rec && rec->width > 0 && rec->height > 0) {
+        int rot = 0, flip = 0;
+        int16_t tox = 0, toy = 0;
+        int votes = search_transform_detect_record(item, rec,
+                                                   &rot, &flip, &tox, &toy);
+        int lossless_path = (rot == 0 && flip == 0 &&
+                             tox % 8 == 0 && toy % 8 == 0);
+        gboolean reject =
+            (votes < VOTES_THRESHOLD) ||
+            (g_compress_mode == COMPRESS_MODE_DCT &&
+             !(lossless_path && rec->state != ITEM_LOSSY));
+
+        if (reject) {
+            DPRINTF("[pipe_search] %s → reload 前预判不可压缩 (votes=%d, "
+                    "lossless=%d, base有损=%d), 免 reload 按未匹配入库: %s\n",
+                    item->filepath, votes, lossless_path,
+                    rec->state == ITEM_LOSSY, best_filepath);
+            item->match_filepath[0] = '\0';
+            item->state = ITEM_LOSSLESS;   /* 原图保留: 无损链 */
+            item->chain_depth = 1;         /* 原图: 第 1 层 (§7.7) */
+            settle_item_locked(item);
+            g_mutex_unlock(&g_search_mutex);
+            return 0;
+        }
     }
 
     /* ⑤ base 被逐出/正在 reload: cur 打回重走流水线 (不加入特征索引,

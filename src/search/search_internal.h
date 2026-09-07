@@ -44,6 +44,9 @@ typedef struct {
     int          chain_depth;    /* 差量链层数 (write 权威化同步, §7.7) */
     uint64_t     lum_quant_sum;  /* 亮度量化表总和 (小 = 质量高) */
     uint64_t     pixel_count;    /* Y 像素尺寸 width×height (大 = 优先) */
+    int32_t      width;          /* Y 平面宽 (0 = 无像素数据, imdedup);
+                                  * 变换检测的 reload 前预判依赖 */
+    int32_t      height;         /* Y 平面高 */
     uint32_t     child_count;    /* 已被 settle 为 base 的次数 (§7.9)。
                                  * 永不回退的保守计数: search 阶段认定差量
                                  * 即 +1, 即使 write 阶段反压缩放弃也保留
@@ -102,6 +105,12 @@ uint32_t search_index_child_count_get(const char *filepath);
 /* reload 后从常驻副本恢复 item 的特征字段 (要求持锁;
  * 返回 FALSE = 副本缺失, 调用方告警) */
 gboolean search_index_record_restore(pipe_item_t *item);
+
+/* 查询常驻特征副本 (要求持锁, 只读); 不存在返回 NULL。
+ * 供匹配到已逐出 base 时的 reload 前预判: 副本含特征字段/宽高/state,
+ * reload 后的正式判定信息源与此相同 (record_restore 亦从副本恢复),
+ * 预判结果与重查判定恒一致。 */
+const item_feature_record_t *search_index_record_find(const char *filepath);
 
 /* 调试辅助: 输出与 best_filepath 匹配的特征值 (16 进制) 与窗口位置
  * (要求持锁; DEBUG_PRINTF=0 时为空操作) */
@@ -191,5 +200,14 @@ gboolean search_reload_settled(void);
 int      search_transform_detect(const pipe_item_t *cur, const pipe_item_t *base,
                                  int *out_rot, int *out_flip,
                                  int16_t *out_ox, int16_t *out_oy);
+
+/* 同 search_transform_detect, 但 base 侧输入取自常驻特征副本 (已逐出
+ * base 的 reload 前预判): 检测仅依赖特征字段与宽高, 副本字段与 reload
+ * 恢复后的 item 字段逐位相同, 两入口结果恒一致。宽高为 0 (无像素数据)
+ * 时调用方应跳过检测 (与 item->image == NULL 的门控语义对应)。 */
+int      search_transform_detect_record(const pipe_item_t *cur,
+                                        const item_feature_record_t *rec,
+                                        int *out_rot, int *out_flip,
+                                        int16_t *out_ox, int16_t *out_oy);
 
 #endif /* SEARCH_INTERNAL_H */
