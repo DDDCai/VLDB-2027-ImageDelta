@@ -18,7 +18,7 @@
 #
 # 箱线图数据: 打分方法 (psnr/ssim/alex/vgg/squeeze) 额外输出
 #   失真样本数及失真值明细 (按固定阈值划分, 非离群点算法: psnr<20 dB; ssim<0.8; lpips>0.3)
-#   及非失真样本的 最大值/最小值/10%分位/25%分位/中位值/75%分位/90%分位/平均值
+#   及非失真样本的 最大值/最小值/1%分位/10%分位/25%分位/中位值/75%分位/90%分位/99%分位/平均值
 #   psnr 统计封顶: 大于 100 dB 的值按 100 dB 计入 (与完全相同样本的返回值一致)
 # 脚本末尾额外输出本次运行的总耗时 (墙钟时间)
 #
@@ -55,7 +55,7 @@ usage() {
     echo "  失真样本: psnr<20 dB; ssim<0.8; lpips>0.3 (固定阈值, 非离群点算法)"
     echo "  psnr 统计封顶: >100 dB 的值按 100 dB 计入"
     echo "  失真值明细: 输出全部失真样本分值 (升序, 供作图标记)"
-    echo "  非失真样本: 最大值/最小值/10%分位/25%分位/中位值/75%分位/90%分位/平均值"
+    echo "  非失真样本: 最大值/最小值/1%分位/10%分位/25%分位/中位值/75%分位/90%分位/99%分位/平均值"
     echo ""
     echo "示例:"
     echo "  $0 -i test/restore/exp1 -o test/input -m psnr"
@@ -291,11 +291,13 @@ if [ -n "${DISTORT_MODE}" ]; then
                 printf "  非失真统计:\n"
                 printf "    最大值    : %.4f%s\n", a[nd], unit
                 printf "    最小值    : %.4f%s\n", a[1], unit
+                printf "    1%%分位    : %.4f%s\n", pct(0.01), unit
                 printf "    10%%分位   : %.4f%s\n", pct(0.10), unit
                 printf "    25%%分位   : %.4f%s\n", pct(0.25), unit
                 printf "    中位值    : %.4f%s\n", pct(0.50), unit
                 printf "    75%%分位   : %.4f%s\n", pct(0.75), unit
                 printf "    90%%分位   : %.4f%s\n", pct(0.90), unit
+                printf "    99%%分位   : %.4f%s\n", pct(0.99), unit
                 printf "    平均值    : %.4f%s\n", sum / nd, unit
             } else {
                 print "  无非失真样本, 无法计算箱线图统计"

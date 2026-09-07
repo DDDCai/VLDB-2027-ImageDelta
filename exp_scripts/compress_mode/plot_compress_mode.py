@@ -17,10 +17,11 @@ plot_compress_mode.py — compress_mode (dct/pixel/auto 三压缩模式) 实验�
          reduction率 = 1 - 报告压缩率 (默认基于"整体压缩率"; --nonbase 基于非Base压缩率)
          压缩吞吐    = 报告"总吞吐" (MB/s)
     2) box_quality.png   箱线图: 恢复质量 (iqa 非失真统计 5 数概括 + 平均值标记,
-                         失真值明细若有则以散点叠加)
-    3) box_latency.png   箱线图: 恢复时延 (bench summary: min/q1/median/q3/max + mean),
-                         y 轴截断 (broken axis): 主轴覆盖全部箱体, 上方矮轴显示
-                         须线延伸至 max 的极值段, 并标注 max 数值
+                         下须叠加 1%/10% 分位刻度, 失真值明细若有则以散点叠加)
+    3) box_latency.png   箱线图: 恢复时延 (bench summary: min/q1/median/q3/max + mean,
+                         上须叠加 90%/99% 分位刻度), y 轴截断 (broken axis):
+                         主轴覆盖全部箱体, 上方矮轴显示须线延伸至 max 的极值段,
+                         并标注 max 数值
 
 说明: iqa 与 bench 结果仅有汇总统计 (无逐样本明细), 箱线图用 matplotlib bxp
 按 5 数概括绘制 (须线 = min/max), 须外极值即数据集真实 min/max。
@@ -53,6 +54,9 @@ MODES = [
 # 三档蓝色 (Blues 系, 与 syn_oi 热力图配色一致)
 COLORS = ["#9ecae1", "#4292c6", "#08519c"]
 
+# 箱线图分位刻度色 (质量 1%/10%, 时延 90%/99%)
+PCT_COLOR = "#d62728"
+
 # 柱状图指标: (矩阵键, 色条/y轴标签, 子图标题, 数值格式)
 BAR_METRICS = [
     ("recall",     "Recall (%)",      "Recall",                      "{:.2f}"),
@@ -68,15 +72,18 @@ RE_RATIO_ALL = re.compile(r"^整体压缩率:\s*([\d.]+)%", re.M)
 RE_THROUGHPUT = re.compile(r"^总吞吐:\s*([\d.]+)\s*MB/s", re.M)
 
 # bench summary 字段
-RE_BENCH = re.compile(r"^(count|fail|mean|min|q1|median|q3|max|iqr)=([\d.eE+-]+)", re.M)
+RE_BENCH = re.compile(r"^(count|fail|mean|min|p1|p10|q1|median|q3|p90|p99|max|iqr)"
+                      r"=([\d.eE+-]+)", re.M)
 
 # iqa 报告字段
 RE_IQA_MEAN = re.compile(r"^\s*均值\s*\(全部[^)]*\):\s*([\d.]+)", re.M)
 RE_IQA_METHOD = re.compile(r"^\s*方法:\s*(\S+)", re.M)
-RE_IQA_STAT = re.compile(r"(最大值|最小值|25%分位|中位值|75%分位|平均值)\s*:\s*([\d.]+)")
+RE_IQA_STAT = re.compile(r"(最大值|最小值|10%分位|1%分位|25%分位|中位值|75%分位"
+                         r"|90%分位|99%分位|平均值)\s*:\s*([\d.]+)")
 RE_IQA_DISTORT = re.compile(r"失真值明细[^\n:]*:\s*\n((?:\s+[-+0-9.eE]+\s*\n)+)")
-STAT_KEY = {"最大值": "max", "最小值": "min", "25%分位": "q1",
-            "中位值": "median", "75%分位": "q3", "平均值": "mean"}
+STAT_KEY = {"最大值": "max", "最小值": "min", "1%分位": "p1", "10%分位": "p10",
+            "25%分位": "q1", "中位值": "median", "75%分位": "q3",
+            "90%分位": "p90", "99%分位": "p99", "平均值": "mean"}
 
 
 # ==================== 报告解析 ====================
@@ -239,8 +246,45 @@ def _bxp_stats(entries):
     return stats
 
 
-def plot_box(entries, ylabel, title, out_png: Path, dpi: int, show: bool):
-    """三模式并排箱线图 (bxp 按 5 数概括绘制, 平均值用菱形标记)。"""
+def _pct_tick(axes, x, v, color, above, label):
+    """在箱体 x 位置为分位值 v 画短横线刻度并标注分位名 (如 P99)。
+
+    axes: 候选坐标轴列表 (断轴图传入下/上两轴), 只在 v 落于其 y 范围内的
+    轴上绘制 (避免 hlines 漏出断口)。v 缺失时跳过。
+    """
+    if v is None or not np.isfinite(v):
+        return
+    for ax in axes:
+        lo, hi = ax.get_ylim()
+        if lo <= v <= hi:
+            ax.hlines(v, x - 0.21, x + 0.21, color=color, linewidth=1.6, zorder=4)
+            ax.text(x + 0.06, v, label, fontsize=8, color=color,
+                    ha="left", va="bottom" if above else "top", zorder=5)
+            return
+
+
+def _add_pct_marks(axes, entries, pct_keys):
+    """为各箱体叠加 pct_keys 两个分位的刻度并标注分位名 (缺字段时告警跳过)。
+
+    低分位 (k_lo, 如 P1/P90) 标注放刻度线下方, 高分位 (k_hi, 如 P10/P99)
+    放上方, 两个标注相互远离避免重叠。
+    """
+    k_lo, k_hi = pct_keys
+    for i, (label, s, _) in enumerate(entries):
+        _pct_tick(axes, i + 1, s.get(k_lo), PCT_COLOR, above=False,
+                  label=k_lo.upper())
+        _pct_tick(axes, i + 1, s.get(k_hi), PCT_COLOR, above=True,
+                  label=k_hi.upper())
+    missing = [lbl for lbl, s, _ in entries if k_lo not in s or k_hi not in s]
+    if missing:
+        print(f"[警告] {'/'.join(missing)} 报告缺少 {'/'.join(pct_keys)} 统计, "
+              f"对应分位刻度未标注", file=sys.stderr)
+
+
+def plot_box(entries, ylabel, title, out_png: Path, dpi: int, show: bool,
+             pct_keys=("p1", "p10")):
+    """三模式并排箱线图 (bxp 按 5 数概括绘制, 平均值用菱形标记,
+    下须叠加 pct_keys 分位刻度)。"""
     fig, ax = plt.subplots(figsize=(6.6, 4.8))
     bp = ax.bxp(_bxp_stats(entries), showmeans=True, patch_artist=True, widths=0.5,
                 meanprops=dict(marker="D", markerfacecolor="white",
@@ -252,6 +296,8 @@ def plot_box(entries, ylabel, title, out_png: Path, dpi: int, show: bool):
         patch.set_facecolor(color)
         patch.set_alpha(0.85)
         patch.set_edgecolor("black")
+    if pct_keys:
+        _add_pct_marks([ax], entries, pct_keys)
     ax.set_ylabel(ylabel, fontsize=11)
     ax.set_title(title, fontsize=12, pad=8)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
@@ -267,16 +313,23 @@ def plot_box(entries, ylabel, title, out_png: Path, dpi: int, show: bool):
     plt.close(fig)
 
 
-def plot_box_broken(entries, ylabel, title, out_png: Path, dpi: int, show: bool):
+def plot_box_broken(entries, ylabel, title, out_png: Path, dpi: int, show: bool,
+                    pct_keys=("p90", "p99")):
     """三模式并排箱线图, y 轴截断 (broken axis) 处理极值须线。
 
     下轴 (主轴, 高) 覆盖全部箱体与下须; 上轴 (矮) 只显示上须延伸至 max 的
-    极值段, 断口两侧加斜线标记。
+    极值段, 断口两侧加斜线标记。上须叠加 pct_keys 分位刻度 (高分位可能
+    落在断轴上段, 刻度画在下/上两轴按各自 ylim 裁剪)。
     """
     q3_max = max(s["q3"] for _, s, _ in entries)
     vmax = max(s["max"] for _, s, _ in entries)
-    brk = q3_max * 1.7            # 断点: 下轴上限 (覆盖全部箱体与下须)
+    p99_max = max(s.get("p99", s["q3"]) for _, s, _ in entries)
     top_hi = vmax * 1.06          # 上轴上限
+    # 断点: 下轴上限, 需覆盖全部箱体与 P99 刻度 (避免 P99 跑到断轴上段):
+    # P99 上方留 18% 余量, 箱体上方至少留 25% 余量
+    brk = max(p99_max * 1.18, q3_max * 1.25)
+    if brk >= top_hi:             # 尾部极重 (P99 贴近 max) 时退回原口径
+        brk = q3_max * 1.7
 
     fig, (ax_top, ax_bot) = plt.subplots(
         2, 1, sharex=True, figsize=(6.6, 5.4),
@@ -305,6 +358,10 @@ def plot_box_broken(entries, ylabel, title, out_png: Path, dpi: int, show: bool)
 
     ax_bot.set_ylim(0, brk)
     ax_top.set_ylim(brk, top_hi)
+
+    # P90/P99 分位刻度: 断点已保证在 P99 之上, 传两轴防御性兜底
+    if pct_keys:
+        _add_pct_marks([ax_bot, ax_top], entries, pct_keys)
 
     # 断口处理: 隐藏对接 spine, 两侧画斜线断轴标记
     ax_top.spines["bottom"].set_visible(False)
@@ -357,11 +414,14 @@ def print_bar_table(data):
     print()
 
 
+# 校验表列 (老报告缺 p1/p10/p90/p99 字段时显示 N/A)
+BOX_COLS = ["min", "p1", "p10", "q1", "median", "q3", "p90", "p99", "max", "mean"]
+
+
 def print_box_table(data, key, unit):
-    """stdout 打印箱线图 5 数校验表。"""
-    print(f"--- {key} 箱线图 5 数 ({unit}) ---")
-    print(f"{'mode':<8}{'min':>10}{'q1':>10}{'median':>10}{'q3':>10}{'max':>10}"
-          f"{'mean':>10}{'n_distort':>10}")
+    """stdout 打印箱线图分位统计校验表。"""
+    print(f"--- {key} 箱线图统计 ({unit}) ---")
+    print(f"{'mode':<8}" + "".join(f"{c:>10}" for c in BOX_COLS) + f"{'n_distort':>10}")
     for mode, label in MODES:
         d = data[mode][key]
         if d is None:
@@ -372,13 +432,8 @@ def print_box_table(data, key, unit):
         else:
             s, distort = d, []
         print(f"{label:<8}"
-              f"{fmt_cell(s.get('min', float('nan')), 10, '.3f')}"
-              f"{fmt_cell(s.get('q1', float('nan')), 10, '.3f')}"
-              f"{fmt_cell(s.get('median', float('nan')), 10, '.3f')}"
-              f"{fmt_cell(s.get('q3', float('nan')), 10, '.3f')}"
-              f"{fmt_cell(s.get('max', float('nan')), 10, '.3f')}"
-              f"{fmt_cell(s.get('mean', float('nan')), 10, '.3f')}"
-              f"{len(distort):>10}")
+              + "".join(fmt_cell(s.get(c, float('nan')), 10, '.3f') for c in BOX_COLS)
+              + f"{len(distort):>10}")
     print()
 
 

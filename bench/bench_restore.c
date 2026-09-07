@@ -12,16 +12,24 @@
  * 统计: 输出绘制箱线图所需的全部数据 (分位数线性插值,
  *       与 numpy.percentile/R 默认一致; 全部指标按所有样本计算,
  *       不做离群点检测与剔除):
- *         最小值 / P10(10%) / Q1(25%) / 中位数 / Q3(75%) / P90(90%) /
- *         最大值 / 平均值 / IQR
+ *         最小值 / P1(1%) / P10(10%) / Q1(25%) / 中位数 / Q3(75%) /
+ *         P90(90%) / P99(99%) / 最大值 / 平均值 / IQR
  *       summary 另含总耗时 (wall_s)、成功恢复图片数与总吞吐
  *       (throughput_imgs_per_s = 成功恢复图片数 / 总耗时)
+ *
+ * 链层分布: 统计各 cmp 所在差量链的层数 (口径同 §7.7: 未压缩原图 =
+ *       第 1 层, 以第 n 层为 base 的 cmp = 第 n+1 层)。恢复端沿 cmp
+ *       头部 base_path 递归 (指 cmp = 链上节点, 指 jpg = 链根), 据此
+ *       静态回溯层数: 只读 cmp 头部, 不解析差量, 计时前完成不扰动
+ *       时延测量。控制台打印直方图, summary 逐层写 chain_depth_<n>=
+ *       <count> (未知单列 chain_depth_unknown), csv 增加逐样本 depth
+ *       列 (未知/链断裂/成环为 -1)
  *
  * 用法:
  *   bin/bench_restore -d <cmp数据集目录|单个.cmp> -o <输出目录> \
  *       [-c <csv路径>] [-s <summary路径>] [-n <每图重复次数>] [-w <预热遍数>]
  *
- *   -c csv:     逐样本明细 "cmp,rep,ms" (离群点判定可自行复现)
+ *   -c csv:     逐样本明细 "cmp,depth,rep,ms" (离群点判定可自行复现)
  *   -s summary: 箱线图统计汇总 (key=value, outlier 逐行)
  *   -n 重复:    每张图恢复 n 次, 全部样本进入统计 (默认 1)
  *   -w 预热:    测量前把数据集全部文件读入 page cache (默认 0 不预热)
@@ -44,6 +52,7 @@ typedef struct {
     char   rel[MAX_PATH_LEN];
     time_t m_sec;   /* mtime 秒: 处理顺序键 */
     long   m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的链序节点 */
+    int    depth;   /* 差量链层数 (0=未统计, -1=未知: 头解析失败/链断裂/成环) */
 } cmp_ent_t;
 
 static cmp_ent_t *g_ents  = NULL;
@@ -72,6 +81,7 @@ static int ents_push(const char *abs, const char *rel, const struct stat *st)
     }
     e->m_sec  = st->st_mtim.tv_sec;
     e->m_nsec = st->st_mtim.tv_nsec;
+    e->depth  = 0;
     g_nents++;
     return 0;
 }
@@ -165,6 +175,88 @@ static int ensure_entry_out_dir(const char *out, const char *rel,
     return 0;
 }
 
+/* ============================================================
+ *  链层分布统计
+ *  层数口径 (§7.7): 未压缩原图 = 第 1 层, 以第 n 层为 base 的
+ *  cmp = 第 n+1 层。恢复端 restore.c 沿 cmp 头部 base_path 递归
+ *  (指 cmp = 链上节点, 指 jpg = 链根), 据此静态回溯各 cmp 层数:
+ *  只读头部 (magic + 长度 + base_path), 不解析差量, 开销可忽略,
+ *  且在计时前完成, 不扰动时延测量。
+ * ============================================================ */
+#define BENCH_CHAIN_MAX_DEPTH   64   /* 防引用环 (与 restore.c MAX_RESTORE_DEPTH 一致) */
+#define BENCH_CHAIN_HIST_SLOTS  (BENCH_CHAIN_MAX_DEPTH + 2)  /* [0]=未知, [1..65]=层数 */
+
+static size_t g_depth_hist[BENCH_CHAIN_HIST_SLOTS];
+
+/* 读 cmp 头部 base_path (compress_format.c write_cmp_header 布局:
+ * magic(4) | u16 version | u16 diff_method | u16 compress_method
+ * | u32 base_path_len (LE) | base_path 字节)。成功 0, 失败 -1 */
+static int cmp_read_base_path(const char *path, char *base, size_t cap)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned char hdr[14];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        memcmp(hdr, CMP_MAGIC, CMP_MAGIC_LEN) != 0) {
+        fclose(f);
+        return -1;
+    }
+    uint32_t blen = (uint32_t)hdr[10] | ((uint32_t)hdr[11] << 8) |
+                    ((uint32_t)hdr[12] << 16) | ((uint32_t)hdr[13] << 24);
+    if (blen == 0 || blen >= cap) { fclose(f); return -1; }
+    if (fread(base, 1, blen, f) != blen) { fclose(f); return -1; }
+    fclose(f);
+    base[blen] = '\0';
+    return 0;
+}
+
+/* 沿 base_path 链递归求层数; 失败/成环/超限返回 -1 */
+static int chain_depth_walk(const char *path, int guard)
+{
+    if (guard > BENCH_CHAIN_MAX_DEPTH) return -1;
+    char base[MAX_PATH_LEN * 2];
+    if (cmp_read_base_path(path, base, sizeof(base)) != 0) return -1;
+    if (!is_cmp_file(base)) return 2;   /* base 为 jpg (第 1 层) → 本 cmp 第 2 层 */
+    int d = chain_depth_walk(base, guard + 1);
+    return d < 0 ? -1 : d + 1;
+}
+
+static int chain_depth_of(const char *path)
+{
+    return chain_depth_walk(path, 0);
+}
+
+static void depth_hist_add(int depth)
+{
+    if (depth < 0) { g_depth_hist[0]++; return; }
+    if (depth >= BENCH_CHAIN_HIST_SLOTS) depth = BENCH_CHAIN_HIST_SLOTS - 1;
+    g_depth_hist[depth]++;
+}
+
+/* 控制台打印直方图 (仅非零层) */
+static void depth_hist_print(void)
+{
+    printf("[bench] 链层分布 (未压缩原图=第1层, 以第n层为base的cmp=第n+1层):\n");
+    for (int d = 1; d < BENCH_CHAIN_HIST_SLOTS; d++) {
+        if (!g_depth_hist[d]) continue;
+        printf("[bench]   第%d层: %zu (%.1f%%)\n", d, g_depth_hist[d],
+               g_nents ? 100.0 * (double)g_depth_hist[d] / (double)g_nents : 0.0);
+    }
+    if (g_depth_hist[0])
+        printf("[bench]   未知 (头解析失败/链断裂/成环): %zu (%.1f%%)\n",
+               g_depth_hist[0],
+               g_nents ? 100.0 * (double)g_depth_hist[0] / (double)g_nents : 0.0);
+}
+
+/* summary 追加链层分布 (key=value) */
+static void depth_hist_save(FILE *f)
+{
+    fprintf(f, "chain_depth_unknown=%zu\n", g_depth_hist[0]);
+    for (int d = 1; d < BENCH_CHAIN_HIST_SLOTS; d++)
+        if (g_depth_hist[d])
+            fprintf(f, "chain_depth_%d=%zu\n", d, g_depth_hist[d]);
+}
+
 /* ---- 计时 ---- */
 static double now_ms(void)
 {
@@ -183,9 +275,11 @@ typedef struct {
     size_t  count;                       /* 样本数 */
     double  mean;                        /* 平均值 */
     double  vmin, vmax;                  /* 全体样本最小/最大 */
+    double  p1;                          /* 1% 分位 */
     double  p10;                         /* 10% 分位 */
     double  q1, median, q3;              /* 25%/50%/75% 分位 */
     double  p90;                         /* 90% 分位 */
+    double  p99;                         /* 99% 分位 */
     double  iqr;                         /* Q3 - Q1 */
     double *sorted;                      /* 内部排序副本 (打印后统一释放) */
 } box_stats_t;
@@ -235,11 +329,13 @@ static int box_compute(const double *v, size_t n, box_stats_t *b)
     b->vmin = s[0];
     b->vmax = s[n - 1];
 
+    b->p1     = pct_lin(s, n, 0.01);
     b->p10    = pct_lin(s, n, 0.10);
     b->q1     = pct_lin(s, n, 0.25);
     b->median = pct_lin(s, n, 0.50);
     b->q3     = pct_lin(s, n, 0.75);
     b->p90    = pct_lin(s, n, 0.90);
+    b->p99    = pct_lin(s, n, 0.99);
     b->iqr    = b->q3 - b->q1;
     return 0;
 }
@@ -270,13 +366,16 @@ static int box_save(const char *path, const box_stats_t *b,
     fprintf(f, "wall_s=%.2f\n", wall_s);
     fprintf(f, "mean=%.6f\n", b->mean);
     fprintf(f, "min=%.6f\n", b->vmin);
+    fprintf(f, "p1=%.6f\n", b->p1);
     fprintf(f, "p10=%.6f\n", b->p10);
     fprintf(f, "q1=%.6f\n", b->q1);
     fprintf(f, "median=%.6f\n", b->median);
     fprintf(f, "q3=%.6f\n", b->q3);
     fprintf(f, "p90=%.6f\n", b->p90);
+    fprintf(f, "p99=%.6f\n", b->p99);
     fprintf(f, "max=%.6f\n", b->vmax);
     fprintf(f, "iqr=%.6f\n", b->iqr);
+    depth_hist_save(f);
     fprintf(f, "total_time_s=%.2f\n", wall_s);
     fprintf(f, "total_images=%zu\n", ok_imgs);
     fprintf(f, "throughput_imgs_per_s=%.3f\n",
@@ -344,6 +443,13 @@ int main(int argc, char *argv[])
     printf("[bench] 数据集: %s (%zu 个 cmp), 每图 %d 次, 预热 %d 遍, 输出: %s\n",
            input, g_nents, reps, warm, out);
 
+    /* 链层统计: 计时前逐 cmp 静态回溯 base_path 链求层数并累计直方图 */
+    for (size_t i = 0; i < g_nents; i++) {
+        g_ents[i].depth = chain_depth_of(g_ents[i].abs);
+        depth_hist_add(g_ents[i].depth);
+    }
+    depth_hist_print();
+
     if (warm > 0) {
         for (int w = 0; w < warm; w++)
             warm_tree(input);
@@ -359,7 +465,7 @@ int main(int argc, char *argv[])
             free(g_ents);
             return 1;
         }
-        fprintf(csvf, "cmp,rep,ms\n");
+        fprintf(csvf, "cmp,depth,rep,ms\n");
     }
 
     double *samples = malloc(g_nents * (size_t)reps * sizeof(double));
@@ -392,7 +498,8 @@ int main(int argc, char *argv[])
             }
             samples[ns++] = b - a;
             if (csvf)
-                fprintf(csvf, "%s,%d,%.3f\n", g_ents[i].rel, r, b - a);
+                fprintf(csvf, "%s,%d,%d,%.3f\n", g_ents[i].rel, g_ents[i].depth,
+                        r, b - a);
         }
     }
     double wall_s = (now_ms() - t0) / 1e3;
