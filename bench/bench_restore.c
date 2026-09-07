@@ -12,7 +12,10 @@
  * 统计: 输出绘制箱线图所需的全部数据 (分位数线性插值,
  *       与 numpy.percentile/R 默认一致; 全部指标按所有样本计算,
  *       不做离群点检测与剔除):
- *         最小值 / Q1(25%) / 中位数 / Q3(75%) / 最大值 / 平均值 / IQR
+ *         最小值 / P10(10%) / Q1(25%) / 中位数 / Q3(75%) / P90(90%) /
+ *         最大值 / 平均值 / IQR
+ *       summary 另含总耗时 (wall_s)、成功恢复图片数与总吞吐
+ *       (throughput_imgs_per_s = 成功恢复图片数 / 总耗时)
  *
  * 用法:
  *   bin/bench_restore -d <cmp数据集目录|单个.cmp> -o <输出目录> \
@@ -180,7 +183,9 @@ typedef struct {
     size_t  count;                       /* 样本数 */
     double  mean;                        /* 平均值 */
     double  vmin, vmax;                  /* 全体样本最小/最大 */
+    double  p10;                         /* 10% 分位 */
     double  q1, median, q3;              /* 25%/50%/75% 分位 */
+    double  p90;                         /* 90% 分位 */
     double  iqr;                         /* Q3 - Q1 */
     double *sorted;                      /* 内部排序副本 (打印后统一释放) */
 } box_stats_t;
@@ -230,9 +235,11 @@ static int box_compute(const double *v, size_t n, box_stats_t *b)
     b->vmin = s[0];
     b->vmax = s[n - 1];
 
+    b->p10    = pct_lin(s, n, 0.10);
     b->q1     = pct_lin(s, n, 0.25);
     b->median = pct_lin(s, n, 0.50);
     b->q3     = pct_lin(s, n, 0.75);
+    b->p90    = pct_lin(s, n, 0.90);
     b->iqr    = b->q3 - b->q1;
     return 0;
 }
@@ -248,9 +255,9 @@ static void box_print(const box_stats_t *b, int fail, double wall_s)
            b->iqr);
 }
 
-/* summary 文件: key=value, 离群点逐行 outlier= */
+/* summary 文件: key=value; 时延分位 + 总耗时/总吞吐统计 */
 static int box_save(const char *path, const box_stats_t *b,
-                    int fail, double wall_s)
+                    int fail, size_t ok_imgs, double wall_s)
 {
     FILE *f = fopen(path, "w");
     if (!f) {
@@ -263,11 +270,17 @@ static int box_save(const char *path, const box_stats_t *b,
     fprintf(f, "wall_s=%.2f\n", wall_s);
     fprintf(f, "mean=%.6f\n", b->mean);
     fprintf(f, "min=%.6f\n", b->vmin);
+    fprintf(f, "p10=%.6f\n", b->p10);
     fprintf(f, "q1=%.6f\n", b->q1);
     fprintf(f, "median=%.6f\n", b->median);
     fprintf(f, "q3=%.6f\n", b->q3);
+    fprintf(f, "p90=%.6f\n", b->p90);
     fprintf(f, "max=%.6f\n", b->vmax);
     fprintf(f, "iqr=%.6f\n", b->iqr);
+    fprintf(f, "total_time_s=%.2f\n", wall_s);
+    fprintf(f, "total_images=%zu\n", ok_imgs);
+    fprintf(f, "throughput_imgs_per_s=%.3f\n",
+            wall_s > 0.0 ? (double)ok_imgs / wall_s : 0.0);
     fclose(f);
     return 0;
 }
@@ -396,7 +409,7 @@ int main(int argc, char *argv[])
         free(g_ents);
         return 1;
     }
-    if (sum && box_save(sum, &box, fail, wall_s) == 0)
+    if (sum && box_save(sum, &box, fail, ns, wall_s) == 0)
         printf("[bench] 箱线图统计: %s\n", sum);
     box_print(&box, fail, wall_s);
 

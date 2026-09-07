@@ -18,10 +18,15 @@
 #
 # 箱线图数据: 打分方法 (psnr/ssim/alex/vgg/squeeze) 额外输出
 #   失真样本数及失真值明细 (按固定阈值划分, 非离群点算法: psnr<20 dB; ssim<0.8; lpips>0.3)
-#   及非失真样本的 最大值/最小值/25%分位/中位值/75%分位/平均值
+#   及非失真样本的 最大值/最小值/10%分位/25%分位/中位值/75%分位/90%分位/平均值
+#   psnr 统计封顶: 大于 100 dB 的值按 100 dB 计入 (与完全相同样本的返回值一致)
+# 脚本末尾额外输出本次运行的总耗时 (墙钟时间)
 #
 
 set -euo pipefail
+
+# 总运行时间计时起点 (纳秒)
+RUN_START_NS="$(date +%s%N 2>/dev/null || echo 0)"
 
 # 脚本位于 exp_scripts/, 项目根目录为其上一级
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,8 +53,9 @@ usage() {
     echo ""
     echo "箱线图数据 (psnr/ssim/alex/vgg/squeeze 自动输出):"
     echo "  失真样本: psnr<20 dB; ssim<0.8; lpips>0.3 (固定阈值, 非离群点算法)"
+    echo "  psnr 统计封顶: >100 dB 的值按 100 dB 计入"
     echo "  失真值明细: 输出全部失真样本分值 (升序, 供作图标记)"
-    echo "  非失真样本: 最大值/最小值/25%分位/中位值/75%分位/平均值"
+    echo "  非失真样本: 最大值/最小值/10%分位/25%分位/中位值/75%分位/90%分位/平均值"
     echo ""
     echo "示例:"
     echo "  $0 -i test/restore/exp1 -o test/input -m psnr"
@@ -221,8 +227,9 @@ esac
 # ---- 箱线图数据统计 ----
 # 失真区域按固定阈值划分 (非离群点算法):
 #   psnr < 20 dB / ssim < 0.8 / lpips > 0.3 记为失真值, 不参与箱线图统计
+PSNR_CAP=""
 case "${METHOD}" in
-    psnr)             DISTORT_MODE="lt"; DISTORT_THR="20";  DISTORT_UNIT=" dB" ;;
+    psnr)             DISTORT_MODE="lt"; DISTORT_THR="20";  DISTORT_UNIT=" dB"; PSNR_CAP="100 dB" ;;
     ssim)             DISTORT_MODE="lt"; DISTORT_THR="0.8"; DISTORT_UNIT="" ;;
     alex|vgg|squeeze) DISTORT_MODE="gt"; DISTORT_THR="0.3"; DISTORT_UNIT="" ;;
     *)                DISTORT_MODE="" ;;
@@ -230,12 +237,20 @@ esac
 
 if [ -n "${DISTORT_MODE}" ]; then
     # 从逐文件行 "  <file>  <method> = <value>[ unit]" 提取分值并升序排序
-    LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_OUT}" \
-        | LC_ALL=C sort -g > "${TMP_SORTED}"
+    # psnr: > 100 dB 的值封顶为 100 (与完全相同样本 mse=0 时返回 100 一致)
+    if [ "${METHOD}" = "psnr" ]; then
+        LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_OUT}" \
+            | awk '{ v = $1 + 0; if (v > 100) v = 100; printf "%.17g\n", v }' \
+            | LC_ALL=C sort -g > "${TMP_SORTED}"
+    else
+        LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_OUT}" \
+            | LC_ALL=C sort -g > "${TMP_SORTED}"
+    fi
 
     if [ -s "${TMP_SORTED}" ]; then
         awk -v method="${METHOD}" -v mode="${DISTORT_MODE}" \
-            -v thr="${DISTORT_THR}" -v unit="${DISTORT_UNIT}" '
+            -v thr="${DISTORT_THR}" -v unit="${DISTORT_UNIT}" \
+            -v cap="${PSNR_CAP}" '
         function pct(p,    idx, lo, frac) {   # 线性插值分位数 (同 numpy 默认)
             if (nd <= 1) return a[1]
             idx  = (nd - 1) * p
@@ -258,6 +273,8 @@ if [ -n "${DISTORT_MODE}" ]; then
             print "============================================================"
             print "  箱线图数据 (失真区域按固定阈值划分, 非离群点算法)"
             print "============================================================"
+            if (cap != "")
+                printf "  注: %s > %s 的样本按 %s 计入统计\n", method, cap, cap
             if (mode == "lt")
                 printf "  失真值 (%s < %s%s) : %d 张\n", method, thr, unit, bad
             else
@@ -274,9 +291,11 @@ if [ -n "${DISTORT_MODE}" ]; then
                 printf "  非失真统计:\n"
                 printf "    最大值    : %.4f%s\n", a[nd], unit
                 printf "    最小值    : %.4f%s\n", a[1], unit
+                printf "    10%%分位   : %.4f%s\n", pct(0.10), unit
                 printf "    25%%分位   : %.4f%s\n", pct(0.25), unit
                 printf "    中位值    : %.4f%s\n", pct(0.50), unit
                 printf "    75%%分位   : %.4f%s\n", pct(0.75), unit
+                printf "    90%%分位   : %.4f%s\n", pct(0.90), unit
                 printf "    平均值    : %.4f%s\n", sum / nd, unit
             } else {
                 print "  无非失真样本, 无法计算箱线图统计"
@@ -284,5 +303,21 @@ if [ -n "${DISTORT_MODE}" ]; then
         }' "${TMP_SORTED}"
     fi
 fi
+
+# ---- 总运行时间 ----
+_run_end_ns="$(date +%s%N 2>/dev/null || echo 0)"
+echo ""
+awk -v s="${RUN_START_NS}" -v e="${_run_end_ns}" '
+BEGIN {
+    if (s <= 0 || e <= 0 || e < s) {
+        print "  总运行时间  : N/A (date 不支持纳秒)"
+        exit
+    }
+    d = (e - s) / 1e9
+    if (d < 60)
+        printf "  总运行时间  : %.2f 秒\n", d
+    else
+        printf "  总运行时间  : %d 分 %.1f 秒\n", int(d / 60), d % 60
+}'
 
 echo ""
