@@ -1362,5 +1362,54 @@
    "src/restore/restore_signed_quant.c"
   ],
   "file": "src/restore/restore_signed_quant.c"
+ },
+ {
+  "directory": "/home/dc/atc26",
+  "arguments": [
+   "gcc",
+   "-Wall",
+   "-Wextra",
+   "-std=c11",
+   "-O3",
+   "-D_DEFAULT_SOURCE",
+   "-Iinclude",
+   "-Ilibjpeg-turbo-1.5.2/install-simd/include",
+   "-I/usr/include/glib-2.0",
+   "-I/usr/lib64/glib-2.0/include",
+   "-DPROJECT_ROOT_DIR=\"/home/dc/atc26\"",
+   "-c",
+   "-Ipxdedup",
+   "-I/usr/include/glib-2.0",
+   "-I/usr/lib64/glib-2.0/include",
+   "-o",
+   "obj/bench_restore_pxdedup.o",
+   "bench/bench_restore_pxdedup.c"
+  ],
+  "file": "bench/bench_restore_pxdedup.c"
+ },
+ {
+  "directory": "/home/dc/atc26",
+  "arguments": [
+   "gcc",
+   "-Wall",
+   "-Wextra",
+   "-std=c11",
+   "-O3",
+   "-D_DEFAULT_SOURCE",
+   "-Iinclude",
+   "-Ilibjpeg-turbo-1.5.2/install-simd/include",
+   "-I/usr/include/glib-2.0",
+   "-I/usr/lib64/glib-2.0/include",
+   "-DPROJECT_ROOT_DIR=\"/home/dc/atc26\"",
+   "-c",
+   "-Irecompress",
+   "-Ilibjxl-0.7.2/install/include",
+   "-I/usr/include/glib-2.0",
+   "-I/usr/lib64/glib-2.0/include",
+   "-o",
+   "obj/bench_restore_recompress.o",
+   "bench/bench_restore_recompress.c"
+  ],
+  "file": "bench/bench_restore_recompress.c"
  }
 ]

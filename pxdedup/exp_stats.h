@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PXDEDUP_PIPE_COUNT  6   /* read/decode/fp/dedup/compress/write */
+#define PXDEDUP_PIPE_COUNT  7   /* read/dct_decode/pixel_decode/fp/dedup/compress/write */
 
 /* 单个 pipe 阶段的计时统计 */
 typedef struct {

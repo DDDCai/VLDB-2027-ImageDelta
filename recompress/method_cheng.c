@@ -168,7 +168,7 @@ void method_cheng_fini(void)
         g_cheng_pid = 0;
     }
 
-    pthread_mutex_destroy(&g_cheng_mutex);
+    /* 静态初始化的 mutex 无需 destroy; 若 fini 后再次 init, destroy 会导致后续 lock 为 UB */
     printf("[cheng] Python 子进程已终止\n");
 }
 

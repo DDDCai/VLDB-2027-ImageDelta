@@ -51,7 +51,7 @@ void pxd_stats_init(const char *input_dir, const char *output_dir,
     snprintf(g_pxd_stats.program_path, sizeof(g_pxd_stats.program_path), "%s", program_path);
 
     static const char *pipe_names[PXDEDUP_PIPE_COUNT] = {
-        "read", "decode", "fp", "dedup", "compress", "write"
+        "read", "dct_decode", "pixel_decode", "fp", "dedup", "compress", "write"
     };
     for (int i = 0; i < PXDEDUP_PIPE_COUNT; i++)
         g_pxd_stats.pipe_timing[i].name = pipe_names[i];

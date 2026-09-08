@@ -145,7 +145,7 @@ void method_cheng_restore_fini(void)
     if (g_cheng_wr) { fclose(g_cheng_wr); g_cheng_wr = NULL; }
     if (g_cheng_rd) { fclose(g_cheng_rd); g_cheng_rd = NULL; }
     if (g_cheng_pid > 0) { waitpid(g_cheng_pid, NULL, 0); g_cheng_pid = 0; }
-    pthread_mutex_destroy(&g_cheng_mutex);
+    /* 静态初始化的 mutex 无需 destroy; 若 fini 后再次 init, destroy 会导致后续 lock 为 UB */
     printf("[cheng_restore] Python 子进程已终止\n");
 }
 

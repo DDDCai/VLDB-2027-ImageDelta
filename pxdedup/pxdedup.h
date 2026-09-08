@@ -63,6 +63,16 @@ typedef struct {
     int      ncomp;         /* 实际分量数: 1=灰度, 3=YCbCr */
 } image_t;
 
+/* DCT 系数 (量化后, 三分量独立块网格) */
+typedef struct dct_coeff_s {
+    int16_t *coeffs[3];     /* [comp][block_row*blocks_per_row + block_col][64] */
+    int      blocks_w[3];
+    int      blocks_h[3];
+} dct_coeff_t;
+
+dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3]);
+void         dct_coeff_destroy(dct_coeff_t *dct);
+
 /* 指纹索引条目: 仅存路由信息 (不存像素数据) */
 typedef struct {
     fp_t    fp;
@@ -84,7 +94,8 @@ typedef struct pipe_item_s {
     size_t   raw_size;
     size_t   orig_size;
 
-    /* pipe_decode 产出 */
+    /* pipe_decode 产出 (拆分: dct_decode → pixel_decode 两阶段) */
+    dct_coeff_t *dct;    /* dct_decode 产出, pixel_decode 消费后释放 */
     image_t *image;
     uint8_t *jpeg_head;
     size_t   jpeg_head_len;
@@ -147,7 +158,8 @@ void pipe_read_cleanup(void);
 
 /* pipe_decode.c */
 int  pipe_decode_init(void);
-int  pipe_decode_process(pipe_item_t *item);
+int  pipe_decode_dct_process(pipe_item_t *item);
+int  pipe_decode_pixel_process(pipe_item_t *item);
 void pipe_decode_cleanup(void);
 
 /* pipe_fp.c */
@@ -182,6 +194,12 @@ int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const 
                                      const uint8_t *jpeg_head, size_t jpeg_head_len,
                                      int quality, int include_head,
                                      uint8_t **out_data, size_t *out_len);
+/* DCT 域解码 (decode 拆分: dct_decode/pixel_decode 两阶段) */
+struct jpeg_decompress_struct;   /* 前向声明: 本头文件不包含 jpeglib.h */
+int  jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out);
+int  jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                        const dct_coeff_t *dct,
+                                        image_t **image_out);
 
 /* fp_index.c */
 void fp_index_init(void);

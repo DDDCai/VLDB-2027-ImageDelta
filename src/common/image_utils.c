@@ -313,10 +313,28 @@ int jpeg_get_num_components(const uint8_t *head, size_t head_len)
 }
 
 /**
+ * jpeg_q_table_undefined - 量化表是否未定义 (全零)
+ *
+ * jpeg_extract_quant_tables 对提取缓冲 memset 0, 文件未定义的表槽位
+ * 保持全零; 合法量化表不可能全零 (至少 DC 频率值 ≥ 1), 全零即"未定义"。
+ * 直接 memcpy 未定义表会给 requant 留下除零 (SIGFPE) 隐患。
+ */
+static int jpeg_q_table_undefined(const uint16_t q[64])
+{
+    for (int i = 0; i < 64; i++) {
+        if (q[i] != 0) return 0;
+    }
+    return 1;
+}
+
+/**
  * jpeg_get_component_quant_table - 获取指定分量的量化表
  *
  * 先调用 jpeg_extract_quant_tables 提取所有表,
  * 再解析 SOF 段找到该分量的表 ID, 复制对应表到 q_table_out。
+ * SOF 识别 0xC0/0xC1/0xC2 (baseline / 扩展顺序 / progressive)。
+ * 分量 Tq 指向未定义表 (或 SOF 解析失败) 时回退第一张已定义表;
+ * 全部未定义返回 -1 (调用方降级, 不产生全零量化表)。
  */
 int jpeg_get_component_quant_table(const uint8_t *head, size_t head_len,
                                     int comp_idx, uint16_t q_table_out[64])
@@ -343,7 +361,7 @@ int jpeg_get_component_quant_table(const uint8_t *head, size_t head_len,
         uint16_t seg_len = ((uint16_t)head[pos + 2] << 8) | head[pos + 3];
         if (seg_len < 2 || pos + 2 + seg_len > head_len) return -1;
 
-        if (marker == 0xC0) {
+        if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
             /* SOF 段 */
             size_t data_pos = pos + 4;  /* 跳过 marker + length */
             if (data_pos + 6 > pos + 2 + seg_len) return -1;
@@ -364,9 +382,21 @@ int jpeg_get_component_quant_table(const uint8_t *head, size_t head_len,
     }
 
     int tq_id = table_ids[comp_idx];
-    if (tq_id < 0 || tq_id > 3) {
-        /* 回退: 假设 Y 用表 0, Cb/Cr 用表 1 */
-        tq_id = (comp_idx == 0) ? 0 : 1;
+    if (tq_id < 0 || tq_id > 3 || jpeg_q_table_undefined(q_tables[tq_id])) {
+        /* 回退: 分量 Tq 未采集到 (SOF 非 C0~C2 / 段解析失败) 或其指向的
+         * 表未在 DQT 定义 (extract 缓冲为全零)。取第一张已定义表——单表
+         * 图 (Y/色度共用 Tq=0) 的色度槽位即落到此路径, 共用该表语义正确;
+         * 不回退而直接 memcpy 全零表 → requant 对 cur_Q[i] 除零 SIGFPE
+         * (真实数据集 tb 已触发: Cb 表路径, diff_adaptive.c:97)。
+         * 全部未定义 (无有效 DQT) 返回 -1, 调用方按提取失败降级。 */
+        tq_id = -1;
+        for (int t = 0; t < 4; t++) {
+            if (!jpeg_q_table_undefined(q_tables[t])) {
+                tq_id = t;
+                break;
+            }
+        }
+        if (tq_id < 0) return -1;
     }
     memcpy(q_table_out, q_tables[tq_id], 64 * sizeof(uint16_t));
     return 0;

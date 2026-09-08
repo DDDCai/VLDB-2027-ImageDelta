@@ -65,12 +65,13 @@ static int imdedup_encode_unique_dct(pipe_item_t *item,
     jpeg_copy_critical_parameters(&dcinfo, &cinfo);
     cinfo.progressive_mode = FALSE;
 
-    for (int i = 0; i < 4; i++) {
-        if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i])
-            memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-        if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i])
-            memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-    }
+    /* 关键: optimize_coding=TRUE, 哈夫曼表按 unique 数据的符号频率重新生成.
+     * 不能复用原 JPEG head 的表: 非 unique 块清零改变 DC 差分链, 符号集
+     * 随之变化, head 的窄优化表可能缺符号, libjpeg 对缺码符号静默丢码字
+     * (ehufsi=0 发 0 位), 熵流错位 → 恢复端解码 unique_jpeg 报大量
+     * "Corrupt JPEG data" 且系数损坏 (与 compass 方法当年修复的问题一致).
+     * 新表随 DHT 写入 unique_jpeg (自包含), 恢复端直接解码, 无需额外保存. */
+    cinfo.optimize_coding = TRUE;
     cinfo.restart_interval = dcinfo.restart_interval;
 
     /* 写入 DCT 系数: 只保留 unique_bitmap 中标记的块, 其余填零 */

@@ -18,3 +18,9 @@ iqa_results/
 restore_results/
 plot/
 describe_results/
+restore_batch/
+imagepulsev2/
+seed-data-edit/
+tb/
+mix/
+repro_fpe/

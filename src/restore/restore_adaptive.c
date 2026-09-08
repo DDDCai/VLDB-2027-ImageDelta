@@ -64,6 +64,12 @@ static void compute_base_uni_plane_aligned(const int16_t *base_coeffs,
 
             for (int i = 0; i < 64; i++) {
                 int32_t raw = (int32_t)base_block[i] * base_Q[i];
+                /* 防御: cur_Q[i]==0 (异常 head 的未定义量化表漏网) 不可整除,
+                 * 直接用反量化值 (量化损失已无法重建, 避免除零 SIGFPE) */
+                if (cur_Q[i] == 0) {
+                    out_block[i] = (int16_t)raw;
+                    continue;
+                }
                 if (raw >= 0)
                     out_block[i] = (int16_t)((raw + (int32_t)cur_Q[i] / 2) / cur_Q[i]);
                 else

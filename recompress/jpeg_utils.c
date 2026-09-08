@@ -200,6 +200,52 @@ int jpeg_decode_to_rgb(const uint8_t *data, size_t data_len,
 }
 
 /* ============================================================
+ *  JPEG 头部提取 (SOI ~ SOS 标记数据结束, 含 SOS 标记本身)
+ *  (从 pxdedup/jpeg_utils.c 引入: decode 拆分后 pixel 阶段
+ *   需用头部重建 cinfo 做像素重建)
+ * ============================================================ */
+
+int jpeg_extract_head(const uint8_t *data, size_t data_len,
+                      uint8_t **head_out, size_t *head_len_out)
+{
+    if (!data || data_len < 4 || !head_out || !head_len_out)
+        return -1;
+
+    if (data[0] != 0xFF || data[1] != 0xD8)
+        return -1;
+
+    size_t pos = 2;
+    while (pos + 1 < data_len) {
+        if (data[pos] != 0xFF) { pos++; continue; }
+
+        uint8_t marker = data[pos + 1];
+        if (marker == 0xFF) { pos++; continue; }
+        if (marker >= 0xD0 && marker <= 0xD7) { pos += 2; continue; }
+
+        if (marker == 0xDA) {
+            if (pos + 3 >= data_len) return -1;
+            uint16_t seg_len = ((uint16_t)data[pos + 2] << 8) | data[pos + 3];
+            size_t head_end = pos + 2 + seg_len;
+            if (head_end > data_len) return -1;
+
+            *head_out = g_malloc(head_end);
+            if (!*head_out) return -1;
+            memcpy(*head_out, data, head_end);
+            *head_len_out = head_end;
+            return 0;
+        }
+
+        /* 其他标记: 读取长度并跳过 */
+        if (pos + 3 >= data_len) return -1;
+        uint16_t seg_len = ((uint16_t)data[pos + 2] << 8) | data[pos + 3];
+        if (seg_len < 2) return -1;
+        pos += 2 + seg_len;
+    }
+
+    return -1;  /* 未找到 SOS */
+}
+
+/* ============================================================
  *  JPEG 质量系数 Q 估计
  * ============================================================ */
 
@@ -760,4 +806,441 @@ encode_fail:
     }
     free(outbuf);
     return -1;
+}
+
+/* ============================================================
+ *  从 DCT 系数重建 RGB 像素 (像素解码阶段用, cheng/mlic 方法)
+ *
+ *  decode 拆分后 cheng/mlic 不再走 jpeg_decode_to_rgb (全量熵解码),
+ *  而是由上游 dct_decode 阶段熵解码出 DCT 系数, 本实现从系数出发
+ *  复刻 libjpeg-turbo 1.5.2 的像素重建全链路:
+ *    逆量化+IDCT (jddctmgr/jidctint) → 上采样 (jdsample, fancy) →
+ *    YCbCr→RGB / 灰度→RGB (jdcolor),
+ *  结果与 jpeg_decode_to_rgb (out_color_space=RGB,
+ *  do_fancy_upsampling=TRUE) 位级一致。
+ * ============================================================ */
+
+/* jinit_inverse_dct 是 libjpeg 导出的符号, jpeglib.h 未声明, 这里补声明 */
+void jinit_inverse_dct(struct jpeg_decompress_struct *cinfo);
+
+typedef void (*libjpeg_inverse_DCT_method_ptr)(struct jpeg_decompress_struct *cinfo,
+                                               jpeg_component_info *compptr,
+                                               JCOEFPTR coef_block,
+                                               JSAMPARRAY output_buf,
+                                               JDIMENSION output_col);
+
+/* 复刻 libjpeg-turbo 1.5.2 jpegint.h 中 struct jpeg_inverse_dct 的布局 */
+struct jpeg_inverse_dct_replica {
+    void (*start_pass)(struct jpeg_decompress_struct *cinfo);
+    libjpeg_inverse_DCT_method_ptr inverse_DCT[MAX_COMPONENTS];
+};
+
+/**
+ * jpeg_init_range_limit - 初始化 sample_range_limit 表 (IDCT 输出范围限制用)
+ * 对应 libjpeg jdmaster.c prepare_range_limit_table() 的逻辑。
+ */
+static void jpeg_init_range_limit(struct jpeg_decompress_struct *cinfo)
+{
+    JSAMPLE *table;
+    int i;
+
+    if (cinfo->sample_range_limit != NULL)
+        return;
+
+    table = (JSAMPLE *)(*cinfo->mem->alloc_small)(
+        (j_common_ptr)cinfo, JPOOL_IMAGE,
+        (5 * (MAXJSAMPLE + 1) + CENTERJSAMPLE) * sizeof(JSAMPLE));
+    table += (MAXJSAMPLE + 1);      /* 允许负数下标 */
+    cinfo->sample_range_limit = table;
+
+    /* 简单表: x < 0 -> 0 */
+    memset(table - (MAXJSAMPLE + 1), 0, (MAXJSAMPLE + 1) * sizeof(JSAMPLE));
+    /* 简单表: 0 <= x <= MAXJSAMPLE -> x */
+    for (i = 0; i <= MAXJSAMPLE; i++)
+        table[i] = (JSAMPLE)i;
+    table += CENTERJSAMPLE;         /* 指向 IDCT 后表起始 */
+    /* IDCT 后表前半: CENTERJSAMPLE..2*(MAXJSAMPLE+1) -> MAXJSAMPLE */
+    for (i = CENTERJSAMPLE; i < 2 * (MAXJSAMPLE + 1); i++)
+        table[i] = MAXJSAMPLE;
+    /* IDCT 后表后半: 前半段 -> 0 */
+    memset(table + (2 * (MAXJSAMPLE + 1)), 0,
+           (2 * (MAXJSAMPLE + 1) - CENTERJSAMPLE) * sizeof(JSAMPLE));
+    /* 后半段: 负值映射回 [0, CENTERJSAMPLE] */
+    memcpy(table + (4 * (MAXJSAMPLE + 1) - CENTERJSAMPLE),
+           cinfo->sample_range_limit, CENTERJSAMPLE * sizeof(JSAMPLE));
+}
+
+/* ============================================================
+ *  上采样 (复刻 jdsample.c 1.5.2, do_fancy_upsampling=TRUE 语义)
+ * ============================================================ */
+
+typedef enum {
+    UP_FULLSIZE,      /* 分量已满分辨率, 直接引用输入行 */
+    UP_H2V1_FANCY,    /* 2h1v 三角滤波 */
+    UP_H2V1_BOX,      /* 2h1v 盒滤波 (downsampled_width <= 2) */
+    UP_H1V2_FANCY,    /* 1h2v 三角滤波 (4:4:0) */
+    UP_H2V2_FANCY,    /* 2h2v 三角滤波 */
+    UP_H2V2_BOX,      /* 2h2v 盒滤波 (downsampled_width <= 2) */
+    UP_INT            /* 整数倍最近邻复制 (jdsample int_upsample) */
+} up_method_t;
+
+typedef struct {
+    up_method_t  method;
+    int          h_expand, v_expand;   /* UP_INT 用 */
+    const uint8_t *plane;              /* 分量平面 (dh 行, 每行 stride 字节) */
+    int          stride;
+    int          dw, dh;               /* downsampled 尺寸 */
+} up_comp_t;
+
+/* 生成 up 输出的第 out_y 行 (全分辨率, out_w 字节), 写入 scratch 或直接返回平面行 */
+static void upsample_row(const up_comp_t *up, int out_y, int out_w,
+                         int *colsum_scratch, uint8_t *scratch, uint8_t **row_out)
+{
+    const uint8_t *in_row;
+
+    switch (up->method) {
+    case UP_FULLSIZE:
+        *row_out = (uint8_t *)(up->plane + (size_t)out_y * up->stride);
+        return;
+
+    case UP_H2V1_BOX: {
+        /* 盒滤波: 2 倍水平最近邻复制, 垂直 1:1 (h2v1_upsample) */
+        in_row = up->plane + (size_t)out_y * up->stride;
+        for (int x = 0; x < out_w; x++)
+            scratch[x] = in_row[x >> 1];
+        break;
+    }
+
+    case UP_H2V2_BOX: {
+        /* 盒滤波: 2 倍水平最近邻复制, 垂直两行同源 (h2v2_upsample) */
+        in_row = up->plane + (size_t)(out_y >> 1) * up->stride;
+        for (int x = 0; x < out_w; x++)
+            scratch[x] = in_row[x >> 1];
+        break;
+    }
+
+    case UP_INT: {
+        in_row = up->plane + (size_t)(out_y / up->v_expand) * up->stride;
+        for (int x = 0; x < out_w; x++)
+            scratch[x] = in_row[x / up->h_expand];
+        break;
+    }
+
+    case UP_H1V2_FANCY: {
+        /* 垂直三角滤波: thiscolsum = 3*cur + adj, 输出 = (sum + 1) >> 2
+         * (jdsample.c h1v2_fancy_upsample; 边缘行由上下文机制镜像) */
+        int r = out_y >> 1;
+        const uint8_t *in0 = up->plane + (size_t)r * up->stride;
+        const uint8_t *in1 = (out_y & 1) ? in0 + (r + 1 < up->dh ?  up->stride : 0)
+                                         : in0 - (r > 0           ?  up->stride : 0);
+        for (int x = 0; x < out_w; x++)
+            scratch[x] = (uint8_t)((in0[x] * 3 + in1[x] + 1) >> 2);
+        break;
+    }
+
+    case UP_H2V1_FANCY: {
+        /* 水平三角滤波 (jdsample.c h2v1_fancy_upsample): 偶数输出
+         * 3/4 自身 + 1/4 左邻, 奇数输出 3/4 自身 + 1/4 右邻, 有序
+         * dither 舍入 (+1/+2); 边缘复刻 libjpeg 特例 (自复制精确等价) */
+        in_row = up->plane + (size_t)(out_y) * up->stride;
+        for (int j = 0; j < up->dw; j++) {
+            int left  = (j > 0)              ? in_row[j - 1] : in_row[j];
+            int right = (j + 1 < up->dw)     ? in_row[j + 1] : in_row[j];
+            int o = j << 1;
+            if (o     < out_w) scratch[o]     = (uint8_t)((in_row[j] * 3 + left  + 1) >> 2);
+            if (o + 1 < out_w) scratch[o + 1] = (uint8_t)((in_row[j] * 3 + right + 2) >> 2);
+        }
+        break;
+    }
+
+    case UP_H2V2_FANCY: {
+        /* 水平+垂直三角滤波 (jdsample.c h2v2_fancy_upsample): colsum =
+         * 3*cur + adj (adj 为上/下相邻输入行, 边缘镜像); 偶数输出
+         * 3/4 自身 + 1/4 左邻 (+8 舍入), 奇数输出 3/4 自身 + 1/4 右邻
+         * (+7 舍入); 边缘复刻 libjpeg 特例 (4*colsum 等价于邻项=自身) */
+        int r = out_y >> 1;
+        const uint8_t *in0 = up->plane + (size_t)r * up->stride;
+        const uint8_t *in1 = (out_y & 1) ? in0 + (r + 1 < up->dh ?  up->stride : 0)
+                                         : in0 - (r > 0           ?  up->stride : 0);
+        for (int j = 0; j < up->dw; j++)
+            colsum_scratch[j] = in0[j] * 3 + in1[j];
+        for (int j = 0; j < up->dw; j++) {
+            int prev = (j > 0)           ? colsum_scratch[j - 1] : colsum_scratch[j];
+            int next = (j + 1 < up->dw)  ? colsum_scratch[j + 1] : colsum_scratch[j];
+            int o = j << 1;
+            if (o     < out_w) scratch[o]     = (uint8_t)((colsum_scratch[j] * 3 + prev + 8) >> 4);
+            if (o + 1 < out_w) scratch[o + 1] = (uint8_t)((colsum_scratch[j] * 3 + next + 7) >> 4);
+        }
+        break;
+    }
+
+    default:
+        memset(scratch, 0, (size_t)out_w);
+        break;
+    }
+
+    *row_out = scratch;
+}
+
+/* ============================================================
+ *  颜色转换 (复刻 jdcolor.c 1.5.2)
+ * ============================================================ */
+
+#define RC_SCALEBITS 16
+#define RC_ONE_HALF  ((int32_t)1 << (RC_SCALEBITS - 1))
+#define RC_FIX(x)    ((int32_t)((x) * 65536 + 0.5))
+
+typedef struct {
+    int32_t crr_tab[256];   /* Cr => R */
+    int32_t cbb_tab[256];   /* Cb => B */
+    int32_t cbg_tab[256];   /* Cb => G (含 ONE_HALF 舍入) */
+    int32_t crg_tab[256];   /* Cr => G */
+} ycc_rgb_tables_t;
+
+static void build_ycc_rgb_tables(ycc_rgb_tables_t *t)
+{
+    for (int i = 0; i < 256; i++) {
+        int32_t x = (int32_t)(i - CENTERJSAMPLE);
+        /* Cr=>R 值为 1.40200 * x 的最近整数 */
+        t->crr_tab[i] = (int32_t)((RC_FIX(1.40200) * x + RC_ONE_HALF) >> RC_SCALEBITS);
+        /* Cb=>B 值为 1.77200 * x 的最近整数 */
+        t->cbb_tab[i] = (int32_t)((RC_FIX(1.77200) * x + RC_ONE_HALF) >> RC_SCALEBITS);
+        /* Cr=>G 为放大定标后的 -0.71414 * x */
+        t->crg_tab[i] = (-RC_FIX(0.71414)) * x;
+        /* Cb=>G 为放大定标后的 -0.34414 * x + ONE_HALF (G 求和后右移即含舍入) */
+        t->cbg_tab[i] = (-RC_FIX(0.34414)) * x + RC_ONE_HALF;
+    }
+}
+
+static inline uint8_t clamp255(int v)
+{
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+/* 一行 YCbCr(全分辨率三平面行) → RGB; range_limit 直接下标访问的
+ * 定义域 ([-256, 639]) 内 clamp 与 libjpeg 表查值逐位等价 */
+static void ycc_rgb_row(const uint8_t *y_row, const uint8_t *cb_row,
+                        const uint8_t *cr_row, const ycc_rgb_tables_t *t,
+                        uint8_t *rgb, int w)
+{
+    for (int x = 0; x < w; x++) {
+        int y  = y_row[x];
+        int cb = cb_row[x];
+        int cr = cr_row[x];
+        rgb[x * 3 + 0] = clamp255(y + t->crr_tab[cr]);
+        rgb[x * 3 + 1] = clamp255(y + ((t->cbg_tab[cb] + t->crg_tab[cr]) >> RC_SCALEBITS));
+        rgb[x * 3 + 2] = clamp255(y + t->cbb_tab[cb]);
+    }
+}
+
+/* 一行灰度 → RGB (jdcolor gray_rgb_convert: r=g=b=y) */
+static void gray_rgb_row(const uint8_t *y_row, uint8_t *rgb, int w)
+{
+    for (int x = 0; x < w; x++) {
+        rgb[x * 3 + 0] = y_row[x];
+        rgb[x * 3 + 1] = y_row[x];
+        rgb[x * 3 + 2] = y_row[x];
+    }
+}
+
+/**
+ * jpeg_decode_rgb_from_dct_coeffs - 从 dct_coeff_t 缓冲重建全分辨率 RGB
+ *
+ * 供 pixel_decode 阶段使用 (cheng/mlic 方法): DCT 系数由上游 dct_decode
+ * 阶段熵解码产出, 本函数用 jpeg_head 重建 cinfo 后逐块逆量化+IDCT,
+ * 再按 libjpeg (do_fancy_upsampling=TRUE, out_color_space=RGB) 的
+ * 上采样与颜色转换语义重建 RGB, 与 jpeg_decode_to_rgb 位级一致。
+ *
+ * @cinfo:        JPEG 解码器 (须已调用 jpeg_read_header)
+ * @dct:          DCT 系数 (熵解码产物)
+ * @rgb_out:      [输出] RGB (w*h*3 连续存储, 需 g_free 释放)
+ * @w_out/@h_out: [输出] 图像尺寸
+ * 返回:          0 成功, -1 失败
+ */
+int jpeg_decode_rgb_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                    const dct_coeff_t *dct,
+                                    uint8_t **rgb_out, int *w_out, int *h_out)
+{
+    if (!cinfo || !dct || !rgb_out || !w_out || !h_out)
+        return -1;
+
+    int ncomp = cinfo->num_components;
+    if (ncomp < 1 || ncomp > 3)
+        return -1;
+
+    /* 1. IDCT 输出范围限制表 + 手动 latch 量化表 (transcode 场景) */
+    jpeg_init_range_limit(cinfo);
+    for (int ci = 0; ci < ncomp; ci++) {
+        jpeg_component_info *compptr = &cinfo->comp_info[ci];
+        if (compptr->quant_table == NULL
+            && compptr->quant_tbl_no >= 0
+            && compptr->quant_tbl_no < NUM_QUANT_TBLS
+            && cinfo->quant_tbl_ptrs[compptr->quant_tbl_no] != NULL) {
+            JQUANT_TBL *qtbl = (JQUANT_TBL *)(*cinfo->mem->alloc_small)(
+                (j_common_ptr)cinfo, JPOOL_IMAGE, sizeof(JQUANT_TBL));
+            memcpy(qtbl, cinfo->quant_tbl_ptrs[compptr->quant_tbl_no],
+                   sizeof(JQUANT_TBL));
+            compptr->quant_table = qtbl;
+        }
+    }
+
+    /* 2. IDCT 引擎 */
+    if (cinfo->idct == NULL) {
+        jinit_inverse_dct(cinfo);
+        ((struct jpeg_inverse_dct_replica *)cinfo->idct)->start_pass(cinfo);
+    }
+
+    int width  = (int)cinfo->output_width;
+    int height = (int)cinfo->output_height;
+    if (width == 0)  width  = (int)cinfo->image_width;
+    if (height == 0) height = (int)cinfo->image_height;
+    if (width <= 0 || height <= 0)
+        return -1;
+
+    /* 3. 输出 RGB */
+    uint8_t *rgb = malloc((size_t)width * height * 3);
+    if (!rgb)
+        return -1;
+
+    /* 4. 逐分量: 选上采样方法 (复刻 jinit_upsampler 选择逻辑) 并 IDCT
+     *    全部分量块到分量平面 (行步长为块对齐, 仅有效区被写/读) */
+    const struct jpeg_inverse_dct_replica *idct =
+        (const struct jpeg_inverse_dct_replica *)cinfo->idct;
+
+    up_comp_t ups[3];
+    uint8_t *planes[3] = { NULL, NULL, NULL };
+
+    for (int c = 0; c < ncomp; c++) {
+        jpeg_component_info *compptr = &cinfo->comp_info[c];
+        int h_samp = compptr->h_samp_factor;
+        int v_samp = compptr->v_samp_factor;
+        int max_h  = cinfo->max_h_samp_factor;
+        int max_v  = cinfo->max_v_samp_factor;
+        int dw = (int)compptr->downsampled_width;
+        int dh = (int)compptr->downsampled_height;
+        int stride = (int)compptr->width_in_blocks * DCTSIZE;
+
+        ups[c].plane  = NULL;
+        ups[c].stride = stride;
+        ups[c].dw     = dw;
+        ups[c].dh     = dh;
+
+        /* 上采样方法选择 (1.5.2 jinit_upsampler; do_fancy 恒 TRUE) */
+        if (h_samp == max_h && v_samp == max_v) {
+            ups[c].method = UP_FULLSIZE;
+        } else if (h_samp * 2 == max_h && v_samp == max_v) {
+            ups[c].method = (dw > 2) ? UP_H2V1_FANCY : UP_H2V1_BOX;
+        } else if (h_samp == max_h && v_samp * 2 == max_v) {
+            ups[c].method = UP_H1V2_FANCY;
+        } else if (h_samp * 2 == max_h && v_samp * 2 == max_v) {
+            ups[c].method = (dw > 2) ? UP_H2V2_FANCY : UP_H2V2_BOX;
+        } else if (max_h % h_samp == 0 && max_v % v_samp == 0) {
+            ups[c].method   = UP_INT;
+            ups[c].h_expand = max_h / h_samp;
+            ups[c].v_expand = max_v / v_samp;
+        } else {
+            free(rgb);
+            return -1;  /* libjpeg 对不可处理的采样因子 ERREXIT */
+        }
+
+        /* 分量平面: dh 行 x 块对齐步长; 有效区 (dw x dh) 由 IDCT 逐块填充,
+         * 上采样只读有效区, 无需清零 */
+        planes[c] = malloc((size_t)stride * dh);
+        if (!planes[c]) {
+            for (int k = 0; k < c; k++) free(planes[k]);
+            free(rgb);
+            return -1;
+        }
+        ups[c].plane = planes[c];
+    }
+
+    {
+        JSAMPLE tmp_block[DCTSIZE][DCTSIZE];
+        JSAMPROW tmp_rows[DCTSIZE];
+        for (int i = 0; i < DCTSIZE; i++)
+            tmp_rows[i] = tmp_block[i];
+
+        for (int c = 0; c < ncomp; c++) {
+            jpeg_component_info *compptr = &cinfo->comp_info[c];
+            JDIMENSION blocks_per_row = compptr->width_in_blocks;
+            JDIMENSION blocks_per_col = compptr->height_in_blocks;
+            uint8_t *plane = planes[c];
+            int dw = ups[c].dw;
+            int dh = ups[c].dh;
+
+            for (JDIMENSION blk_row = 0; blk_row < blocks_per_col; blk_row++) {
+                for (JDIMENSION blk_col = 0; blk_col < blocks_per_row; blk_col++) {
+                    JCOEFPTR block = (JCOEFPTR)&dct->coeffs[c]
+                        [((size_t)blk_row * blocks_per_row + blk_col) * 64];
+                    idct->inverse_DCT[c](cinfo, compptr, block, tmp_rows, 0);
+
+                    int px = (int)blk_col * DCTSIZE;
+                    int py = (int)blk_row * DCTSIZE;
+                    int copy_w = DCTSIZE, copy_h = DCTSIZE;
+                    if (px + copy_w > dw) copy_w = dw - px;
+                    if (py + copy_h > dh) copy_h = dh - py;
+                    if (copy_w <= 0 || copy_h <= 0)
+                        continue;
+
+                    for (int r = 0; r < copy_h; r++) {
+                        memcpy(plane + (size_t)(py + r) * ups[c].stride + px,
+                               tmp_block[r], (size_t)copy_w);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 5. 逐输出行: 上采样 → 颜色转换 */
+    ycc_rgb_tables_t tables;
+    if (ncomp >= 2)
+        build_ycc_rgb_tables(&tables);
+
+    uint8_t *scratch[3] = { NULL, NULL, NULL };
+    int     *colsum     = NULL;
+    int max_dw = 0;
+    for (int c = 0; c < ncomp; c++) {
+        if (ups[c].method != UP_FULLSIZE) {
+            scratch[c] = malloc((size_t)width);
+            if (!scratch[c]) {
+                for (int k = 0; k < 3; k++) { free(scratch[k]); free(planes[k]); }
+                free(rgb);
+                return -1;
+            }
+            if (ups[c].dw > max_dw)
+                max_dw = ups[c].dw;
+        }
+    }
+    if (max_dw > 0) {
+        colsum = malloc((size_t)max_dw * sizeof(int));
+        if (!colsum) {
+            for (int c = 0; c < 3; c++) { free(scratch[c]); free(planes[c]); }
+            free(rgb);
+            return -1;
+        }
+    }
+
+    for (int y = 0; y < height; y++) {
+        uint8_t *rows[3];
+        for (int c = 0; c < ncomp; c++)
+            upsample_row(&ups[c], y, width, colsum, scratch[c], &rows[c]);
+
+        if (ncomp >= 2)
+            ycc_rgb_row(rows[0], rows[1], rows[2], &tables,
+                        rgb + (size_t)y * width * 3, width);
+        else
+            gray_rgb_row(rows[0], rgb + (size_t)y * width * 3, width);
+    }
+
+    /* 6. 清理 */
+    for (int c = 0; c < 3; c++) {
+        free(scratch[c]);
+        free(planes[c]);
+    }
+    free(colsum);
+
+    *rgb_out = rgb;
+    *w_out   = width;
+    *h_out   = height;
+    return 0;
 }

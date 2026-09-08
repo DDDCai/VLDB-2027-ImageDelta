@@ -1,5 +1,5 @@
 /**
- * pipeline.c - 6级线程流水线框架
+ * pipeline.c - 7级线程流水线框架
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +82,7 @@ void pipe_item_destroy(pipe_item_t *item)
     if (!item) return;
 
     g_free(item->raw_data);
+    dct_coeff_destroy(item->dct);
     if (item->image) image_destroy(item->image);
     g_free(item->jpeg_head);
 
@@ -98,7 +99,7 @@ void pipe_item_destroy(pipe_item_t *item)
 }
 
 /* ============================================================
- *  6级流水线框架
+ *  7级流水线框架
  * ============================================================ */
 
 /* NULL 哨兵: GLib 的 g_async_queue_push 不允许 NULL */
@@ -200,14 +201,16 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     pl->input_dir  = input_dir;
     pl->output_dir = output_dir;
 
-    /* 注册 6 个管道阶段 */
+    /* 注册 7 个管道阶段: decode 拆分为 dct_decode + pixel_decode 两级
+     * (与主项目 src/pipeline.c 阶段粒度一致, 熵解码与像素重建可重叠) */
     static pipe_stage_t stages[] = {
-        { "read",     pipe_read_process     },
-        { "decode",   pipe_decode_process   },
-        { "fp",       pipe_fp_process       },
-        { "dedup",    pipe_dedup_process    },
-        { "compress", pipe_compress_process },
-        { "write",    pipe_write_process    },
+        { "read",         pipe_read_process          },
+        { "dct_decode",   pipe_decode_dct_process    },
+        { "pixel_decode", pipe_decode_pixel_process  },
+        { "fp",           pipe_fp_process            },
+        { "dedup",        pipe_dedup_process         },
+        { "compress",     pipe_compress_process      },
+        { "write",        pipe_write_process         },
     };
     int count = sizeof(stages) / sizeof(stages[0]);
 
@@ -215,7 +218,7 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     memcpy(pl->stages, stages, count * sizeof(pipe_stage_t));
     pl->count = count;
 
-    /* 创建阶段间队列 (0=read前, 1=read→decode, ..., 5=compress→write, 6=write后) */
+    /* 创建阶段间队列 (0=read前, 1=read→dct_decode, ..., 6=compress→write, 7=write后) */
     pl->queues = malloc((count + 1) * sizeof(GAsyncQueue *));
     for (int i = 0; i <= count; i++) {
         pl->queues[i] = g_async_queue_new();

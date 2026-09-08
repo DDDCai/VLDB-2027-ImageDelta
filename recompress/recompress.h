@@ -1,7 +1,7 @@
 /**
  * recompress.h - JPEG 重压缩框架公共头文件
  *
- * 3级线程流水线: read → recompress → write
+ * 5级线程流水线: read → dct_decode → pixel_decode → recompress → write
  * 统一方法接口，每个方法单独一个 .c 文件
  */
 #ifndef RECOMPRESS_H
@@ -64,11 +64,14 @@ typedef struct pipe_item_s {
     size_t   raw_size;
     size_t   orig_size;
 
-    /* pipe_decode 产出 (按方法需求: DCT 或 RGB) */
-    dct_coeff_t *dec_dct;    /* 量化后 DCT 系数 (naive 方法使用) */
+    /* pipe_decode 产出 (拆分: dct_decode → pixel_decode 两阶段) */
+    dct_coeff_t *dec_dct;    /* 量化后 DCT 系数 (dct_decode 产出; naive 直接使用,
+                              * cheng/mlic 由 pixel_decode 消费后释放) */
     uint8_t *dec_data;       /* RGB 像素 (w*h*3 连续存储, cheng/mlic 方法使用) */
     int      dec_w;
     int      dec_h;
+    uint8_t *jpeg_head;      /* JPEG 头 (dct_decode 提取, 供像素 pipe 重建 cinfo) */
+    size_t   jpeg_head_len;
 
     /* pipe_recompress 产出 */
     uint8_t *cmp_data;
@@ -142,9 +145,10 @@ void pipe_read_cleanup(void);
 
 /* pipe_decode.c */
 int  pipe_decode_init(void);
-int  pipe_decode_process(pipe_item_t *item);
+int  pipe_decode_dct_process(pipe_item_t *item);
+int  pipe_decode_pixel_process(pipe_item_t *item);
 void pipe_decode_cleanup(void);
-void pipe_decode_set_mode(int needs_decode, int decode_yuv);
+void pipe_decode_set_mode(int needs_decode, int decode_dct);
 
 /* pipe_recompress.c */
 int  pipe_recompress_init(const recompress_method_t *method, int quality);
@@ -162,6 +166,8 @@ int  jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image
 int  jpeg_decode_to_rgb(const uint8_t *data, size_t data_len,
                         uint8_t **rgb_out, int *w_out, int *h_out);
 int  estimate_jpeg_quality(const uint8_t *raw_data, size_t raw_size, int *q_out);
+int  jpeg_extract_head(const uint8_t *data, size_t data_len,
+                       uint8_t **head_out, size_t *head_len_out);
 int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
                                      int w, int h, int cw, int ch,
                                      const uint8_t *jpeg_head, size_t jpeg_head_len,
@@ -171,7 +177,11 @@ int  jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
                            int crop_w, int crop_h, int quality,
                            uint8_t **out_data, size_t *out_len);
 /* DCT 域转码 */
+struct jpeg_decompress_struct;   /* 前向声明: 本头文件不包含 jpeglib.h */
 int  jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out);
+int  jpeg_decode_rgb_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                     const dct_coeff_t *dct,
+                                     uint8_t **rgb_out, int *w_out, int *h_out);
 int  jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
                                 const dct_coeff_t *dct, int new_Q,
                                 uint8_t **out_data, size_t *out_len);

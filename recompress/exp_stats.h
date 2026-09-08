@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RECOMPRESS_PIPE_COUNT  4   /* read/decode/recompress/write */
+#define RECOMPRESS_PIPE_COUNT  5   /* read/dct_decode/pixel_decode/recompress/write */
 
 /* 单个 pipe 阶段的计时统计 */
 typedef struct {

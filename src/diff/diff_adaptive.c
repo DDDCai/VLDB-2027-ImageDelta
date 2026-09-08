@@ -91,7 +91,13 @@ static void requant_aligned_plane(const int16_t *cur_coeffs,
                 /* base 反量化 */
                 int32_t raw = (int32_t)base_block[i] * base_Q[i];
 
-                /* 用 cur_Q 重新量化 (四舍五入) */
+                /* 用 cur_Q 重新量化 (四舍五入)。
+                 * 防御: cur_Q[i]==0 (异常 head 的未定义量化表漏网) 不可整除,
+                 * 该块按超范围处理 (kept 存 cur 原始系数), 避免除零 SIGFPE */
+                if (cur_Q[i] == 0) {
+                    overflow = 1;
+                    break;
+                }
                 int16_t base_uni;
                 if (raw >= 0)
                     base_uni = (int16_t)((raw + (int32_t)cur_Q[i] / 2) / cur_Q[i]);

@@ -1,5 +1,5 @@
 /**
- * pipeline.c - 3级线程流水线框架
+ * pipeline.c - 5级线程流水线框架
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +82,7 @@ void pipe_item_destroy(pipe_item_t *item)
     g_free(item->raw_data);
     dct_coeff_destroy(item->dec_dct);
     g_free(item->dec_data);
+    g_free(item->jpeg_head);
     g_free(item->cmp_data);
 
     free(item);
@@ -191,12 +192,15 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir,
     pl->method     = method;
     pl->quality    = quality;
 
-    /* 注册 4 个管道阶段: read → decode → recompress → write */
+    /* 注册 5 个管道阶段: read → dct_decode → pixel_decode → recompress → write
+     * (decode 拆分与主项目 src/pipeline.c 阶段粒度一致, 熵解码与像素
+     *  重建可重叠流动) */
     static pipe_stage_t stages[] = {
-        { "read",       pipe_read_process       },
-        { "decode",     pipe_decode_process     },
-        { "recompress", pipe_recompress_process },
-        { "write",      pipe_write_process      },
+        { "read",         pipe_read_process          },
+        { "dct_decode",   pipe_decode_dct_process    },
+        { "pixel_decode", pipe_decode_pixel_process  },
+        { "recompress",   pipe_recompress_process    },
+        { "write",        pipe_write_process         },
     };
     int count = sizeof(stages) / sizeof(stages[0]);
 

@@ -102,7 +102,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore dirs
+.PHONY: all clean clangd iqa bench_restore bench_restore_pxdedup bench_restore_recompress pxdedup-objs recompress-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -126,6 +126,53 @@ bench_restore: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_OBJ) | dirs
 $(OBJ_DIR)/bench_restore.o: $(BENCH_SRC) $(BUILD_FLAGS_STAMP)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# ------------------------------------------------------------
+#  pxdedup / recompress 恢复时延 bench: 各自链接子项目对象 (由其
+#  Makefile 构建), 仅以 bench 源替换子项目 main.c。三个项目存在
+#  大量同名全局符号 (restore_run / image_create / jpeg_* 等, 实现
+#  互不兼容), 无法链入同一二进制, 故每方法族一个独立 bench:
+#    bench_restore_pxdedup    PXDedup 单图恢复 (链深度 = 指纹引用
+#                             的其他文件数, 见 pxdedup/restore.h)
+#    bench_restore_recompress jxl/cheng/mlic 单图恢复 (无链深度)
+# ------------------------------------------------------------
+PXD_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_fp.c pipe_dedup.c \
+           pipe_compress.c pipe_write.c jpeg_utils.c fp_index.c restore.c exp_stats.c
+PXD_OBJS = $(addprefix pxdedup/obj/,$(PXD_SRCS:.c=.o))
+
+RC_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
+          jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c \
+          method_cheng.c method_cheng_restore.c method_mlic.c \
+          method_mlic_restore.c exp_stats.c
+RC_OBJS = $(addprefix recompress/obj/,$(RC_SRCS:.c=.o))
+
+.PHONY: pxdedup-objs recompress-objs
+pxdedup-objs:
+	$(MAKE) -C pxdedup
+recompress-objs:
+	$(MAKE) -C recompress
+
+# JPEG XL 本地目录 (recompress 方法族链接需要)
+JXL_DIR = libjxl-0.7.2/install
+RC_LDFLAGS = $(LDFLAGS) -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' \
+             -ljxl -ljxl_threads -lhwy -lpthread
+
+BENCH_PXD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
+                   -Iinclude -Ipxdedup -I$(JPEG_TURBO_DIR)/include \
+                   $(shell pkg-config --cflags glib-2.0)
+
+BENCH_RC_CFLAGS  = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
+                   -Iinclude -Irecompress -I$(JPEG_TURBO_DIR)/include \
+                   -I$(JXL_DIR)/include \
+                   $(shell pkg-config --cflags glib-2.0)
+
+bench_restore_pxdedup: bench/bench_restore_pxdedup.c pxdedup-objs | dirs
+	$(CC) $(BENCH_PXD_CFLAGS) -o $(BIN_DIR)/$@ \
+	      bench/bench_restore_pxdedup.c $(PXD_OBJS) $(LDFLAGS)
+
+bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dirs
+	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
+	      bench/bench_restore_recompress.c $(RC_OBJS) $(RC_LDFLAGS)
+
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -146,6 +193,8 @@ clangd:
 	  echo "    - -D_DEFAULT_SOURCE"; \
 	  echo "    - -I$(PROJECT_ROOT)/include"; \
 	  echo "    - -I$(PROJECT_ROOT)/$(JPEG_TURBO_DIR)/include"; \
+	  echo "    - -I$(PROJECT_ROOT)/pxdedup"; \
+	  echo "    - -I$(PROJECT_ROOT)/recompress"; \
 	  pkg-config --cflags glib-2.0 2>/dev/null | tr ' ' '\n' | while read -r flag; do \
 	    [ -n "$$flag" ] && echo "    - $$flag"; \
 	  done; \

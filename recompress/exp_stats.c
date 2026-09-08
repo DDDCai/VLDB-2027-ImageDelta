@@ -53,7 +53,7 @@ void rc_stats_init(const char *input_dir, const char *output_dir,
     g_rc_stats.quality = quality;
 
     static const char *pipe_names[RECOMPRESS_PIPE_COUNT] = {
-        "read", "decode", "recompress", "write"
+        "read", "dct_decode", "pixel_decode", "recompress", "write"
     };
     for (int i = 0; i < RECOMPRESS_PIPE_COUNT; i++)
         g_rc_stats.pipe_timing[i].name = pipe_names[i];

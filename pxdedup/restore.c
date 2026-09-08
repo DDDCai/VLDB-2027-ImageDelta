@@ -487,6 +487,63 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
 }
 
 /* ============================================================
+ *  bench_restore_pxdedup 专用入口
+ * ============================================================ */
+
+/* 单图恢复: 指纹索引的加载/释放由调用方负责 (bench 生命周期内
+ * 常驻), 其余语义与 restore_run 目录模式一致 */
+int restore_run_single(const char *cmp_path, const char *input_dir,
+                       const char *output_dir)
+{
+    if (!cmp_path || !input_dir || !output_dir) return -1;
+    return restore_single_cmp(cmp_path, input_dir, output_dir);
+}
+
+/* 统计一个 cmp 通过指纹引用的其他文件数量 (按 source_file 去重):
+ * 逐个非 kept 块查 fp_index, 收集引用的源文件名。键为索引内指针,
+ * 索引生命周期覆盖本函数调用即可。解析失败返回 -1。 */
+int restore_count_refs(const char *cmp_path, const char *input_dir)
+{
+    char full_path[MAX_PATH_LEN * 2];
+    snprintf(full_path, sizeof(full_path), "%s/%s", input_dir, cmp_path);
+
+    parsed_cmp_t *p = parse_cmp(full_path);
+    if (!p) return -1;
+
+    struct {
+        int         nx, ny;
+        const int  *kept;
+        const fp_t *fps;
+    } planes[NUM_COMPONENTS] = {
+        { p->num_blocks_x_y,  p->num_blocks_y_y,  p->kept_y,  p->fp_y  },
+        { p->num_blocks_x_cb, p->num_blocks_y_cb, p->kept_cb, p->fp_cb },
+        { p->num_blocks_x_cr, p->num_blocks_y_cr, p->kept_cr, p->fp_cr },
+    };
+
+    GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
+    int count = 0;
+
+    for (int c = 0; c < NUM_COMPONENTS; c++) {
+        int n = planes[c].nx * planes[c].ny;
+        for (int i = 0; i < n; i++) {
+            if (planes[c].kept[i]) continue;   /* kept 块不引用外部文件 */
+            fp_entry_t *ref = NULL;
+            if (fp_index_lookup(&planes[c].fps[i], c, &ref) != 0 || !ref ||
+                !ref->source_file)
+                continue;
+            if (!g_hash_table_contains(seen, ref->source_file)) {
+                g_hash_table_add(seen, (gpointer)ref->source_file);
+                count++;
+            }
+        }
+    }
+
+    g_hash_table_destroy(seen);
+    parsed_cmp_free(p);
+    return count;
+}
+
+/* ============================================================
  *  主恢复入口
  * ============================================================ */
 

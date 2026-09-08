@@ -9,6 +9,8 @@ CompileFlags:
     - -D_DEFAULT_SOURCE
     - -I/home/dc/atc26/include
     - -I/home/dc/atc26/libjpeg-turbo-1.5.2/install-simd/include
+    - -I/home/dc/atc26/pxdedup
+    - -I/home/dc/atc26/recompress
     - -I/usr/include/glib-2.0
     - -I/usr/lib64/glib-2.0/include
     - -DMETHOD=10

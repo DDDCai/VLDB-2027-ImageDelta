@@ -2,8 +2,10 @@
  * method_mlic.c - MLIC++ 压缩方法
  *
  * init:   通过 pipe+fork+exec 启动 Python 持久子进程, 加载 MLIC++ 模型
- * process: 通过两个管道传 RGB 像素, 接收压缩结果
- * fini:   关闭管道/终止子进程
+ *         同时创建 memfd 共享内存 (RGB 大块数据经 shm 零拷贝传递)
+ * process: 控制消息走管道, RGB 走 shm (op 0x02); shm 不可用/图过大时
+ *          回退纯管道协议 (op 0x00)
+ * fini:   关闭管道/解除映射/终止子进程
  *
  * .mlic 文件格式:
  *   [magic:"MLIC":4][model_q:1][reserved:3][jpeg_q:1][w:2][h:2][pickle_len:4][pickled_out_dict]
@@ -15,17 +17,26 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include "recompress.h"
 
 #define MLIC_READY_BYTE     0xFF
 #define MLIC_OK_BYTE        0x01
 #define MLIC_FAIL_BYTE      0x00
-#define MLIC_OP_COMPRESS    0x00
-#define MLIC_OP_DECOMPRESS  0x01
+#define MLIC_OP_COMPRESS          0x00
+#define MLIC_OP_DECOMPRESS        0x01
+#define MLIC_OP_COMPRESS_SHM      0x02  /* RGB 在共享内存, 管道只传控制消息 */
+#define MLIC_OP_DECOMPRESS_SHM    0x03  /* 结果 RGB 写入共享内存 */
 
 #define MLIC_MAGIC          0x43494C4D  /* "MLIC" LE */
 #define MLIC_HEADER_SIZE    17          /* magic(4)+model_q(1)+reserved(3)+jpeg_q(1)+w(2)+h(2)+len(4) */
+
+/* 共享内存容量 (物理页按需分配, 不用不占): 需容纳单图 padded RGB, 可编译期覆盖 */
+#ifndef MLIC_SHM_SIZE
+#define MLIC_SHM_SIZE       (256 * 1024 * 1024)
+#endif
 
 #define PYTHON_BIN          "/usr/local/bin/python3"
 #ifndef MLIC_SCRIPT
@@ -40,6 +51,8 @@ static FILE       *g_mlic_rd = NULL;  /* Python stdout → C */
 static pid_t       g_mlic_pid = 0;
 static pthread_mutex_t g_mlic_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int         g_mlic_quality = 6;
+static uint8_t    *g_mlic_shm = NULL; /* C/Python 共享的 RGB 数据区 */
+static int         g_mlic_shm_fd = -1;
 
 /* ---- 原子读写 ---- */
 
@@ -76,6 +89,29 @@ int method_mlic_init(int quality)
     if (quality < 1) quality = 1;
     if (quality > 6) quality = 6;
     g_mlic_quality = quality;
+
+    /* ---- 创建共享内存 (fork 前完成, fd 与环境变量由子进程继承) ---- */
+    g_mlic_shm_fd = (int)syscall(SYS_memfd_create, "mlic_shm", 0 /* 无 CLOEXEC, exec 后保留 */);
+    if (g_mlic_shm_fd >= 0 && ftruncate(g_mlic_shm_fd, MLIC_SHM_SIZE) == 0) {
+        g_mlic_shm = mmap(NULL, MLIC_SHM_SIZE, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, g_mlic_shm_fd, 0);
+        if (g_mlic_shm == MAP_FAILED) {
+            g_mlic_shm = NULL;
+            close(g_mlic_shm_fd);
+            g_mlic_shm_fd = -1;
+        }
+    } else if (g_mlic_shm_fd >= 0) {
+        close(g_mlic_shm_fd);
+        g_mlic_shm_fd = -1;
+    }
+    if (g_mlic_shm) {
+        char fd_str[16], size_str[24];
+        snprintf(fd_str, sizeof(fd_str), "%d", g_mlic_shm_fd);
+        snprintf(size_str, sizeof(size_str), "%d", MLIC_SHM_SIZE);
+        setenv("MLIC_SHM_FD", fd_str, 1);
+        setenv("MLIC_SHM_SIZE", size_str, 1);
+    }
+    /* 创建失败则静默回退到纯管道协议 */
 
     int pipe_to_child[2], pipe_from_child[2];
     if (pipe(pipe_to_child) < 0 || pipe(pipe_from_child) < 0) {
@@ -132,7 +168,8 @@ int method_mlic_init(int quality)
         return -1;
     }
 
-    printf("[mlic] MLIC++ 模型加载完成 (quality=%d)\n", g_mlic_quality);
+    printf("[mlic] MLIC++ 模型加载完成 (quality=%d, shm=%s)\n",
+           g_mlic_quality, g_mlic_shm ? "on" : "off");
     return 0;
 }
 
@@ -141,7 +178,9 @@ void method_mlic_fini(void)
     if (g_mlic_wr) { fclose(g_mlic_wr); g_mlic_wr = NULL; }
     if (g_mlic_rd) { fclose(g_mlic_rd); g_mlic_rd = NULL; }
     if (g_mlic_pid > 0) { waitpid(g_mlic_pid, NULL, 0); g_mlic_pid = 0; }
-    pthread_mutex_destroy(&g_mlic_mutex);
+    if (g_mlic_shm) { munmap(g_mlic_shm, MLIC_SHM_SIZE); g_mlic_shm = NULL; }
+    if (g_mlic_shm_fd >= 0) { close(g_mlic_shm_fd); g_mlic_shm_fd = -1; }
+    /* 静态初始化的 mutex 无需 destroy; 若 fini 后再次 init, destroy 会导致后续 lock 为 UB */
     printf("[mlic] Python 子进程已终止\n");
 }
 
@@ -173,13 +212,18 @@ int method_mlic_process(pipe_item_t *item)
 
     pthread_mutex_lock(&g_mlic_mutex);
 
-    uint8_t op = MLIC_OP_COMPRESS;
+    /* RGB 走共享内存, 管道只传控制消息; 图超过 shm 容量则回退纯管道 */
+    int use_shm = (g_mlic_shm != NULL && rgb_len <= (size_t)MLIC_SHM_SIZE);
+    if (use_shm)
+        memcpy(g_mlic_shm, item->dec_data, rgb_len);
+
+    uint8_t op = use_shm ? MLIC_OP_COMPRESS_SHM : MLIC_OP_COMPRESS;
     uint32_t w_le = (uint32_t)w;
     uint32_t h_le = (uint32_t)h;
     if (write_exact(g_mlic_wr, &op, 1) != 0 ||
         write_exact(g_mlic_wr, &w_le, 4) != 0 ||
         write_exact(g_mlic_wr, &h_le, 4) != 0 ||
-        write_exact(g_mlic_wr, item->dec_data, rgb_len) != 0) {
+        (!use_shm && write_exact(g_mlic_wr, item->dec_data, rgb_len) != 0)) {
         fprintf(stderr, "[mlic] 写入管道失败: %s\n", item->filepath);
         pthread_mutex_unlock(&g_mlic_mutex);
         return -1;

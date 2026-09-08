@@ -306,6 +306,18 @@ int search_index_vote_best(const pipe_item_t *item,
 
 void search_index_publish(pipe_item_t *item)
 {
+    /* [DBG] publish 前检测桶中是否已有本 filepath (重复 publish 检测) */
+    for (int i = 0; i < NUM_FEATURES; i++) {
+        GList *l = (GList *)g_hash_table_lookup(g_feat_tables[i], &item->features[i]);
+        for (; l; l = l->next) {
+            if (strcmp((const char *)l->data, item->filepath) == 0) {
+                fprintf(stderr, "[DBG-DUPPUB] table=%d fp=%s\n",
+                        i, item->filepath);
+                break;
+            }
+        }
+    }
+
     /* 将当前图片的特征分别加入对应的哈希表 */
     for (int i = 0; i < NUM_FEATURES; i++) {
         insert_feature(g_feat_tables[i], &item->features[i], item->filepath);
@@ -365,11 +377,37 @@ static void feature_bucket_remove(GHashTable *feat_table,
 
 void search_index_remove(pipe_item_t *item)
 {
+    /* [DBG] remove 前取副本特征快照 (publish 时的特征) */
+    item_feature_record_t *rec_dbg =
+        (item_feature_record_t *)g_hash_table_lookup(g_feat_records, item->filepath);
+    feature_t snap_dbg[NUM_FEATURES];
+    int have_snap = 0;
+    if (rec_dbg) {
+        memcpy(snap_dbg, rec_dbg->features, sizeof(snap_dbg));
+        have_snap = 1;
+    }
+
     for (int i = 0; i < NUM_FEATURES; i++) {
         feature_bucket_remove(g_feat_tables[i], &item->features[i],
                               item->filepath);
     }
     g_hash_table_remove(g_feat_records, item->filepath);
+
+    /* [DBG] 用副本快照特征查 16 表残留 (remove 后不应再有本 filepath) */
+    if (have_snap) {
+        for (int i = 0; i < NUM_FEATURES; i++) {
+            GList *l = (GList *)g_hash_table_lookup(g_feat_tables[i], &snap_dbg[i]);
+            for (; l; l = l->next) {
+                if (strcmp((const char *)l->data, item->filepath) == 0) {
+                    fprintf(stderr, "[DBG-RESIDUE] table=%d fp=%s\n",
+                            i, item->filepath);
+                    break;
+                }
+            }
+        }
+    } else {
+        fprintf(stderr, "[DBG-NOREC] %s\n", item->filepath);
+    }
 }
 
 /* ============================================================
