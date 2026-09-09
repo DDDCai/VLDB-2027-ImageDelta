@@ -1,12 +1,13 @@
 #!/bin/bash
 #
-# imdedup 真实数据集综合表现实验流水线 (无损方法, 无变量, 无需 iqa):
-#   逐真实数据集 (compress -> restore (bench 时延统计)), 每数据集各跑一遍
+# imdedup 真实数据集综合表现实验流水线 (无损方法, 无变量):
+#   逐真实数据集 (compress -> restore (bench 时延统计) -> iqa), 每数据集各跑一遍
 #
 # 与 compass.sh 的区别:
 #   - 方法为 IMDedup (主项目 METHOD=3: DCT块去重 + zstd), 无损方法, 无变量,
 #     整个实验只编译一次, 每个数据集执行一遍完整流水线
 #   - 压缩策略用二进制默认 (auto), 压缩统计经 EXP_STATS_DIR 重定向
+#   - iqa 经 -q 指定方法 (与 compass.sh 一致), 恢复输出与原始数据集比对
 #
 # 用法:
 #   exp_scripts/realworld/imdedup.sh [-d <数据集名>[,<数据集名>...]]
@@ -20,13 +21,18 @@
 #
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
 #   <数据集>/compress/                压缩输出 (cmp, 每轮运行时重建)
-#   <数据集>/restore/                 bench 恢复输出 (无损恢复 = 原图, 每轮重建)
+#   <数据集>/restore/                 bench 恢复输出 (无损恢复 = 原图, 供 iqa, 每轮重建)
 #   <数据集>/imdedup/compress_results/    压缩实验日志 (经 EXP_STATS_DIR 从 exp_results 重定向)
 #   <数据集>/imdedup/restore_results/summary.txt  bench 恢复时延箱线图统计 summary (不生成 csv)
+#   <数据集>/imdedup/iqa_results/<方法>/summary.txt  iqa 评估输出 (每个指定方法各一份)
 #   (results 统计结果之上套一层方法目录 imdedup/, 与 compass / pxdedup 等
 #    其他方法并列, 互不覆盖)
 
 set -euo pipefail
+
+# 任一子步骤失败时显式报错 (避免 set -e 下静默退出):
+# iqa 的输出被重定向进结果文件, 错误详情需查看对应 iqa_results 下的结果文件
+trap 'rc=$?; echo ""; echo "[错误] imdedup.sh 步骤失败 (exit=${rc}, 脚本第 ${LINENO} 行附近), 流水线终止" >&2; echo "  提示: 若失败发生在 iqa 等输出被重定向的步骤, 错误详情见对应 <数据集>/imdedup/iqa_results 下的结果文件" >&2' ERR
 
 # 脚本位于 exp_scripts/realworld/, 同级实验脚本在 exp_scripts/ 下
 EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,6 +46,9 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 #   NUM_FEATURES=16    每张图提取的特征个数
 #   DELTA_QUANT_DIV=10 选择性差量量化系数 (imdedup 路径不使用, 仅为参数一致)
 BUILD_ARGS=(METHOD=3 CHAIN_MAX_DEPTH=2 NUM_FEATURES=16 DELTA_QUANT_DIV=10)
+
+IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
+IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序, 路径用户可用 -d 挑选)
 ALL_DATASET_NAMES=(tb seed-data-edit imagepulsev2 mix)
@@ -61,16 +70,17 @@ abspath() {
 }
 
 usage() {
-    echo "用法: $0 [-d <数据集名>[,<数据集名>...]]"
+    echo "用法: $0 -q <iqa方法>[,<iqa方法>] [-d <数据集名>[,<数据集名>...]]"
     echo "选项:"
+    echo "  -q <方法>     IQA 方法 psnr|ssim|alex|vgg|squeeze|diff (必须),"
+    echo "                逗号分隔可提供两个, 每个方法各跑一次 iqa"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: all = 全部), 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
         echo "                ${ds} -> ${DATASET_PATHS[$ds]}"
     done
     echo "  -h            显示帮助"
     echo "说明: 方法固定 IMDedup (METHOD=3, 无损, 无变量), 编译一次后对每个"
-    echo "      数据集执行 compress -> restore (bench);"
-    echo "      恢复无损 (与原图一致), 无需 iqa;"
+    echo "      数据集执行 compress -> restore (bench) -> iqa;"
     echo "      每个数据集的结果输出到 EXP_DIR 下该数据集专门的目录"
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录), 各数据集专门目录建在其下"
@@ -79,8 +89,9 @@ usage() {
 
 # ==================== 主逻辑 ====================
 
-while getopts "d:h" opt; do
+while getopts "q:d:h" opt; do
     case $opt in
+        q) IQA_METHOD="$OPTARG" ;;
         d) SELECTED_RAW="$OPTARG" ;;
         h) usage ;;
         *) usage ;;
@@ -90,10 +101,17 @@ shift $((OPTIND - 1))
 
 # 结果根目录: 默认当前工作目录 (可用环境变量 EXP_DIR 覆盖)
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
+if [ -z "${IQA_METHOD}" ]; then
+    echo "错误: 必须指定 IQA 方法 (-q)"
+    exit 1
+fi
 
-# 解析 -d: 逗号分隔展开为数组, 空 = 全部
+# 解析 -q: 逗号分隔展开为数组 (可 1-2 个, 每个方法各跑一次 iqa)
+IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHOD}"
+
+# 解析 -d: 逗号分隔展开为数组, "all" 或空 = 全部
 SELECTED_DATASETS=()
-if [ -n "${SELECTED_RAW:-}" ]; then
+if [ -n "${SELECTED_RAW:-}" ] && [ "${SELECTED_RAW}" != "all" ]; then
     IFS=',' read -r -a SELECTED_DATASETS <<< "${SELECTED_RAW}"
 else
     SELECTED_DATASETS=("${ALL_DATASET_NAMES[@]}")
@@ -117,6 +135,7 @@ done
 mkdir -p "${EXP_DIR}"
 
 echo "方法:     IMDedup (METHOD=3, 无损, 无变量)"
+echo "IQA 方法: ${IQA_METHODS[*]}"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 
@@ -140,31 +159,42 @@ for ds in "${SELECTED_DATASETS[@]}"; do
     RESTORE_OUT="${DS_DIR}/restore"
     COMPRESS_RESULTS="${DS_DIR}/imdedup/compress_results"
     RESTORE_RESULTS="${DS_DIR}/imdedup/restore_results"
+    IQA_RESULTS="${DS_DIR}/imdedup/iqa_results"
     mkdir -p "${COMPRESS_OUT}" "${RESTORE_OUT}" \
-             "${COMPRESS_RESULTS}" "${RESTORE_RESULTS}"
+             "${COMPRESS_RESULTS}" "${RESTORE_RESULTS}" "${IQA_RESULTS}"
+    for im in "${IQA_METHODS[@]}"; do mkdir -p "${IQA_RESULTS}/${im}"; done
 
     echo ""
     echo "------------------------------------------------------------"
     echo "  数据集: ${ds} (${DS_PATH})"
     echo "------------------------------------------------------------"
 
-    # [1/2] 压缩: 输入即数据集本身, 策略用二进制默认 auto (EXP_STATS_DIR 把
+    # [1/3] 压缩: 输入即数据集本身, 策略用二进制默认 auto (EXP_STATS_DIR 把
     # 压缩实验日志重定向到 <数据集>/imdedup/compress_results/)
     echo "[compress] ${ds}"
     EXP_STATS_DIR="${COMPRESS_RESULTS}" \
         "${EXP_SCRIPTS}/run_compress.sh" -d "${DS_PATH}" -o "${COMPRESS_OUT}"
 
-    # [2/2] 恢复: bench 法统计时延 (无损恢复, 无需 iqa; 不生成 csv,
+    # [2/3] 恢复: bench 法统计时延 (恢复 jpg 供 iqa; 不生成 csv,
     # summary 输出到 <数据集>/imdedup/restore_results/summary.txt)
     echo "[restore/bench] ${ds}"
     "${EXP_SCRIPTS}/run_restore.sh" -B \
         -d "${COMPRESS_OUT}" \
         -o "${RESTORE_OUT}" \
         -s "${RESTORE_RESULTS}/summary.txt"
+
+    # [3/3] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
+    # 结果落 <数据集>/imdedup/iqa_results/<方法>/summary.txt
+    for im in "${IQA_METHODS[@]}"; do
+        echo "[iqa/${im}] ${ds}"
+        "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
+            > "${IQA_RESULTS}/${im}/summary.txt" 2>&1
+        echo "  结果: ${IQA_RESULTS}/${im}/summary.txt"
+    done
 done
 
 echo ""
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/imdedup/"
-echo "  (compress/ restore/ imdedup/{compress_results,restore_results})"
+echo "  (compress/ restore/ imdedup/{compress_results,restore_results,iqa_results})"
 echo "============================================================"

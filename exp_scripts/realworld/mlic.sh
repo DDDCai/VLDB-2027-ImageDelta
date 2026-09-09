@@ -137,9 +137,9 @@ fi
 # 解析 -q: 逗号分隔展开为数组 (可 1-2 个, 每个方法各跑一次 iqa)
 IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHOD}"
 
-# 解析 -d: 逗号分隔展开为数组, 空 = 全部
+# 解析 -d: 逗号分隔展开为数组, "all" 或空 = 全部
 SELECTED_DATASETS=()
-if [ -n "${SELECTED_RAW:-}" ]; then
+if [ -n "${SELECTED_RAW:-}" ] && [ "${SELECTED_RAW}" != "all" ]; then
     IFS=',' read -r -a SELECTED_DATASETS <<< "${SELECTED_RAW}"
 else
     SELECTED_DATASETS=("${ALL_DATASET_NAMES[@]}")
