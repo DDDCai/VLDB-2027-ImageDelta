@@ -1258,11 +1258,20 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
         if (!optimize_coding) {
             /* 拷贝 head 的 Huffman 表 (与基线分支相同的先例) */
             for (int i = 0; i < 4; i++) {
-                if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+                /* jpeg_set_defaults 只分配标准槽 0/1; head 使用非标准槽
+                 * (2/3) 时必须先分配, 否则拷贝被跳过, 编码器按 SOS 分配
+                 * 引用空槽 → "Huffman table 0xNN was not defined" */
+                if (dcinfo.dc_huff_tbl_ptrs[i]) {
+                    if (!cinfo.dc_huff_tbl_ptrs[i])
+                        cinfo.dc_huff_tbl_ptrs[i] =
+                            jpeg_alloc_huff_table((j_common_ptr)&cinfo);
                     memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
                     cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
                 }
-                if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+                if (dcinfo.ac_huff_tbl_ptrs[i]) {
+                    if (!cinfo.ac_huff_tbl_ptrs[i])
+                        cinfo.ac_huff_tbl_ptrs[i] =
+                            jpeg_alloc_huff_table((j_common_ptr)&cinfo);
                     memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
                     cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
                 }
@@ -1281,11 +1290,20 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
             cinfo.optimize_coding = TRUE;
         } else {
             for (int i = 0; i < 4; i++) {
-                if (dcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
+                /* jpeg_set_defaults 只分配标准槽 0/1; head 使用非标准槽
+                 * (2/3) 时必须先分配, 否则拷贝被跳过, 编码器按 SOS 分配
+                 * 引用空槽 → "Huffman table 0xNN was not defined" */
+                if (dcinfo.dc_huff_tbl_ptrs[i]) {
+                    if (!cinfo.dc_huff_tbl_ptrs[i])
+                        cinfo.dc_huff_tbl_ptrs[i] =
+                            jpeg_alloc_huff_table((j_common_ptr)&cinfo);
                     memcpy(cinfo.dc_huff_tbl_ptrs[i], dcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
                     cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
                 }
-                if (dcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
+                if (dcinfo.ac_huff_tbl_ptrs[i]) {
+                    if (!cinfo.ac_huff_tbl_ptrs[i])
+                        cinfo.ac_huff_tbl_ptrs[i] =
+                            jpeg_alloc_huff_table((j_common_ptr)&cinfo);
                     memcpy(cinfo.ac_huff_tbl_ptrs[i], dcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
                     cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
                 }
@@ -1307,6 +1325,44 @@ int jpeg_encode_dct_to_mem(const dct_coeff_t *dct,
     for (int c = 0; c < ncomp; c++) {
         cinfo.comp_info[c].h_samp_factor = h_samp[c];
         cinfo.comp_info[c].v_samp_factor = v_samp[c];
+    }
+
+    /* ---- 第4.5步: 从 head 的 SOS 恢复哈夫曼表号分配 ----
+     * jpeg_copy_critical_parameters 不复制各分量的 dc/ac 表号 (编码器默认
+     * 用 jpeg_set_colorspace 的标准分配 Y=0/0, Cb=Cr=1/1)。optimize_coding=0
+     * 时输出拼接保留 head 的 DHT 与 SOS, 若原图使用非标准分配 (如三色度
+     * 各用独立 AC 表 (0,1)(0,2)(0,3)), 编码器熵流与 head 的 SOS 表号不一致,
+     * 解码端按 head SOS 的表号读码 → 熵流错位, 图像损坏。
+     * 此处按 head SOS 的 (Td,Ta) 逐分量设置分配, 使编码码流与 head 完全
+     * 一致 (字节级无损的前提; optimize_coding=1 时优化表也生成到这些槽,
+     * 编码器自产 SOS 同样自洽, 无副作用)。 */
+    {
+        size_t pos = 2;
+        while (pos + 3 < jpeg_head_len) {
+            if (jpeg_head[pos] != 0xFF) { pos++; continue; }
+            uint8_t m = jpeg_head[pos + 1];
+            if (m == 0xFF) { pos++; continue; }
+            if (m >= 0xD0 && m <= 0xD7) { pos += 2; continue; }
+            if (m == 0xDA) {
+                int ns = jpeg_head[pos + 4];
+                for (int s = 0; s < ns; s++) {
+                    uint8_t sel = jpeg_head[pos + 5 + 2 * s];
+                    uint8_t td  = jpeg_head[pos + 6 + 2 * s] >> 4;
+                    uint8_t ta  = jpeg_head[pos + 6 + 2 * s] & 0x0F;
+                    for (int c = 0; c < ncomp; c++) {
+                        if (cinfo.comp_info[c].component_id == sel) {
+                            cinfo.comp_info[c].dc_tbl_no = td;
+                            cinfo.comp_info[c].ac_tbl_no = ta;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            uint16_t seg_len = ((uint16_t)jpeg_head[pos + 2] << 8) | jpeg_head[pos + 3];
+            if (seg_len < 2) break;
+            pos += 2 + seg_len;
+        }
     }
 
     /* ---- 第5步: 构造伪 jvirt_barray_control 数组 ---- */
@@ -1438,54 +1494,4 @@ encode_fail:
     g_free(fake_jpeg);
     g_free(outbuf);
     return -1;
-}
-
-/**
- * jpeg_pixels_roundtrip - 像素经 DCT 量化往返变换
- *
- * 像素 → FDCT → 量化 → 反量化 → IDCT → 像素
- * 经历与 JPEG 压缩/解压相同的量化损失, 但不经过熵编码。
- * 实现: pixels → jpeg_encode_pixels_to_dct_direct → DCT → jpeg_encode_dct_to_mem → JPEG → jpeg_decode_to_pixels → pixels
- */
-int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
-                           int y_w, int y_h, int cb_w, int cb_h,
-                           const uint8_t *jpeg_head, size_t jpeg_head_len,
-                           image_t **fitted_img_out)
-{
-    if (!y || !cb || !cr || !jpeg_head || jpeg_head_len == 0 || !fitted_img_out)
-        return -1;
-
-    /* 第1步: 像素 → DCT */
-    dct_coeff_t *dct = NULL;
-    int ret = jpeg_encode_pixels_to_dct_direct(y, cb, cr, y_w, y_h, cb_w, cb_h,
-                                                jpeg_head, jpeg_head_len, &dct);
-    if (ret != 0 || !dct) {
-        fprintf(stderr, "[image_utils:roundtrip] 像素→DCT编码失败\n");
-        return -1;
-    }
-
-    /* 第2步: DCT → JPEG 数据 (编码所有块) */
-    uint8_t *jpeg_data = NULL;
-    size_t jpeg_data_len = 0;
-    ret = jpeg_encode_dct_to_mem(dct, jpeg_head, jpeg_head_len,
-                                  NULL, NULL, NULL, 1, /* include_header=1 */
-                                  0, /* optimize_coding=0: 原图系数, head 表覆盖 */
-                                  &jpeg_data, &jpeg_data_len);
-    dct_coeff_destroy(dct);
-    if (ret != 0 || !jpeg_data) {
-        fprintf(stderr, "[image_utils:roundtrip] DCT→JPEG编码失败\n");
-        return -1;
-    }
-
-    /* 第3步: JPEG 数据 → 像素 */
-    image_t *fitted_img = NULL;
-    ret = jpeg_decode_to_pixels(jpeg_data, jpeg_data_len, &fitted_img);
-    g_free(jpeg_data);
-    if (ret != 0 || !fitted_img) {
-        fprintf(stderr, "[image_utils:roundtrip] JPEG→像素解码失败\n");
-        return -1;
-    }
-
-    *fitted_img_out = fitted_img;
-    return 0;
 }

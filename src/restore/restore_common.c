@@ -784,7 +784,38 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
     unsigned long tmp_outbuf_sz = 0;
     jpeg_mem_dest(&ccinfo, &tmp_outbuf, &tmp_outbuf_sz);
     jpeg_copy_critical_parameters(&dcinfo, &ccinfo);
-    ccinfo.progressive_mode = FALSE;
+
+    /* 检测 head 是否为渐进式 (SOF2)。渐进式 head 必须以渐进式编码重建扫描段:
+     * 若仍用基线编码, 下方拼接会把 head 的 SOF2 与基线式单扫描 (Ss=0,Se=63)
+     * 拼在一起, 产出 libjpeg 解码器拒绝的"伪渐进"非法文件
+     * (Invalid progressive parameters Ss=0 Se=63 Ah=0 Al=0)。
+     * 处理方式与 DCT_SUB 路径 (image_utils.c jpeg_encode_dct_to_mem) 一致。 */
+    int head_is_progressive = 0;
+    size_t head_sof_pos = 0;   /* head 中首个 SOF (C0/C1/C2) 位置 */
+    {
+        size_t pos = 2;
+        while (pos + 3 < jpeg_head_len) {
+            if (jpeg_head[pos] != 0xFF) { pos++; continue; }
+            uint8_t m = jpeg_head[pos + 1];
+            if (m == 0xFF) { pos++; continue; }
+            if (m >= 0xD0 && m <= 0xD7) { pos += 2; continue; }
+            if (m == 0xDA) break;
+            if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
+                head_sof_pos = pos;
+                if (m == 0xC2) head_is_progressive = 1;
+                break;
+            }
+            uint16_t seg_len = ((uint16_t)jpeg_head[pos + 2] << 8) | jpeg_head[pos + 3];
+            if (seg_len < 2) break;
+            pos += 2 + seg_len;
+        }
+    }
+    if (head_is_progressive) {
+        ccinfo.progressive_mode = TRUE;
+        jpeg_simple_progression(&ccinfo);
+    } else {
+        ccinfo.progressive_mode = FALSE;
+    }
     /* 让编码器自动生成完整 Huffman 表, 避免 Pillow 的优化表缺失符号 */
     ccinfo.optimize_coding = TRUE;
 
@@ -798,6 +829,13 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
     ccinfo.input_components = ncomp;
     ccinfo.in_color_space = (ncomp == 1) ? JCS_GRAYSCALE : JCS_YCbCr;
     ccinfo.raw_data_in = TRUE;
+
+    /* 关键: head 的 DRI 段会被保留拼入输出文件, 编码器必须按相同间隔写入
+     * RST 标记, 否则解码器在 restart 边界找不到 RST, resync 会把后续熵数据
+     * 当垃圾跳过 (Corrupt JPEG data: N extraneous bytes before marker 0xd9),
+     * 图像自首个 restart 边界起损坏。
+     * jpeg_copy_critical_parameters 不复制 restart_interval (默认 0), 必须显式设置 */
+    ccinfo.restart_interval = dcinfo.restart_interval;
 
     jpeg_start_compress(&ccinfo, TRUE);
 
@@ -859,8 +897,54 @@ int encode_jpeg_pixels_with_head_replace(const char *output_path,
 
     int ret = -1;
 
-    /* 写出 JPG: jpeg_head(去 DHT) + 编码器标准 DHT + 扫描数据(SOS起) */
-    {
+    /* 写出 JPG */
+    if (head_is_progressive && head_sof_pos > 2) {
+        /* 渐进式 head: SOI + head 的元数据段 (首个 SOF 之前, 含 DQT/EXIF 等)
+         * + 编码器完整输出 (自其 SOF2 起, 含渐进扫描脚本)。
+         * 与 DCT_SUB 路径 encode_jpeg_from_dct 的渐进式拼接语义一致,
+         * 保证输出为合法渐进式 JPEG (像素无损)。 */
+        size_t enc_sof_pos = 0;
+        {
+            size_t p = 2;
+            while (p + 3 < tmp_outbuf_sz) {
+                if (tmp_outbuf[p] != 0xFF) { p++; continue; }
+                uint8_t m = tmp_outbuf[p + 1];
+                if (m == 0xFF) { p++; continue; }
+                if (m >= 0xD0 && m <= 0xD7) { p += 2; continue; }
+                if (m == 0xDA) break;
+                if (m == 0xC0 || m == 0xC1 || m == 0xC2) { enc_sof_pos = p; break; }
+                uint16_t sl = ((uint16_t)tmp_outbuf[p + 2] << 8) | tmp_outbuf[p + 3];
+                if (sl < 2) break;
+                p += 2 + sl;
+            }
+        }
+        FILE *outfp = fopen(output_path, "wb");
+        if (!outfp) {
+            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+        } else {
+            if (enc_sof_pos > 0) {
+                fwrite(jpeg_head, 1, head_sof_pos, outfp);
+                fwrite(tmp_outbuf + enc_sof_pos, 1, tmp_outbuf_sz - enc_sof_pos, outfp);
+            } else {
+                /* 编码器输出中未找到 SOF (异常), 退回完整编码器输出 */
+                fwrite(tmp_outbuf, 1, tmp_outbuf_sz, outfp);
+            }
+            fclose(outfp);
+            ret = 0;
+        }
+    } else if (head_is_progressive) {
+        /* 渐进式 head 但未定位到其 SOF (异常 head), 退回完整编码器输出
+         * (基线式, 像素无损, 至少保证文件合法可解码) */
+        FILE *outfp = fopen(output_path, "wb");
+        if (!outfp) {
+            fprintf(stderr, "[restore] 无法创建文件: %s\n", output_path);
+        } else {
+            fwrite(tmp_outbuf, 1, tmp_outbuf_sz, outfp);
+            fclose(outfp);
+            ret = 0;
+        }
+    } else {
+        /* 基线 head: jpeg_head(去 DHT) + 编码器标准 DHT + 扫描数据(SOS起) */
         size_t scan_start = check_jpeg_header(tmp_outbuf, tmp_outbuf_sz, 0xDA);
         if (scan_start == 0) {
             fprintf(stderr, "[restore] 编码输出中未找到 SOS 标记, 直接写入\n");

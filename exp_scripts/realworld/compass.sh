@@ -30,6 +30,10 @@
 
 set -euo pipefail
 
+# 任一子步骤失败时显式报错 (避免 set -e 下静默退出):
+# compress/restore/iqa 的 stderr 被重定向进结果文件, 错误详情需查看对应 q*.txt
+trap 'rc=$?; echo ""; echo "[错误] compass.sh 步骤失败 (exit=${rc}, 脚本第 ${LINENO} 行附近), 流水线终止" >&2; echo "  提示: 若失败发生在 compress/restore/iqa 等输出被重定向的步骤, 错误详情见对应 <数据集>/compass/*_results 下的结果文件" >&2' ERR
+
 # 脚本位于 exp_scripts/realworld/, 同级实验脚本在 exp_scripts/ 下
 EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

@@ -185,25 +185,6 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
                                    const uint8_t *jpeg_head, size_t jpeg_head_len,
                                    dct_coeff_t **dct_out);
 
-/**
- * jpeg_pixels_roundtrip - 像素经 DCT 量化往返变换
- *
- * 将像素用 jpeg_head 参数编码为 DCT 再解码回像素。
- * 用于像素布局优化: 使 base 像素经历与 cur 相同的 DCT 量化, 减小差量。
- *
- * @y/cb/cr:        YCbCr 像素平面数据
- * @y_w/y_h:       Y 分量尺寸
- * @cb_w/cb_h:     Cb/Cr 分量尺寸
- * @jpeg_head:      JPEG 头部数据 (含量化表、Huffman表等)
- * @jpeg_head_len:  JPEG 头部长度
- * @fitted_img_out: [输出] 经 DCT 量化的像素 (需用 image_destroy 释放)
- * 返回:            0 成功, -1 失败
- */
-int jpeg_pixels_roundtrip(const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
-                           int y_w, int y_h, int cb_w, int cb_h,
-                           const uint8_t *jpeg_head, size_t jpeg_head_len,
-                           image_t **fitted_img_out);
-
 /* ============================================================
  *  DCT → JPEG 编码
  * ============================================================ */

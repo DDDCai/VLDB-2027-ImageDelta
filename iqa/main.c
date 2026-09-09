@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <jpeglib.h>
@@ -36,6 +37,23 @@ const int iqa_method_count = sizeof(iqa_methods) / sizeof(iqa_methods[0]);
  *  JPEG 解码 (灰度)
  * ============================================================ */
 
+/* libjpeg 默认 error_exit 会直接终止整个进程; 覆盖为 longjmp,
+ * 让 read_jpeg_gray 以 -1 返回, 单个无法解码的文件被跳过而不是
+ * 中断整个 IQA 评估 */
+struct iqa_jpeg_error_mgr {
+    struct jpeg_error_mgr pub;
+    jmp_buf setjmp_buffer;
+};
+
+static void iqa_error_exit(j_common_ptr cinfo)
+{
+    struct iqa_jpeg_error_mgr *e = (struct iqa_jpeg_error_mgr *)cinfo->err;
+    char msg[JMSG_LENGTH_MAX];
+    (*cinfo->err->format_message)(cinfo, msg);
+    fprintf(stderr, "[iqa] JPEG 致命错误: %s\n", msg);
+    longjmp(e->setjmp_buffer, 1);
+}
+
 int read_jpeg_gray(const char *path, int *width, int *height,
                    uint8_t **pixels, size_t *pixels_len)
 {
@@ -46,8 +64,18 @@ int read_jpeg_gray(const char *path, int *width, int *height,
     }
 
     struct jpeg_decompress_struct cinfo;
-    struct jpeg_error_mgr         jerr;
-    cinfo.err = jpeg_std_error(&jerr);
+    struct iqa_jpeg_error_mgr     jerr;
+    uint8_t *buf = NULL;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = iqa_error_exit;
+    if (setjmp(jerr.setjmp_buffer)) {
+        /* 解码中任一致命错误落到此处: 清理后按失败返回 */
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        free(buf);
+        return -1;
+    }
     jpeg_create_decompress(&cinfo);
     jpeg_stdio_src(&cinfo, fp);
 
@@ -65,7 +93,7 @@ int read_jpeg_gray(const char *path, int *width, int *height,
     int h = (int)cinfo.output_height;
     size_t n = (size_t)w * h;
 
-    uint8_t *buf = malloc(n);
+    buf = malloc(n);
     if (!buf) {
         jpeg_destroy_decompress(&cinfo);
         fclose(fp);
