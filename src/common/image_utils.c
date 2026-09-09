@@ -648,7 +648,10 @@ static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
     const int plane_w[3] = { width, chroma_width, chroma_width };
     const int plane_h[3] = { height, chroma_height, chroma_height };
 
-    /* 5. 逐块逆量化+IDCT (系数来源: dct 缓冲或虚拟数组) */
+    /* 5. 逐块逆量化+IDCT (系数来源: dct 缓冲或虚拟数组)
+     * 分量数感知: comp_info/coef_arrays/dct->coeffs 均按实际 ncomp 分配
+     * (灰度图 dct->coeffs[1..2] 为 NULL, 硬编码 3 路会越界读 comp_info
+     *  垃圾值并解引用空指针); y_only 模式只处理 Y 平面 */
     JSAMPLE tmp_block[DCTSIZE][DCTSIZE];
     JSAMPROW tmp_rows[DCTSIZE];
     for (int i = 0; i < DCTSIZE; i++)
@@ -657,9 +660,10 @@ static int jpeg_decode_pixels_impl(struct jpeg_decompress_struct *cinfo,
     const struct jpeg_inverse_dct_replica *idct =
         (const struct jpeg_inverse_dct_replica *)cinfo->idct;
 
-    for (int c = 0; c < 3; c++) {
-        if (y_only && c > 0)
-            continue;   /* 仅亮度模式: 跳过色度块的逆量化+IDCT */
+    int ncomp_px = (cinfo->num_components >= 1 && cinfo->num_components <= 3)
+                   ? cinfo->num_components : 1;
+    int nloop = y_only ? 1 : ncomp_px;
+    for (int c = 0; c < nloop; c++) {
         jpeg_component_info *compptr = &cinfo->comp_info[c];
         JDIMENSION blocks_per_row = compptr->width_in_blocks;
         JDIMENSION blocks_per_col = compptr->height_in_blocks;

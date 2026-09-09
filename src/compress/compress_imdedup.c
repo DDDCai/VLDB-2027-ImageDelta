@@ -49,8 +49,13 @@ static int imdedup_encode_unique_dct(pipe_item_t *item,
     }
 
     int max_v = dcinfo.max_v_samp_factor;
-    int h_samp[3];
-    for (int c = 0; c < 3; c++) {
+    /* comp_info 由 libjpeg 按 num_components 分配, 访问必须以 ncomp 为界
+     * (灰度 head 只有 1 个分量槽, 越界读是未定义行为: 读到的堆垃圾若为 0,
+     *  下方 padded_bw % h_samp_c 即除零 SIGFPE) */
+    int ncomp = (dcinfo.num_components >= 1 && dcinfo.num_components <= 3)
+                ? dcinfo.num_components : 3;
+    int h_samp[3] = {1, 1, 1};
+    for (int c = 0; c < ncomp; c++) {
         h_samp[c] = dcinfo.comp_info[c].h_samp_factor;
     }
 
@@ -85,7 +90,7 @@ static int imdedup_encode_unique_dct(pipe_item_t *item,
     JBLOCKROW data_bufs[3] = {NULL, NULL, NULL};
     JBLOCKROW *jbrow_ptrs[3] = {NULL, NULL, NULL};
 
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         JDIMENSION bw = (JDIMENSION)cur_dct->blocks_w[c];
         JDIMENSION bh = (JDIMENSION)cur_dct->blocks_h[c];
         JDIMENSION padded_bw = bw;
@@ -129,9 +134,9 @@ static int imdedup_encode_unique_dct(pipe_item_t *item,
         coe[c]->dirty           = 0;
     }
 
-    coe[2]->next = coe[1];
-    coe[1]->next = coe[0];
-    coe[0]->next = NULL;
+    /* 虚拟数组链: next 指向前一分量, 灰度 (ncomp=1) 时 coe[0]->next=NULL */
+    for (int c = 0; c < ncomp; c++)
+        coe[c]->next = (c > 0) ? coe[c - 1] : NULL;
 
     jpeg_write_coefficients(&cinfo, coe);
     jpeg_finish_compress(&cinfo);
@@ -142,7 +147,7 @@ static int imdedup_encode_unique_dct(pipe_item_t *item,
     jpeg_destroy_compress(&cinfo);
     jpeg_destroy_decompress(&dcinfo);
     g_free(fake_jpeg);
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < ncomp; c++) {
         g_free(coe[c]);
         g_free(jbrow_ptrs[c]);
         g_free(data_bufs[c]);
@@ -182,10 +187,50 @@ int compress_imdedup_process(pipe_item_t *item)
         return 0;
     }
 
+    /* 0. 读取原图文件大小与末 4 字节, 作为尾部修复信息追加到指令流末尾
+     * (CMD_TAIL_FIX 记录)。恢复端 libjpeg 重编码的熵流与原图位级一致,
+     * 但部分来源编码器会在 EOI 前多写 2 字节 (全 1 填充字节 FF 00, 或
+     * 对齐重启边界时的尾部 RSTn 标记), 导致恢复文件与原图差 2 字节。
+     * 记录原图尾部信息后, 恢复端可精确还原文件级字节一致 (见
+     * restore_imdedup.c 的尾部修复逻辑)。旧恢复程序在块填满后即退出
+     * 指令循环, 会自动忽略该记录, 前后向兼容。 */
+    uint64_t orig_size = 0;
+    uint8_t tail4[4] = {0, 0, 0, 0};
+    int has_tail = 0;
+    FILE *srcfp = fopen(item->filepath, "rb");
+    if (srcfp) {
+        if (fseek(srcfp, 0, SEEK_END) == 0) {
+            long fsz = ftell(srcfp);
+            if (fsz >= 4) {
+                orig_size = (uint64_t)fsz;
+                if (fseek(srcfp, -4, SEEK_END) == 0 &&
+                    fread(tail4, 1, 4, srcfp) == 4)
+                    has_tail = 1;
+            }
+        }
+        fclose(srcfp);
+    }
+    if (!has_tail)
+        DPRINTF("[pipe_compress:imdedup] 无法读取原图尾部信息, 跳过: %s\n", filename);
+
+    size_t cmds_raw_len = item->diff.commands_len + (has_tail ? 13 : 0);
+    uint8_t *cmds_raw = (uint8_t *)g_malloc(cmds_raw_len);
+    if (!cmds_raw)
+        return -1;
+    memcpy(cmds_raw, item->diff.commands, item->diff.commands_len);
+    if (has_tail) {
+        uint8_t *t = cmds_raw + item->diff.commands_len;
+        t[0] = 0x02;  /* CMD_TAIL_FIX */
+        for (int i = 0; i < 8; i++)
+            t[1 + i] = (uint8_t)((orig_size >> (8 * i)) & 0xFF);
+        memcpy(t + 9, tail4, 4);
+    }
+
     /* 1. 编码非重复DCT块为JPEG */
     uint8_t *unique_jpeg = NULL;
     size_t unique_jpeg_len = 0;
     if (imdedup_encode_unique_dct(item, &unique_jpeg, &unique_jpeg_len) != 0) {
+        g_free(cmds_raw);
         return -1;
     }
 
@@ -196,9 +241,9 @@ int compress_imdedup_process(pipe_item_t *item)
 
     /* 2. 压缩指令流 */
     size_t cmds_comp_len = 0;
-    uint8_t *cmds_comp = compress_plane(item->diff.commands,
-                                         item->diff.commands_len,
+    uint8_t *cmds_comp = compress_plane(cmds_raw, cmds_raw_len,
                                          &cmds_comp_len);
+    g_free(cmds_raw);
     if (!cmds_comp) {
         fprintf(stderr, "[pipe_compress:imdedup] 指令流压缩失败\n");
         return -1;
