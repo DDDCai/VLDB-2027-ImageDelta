@@ -190,3 +190,7 @@ imdedup、pxdedup、jxl、mlic、xdelta
 <!-- recompress流水线是否优化？ -->
 
 统计compass的CPU占用平均值和峰值
+
+先测一下修改优先级后的4-chain
+然后测试更高的chain
+然后测试threshold

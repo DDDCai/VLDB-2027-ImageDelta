@@ -39,7 +39,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(2 5 8 11 14 17)           # 依次测试的量化系数 (pxdedup.h 编译期宏)
+QUANT_DIVS=(2 5 11)           # 依次测试的量化系数 (pxdedup.h 编译期宏)
 IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
 

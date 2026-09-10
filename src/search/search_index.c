@@ -187,19 +187,19 @@ void search_index_cleanup(void)
 gboolean search_candidate_better(const base_quality_info_t *a,
                                  const base_quality_info_t *b)
 {
-    /* 1. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高 (最高优先级:
-     *    差量方向不对称——高质量 base 的差量 ≈ 量化噪声 (高度可压),
-     *    低质量 base 的差量 ≈ 全部高频细节 (接近反压缩临界), §7.9) */
-    if (a->lum_quant_sum != b->lum_quant_sum)
-        return a->lum_quant_sum < b->lum_quant_sum;
-    /* 2. 链纯度: 无损(0) 优于 有损(1)——保证 DCT_SUB 无损链可用性;
-     *    高质量有损 base 赢过低质量无损 base 是本次序的既定权衡 */
+    /* 1. 链纯度: 无损(0) 优于 有损(1) (最高优先级: 保证 DCT_SUB
+     *    无损链的可用性) */
     if (a->state != b->state)
         return a->state < b->state;
-    /* 3. 差量链层数 (§7.7): 低者优——有损链的损失放大与恢复端递归
+    /* 2. 差量链层数 (§7.7): 低者优——有损链的损失放大与恢复端递归
      *    代价都随层数增长, 同状态候选间先保证链最短 */
     if (a->chain_depth != b->chain_depth)
         return a->chain_depth < b->chain_depth;
+    /* 3. 质量: 亮度量化表总和越小 = 量化越轻 = 质量越高
+     *    (差量方向不对称——高质量 base 的差量 ≈ 量化噪声 (高度可压),
+     *    低质量 base 的差量 ≈ 全部高频细节 (接近反压缩临界), §7.9) */
+    if (a->lum_quant_sum != b->lum_quant_sum)
+        return a->lum_quant_sum < b->lum_quant_sum;
     /* 4. 尺寸: Y 像素面积 (w×h) 越大越优先 (裁剪场景下大 base
      *    覆盖冗余更大); 不用文件字节数, 它混入压缩质量因素 */
     if (a->pixel_count != b->pixel_count)
@@ -273,7 +273,7 @@ int search_index_vote_best(const pipe_item_t *item,
             best_count = cnt;
     }
 
-    /* 第二遍: 最高票并列者中按 (高质量 > 无损 > 低层数 > 大尺寸)
+    /* 第二遍: 最高票并列者中按 (无损 > 低层数 > 高质量 > 大尺寸)
      * tie-break 选优。先到者保底填入 (信息缺失时保持确定性),
      * 后续更优者覆盖。 */
     gboolean have_best = FALSE;

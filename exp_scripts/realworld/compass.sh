@@ -39,7 +39,7 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(5 10 20 40)          # 依次测试的量化系数 (编译期宏)
+QUANT_DIVS=(10)          # 依次测试的量化系数 (编译期宏)
 COMPRESS_MODE="auto"                  # 压缩策略 (固定 auto)
 IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
@@ -59,7 +59,7 @@ declare -A DATASET_PATHS=(
 #   NUM_FEATURES=16    每张图提取的特征个数
 #   DELTA_QUANT_DIV    选择性差量: 量化系数 (diff 阶段除, restore 阶段乘回),
 #                      每轮由 QUANT_DIVS 逐个替换
-BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=2 NUM_FEATURES=16)
+BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=4 NUM_FEATURES=16)
 
 # ==================== 函数定义 ====================
 
@@ -193,18 +193,18 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         # [3/3a] 恢复: bench 法统计时延 (不生成 csv, summary 输出到
         # <数据集>/restore_results/q<量化>.txt)
         echo "[restore/bench] ${ds} (量化: ${qdiv})"
-        "${EXP_SCRIPTS}/run_restore.sh" -B \
-            -d "${COMPRESS_OUT}" \
-            -o "${RESTORE_OUT}" \
-            -s "${RESTORE_RESULTS}/q${qdiv}.txt"
+        # "${EXP_SCRIPTS}/run_restore.sh" -B \
+        #     -d "${COMPRESS_OUT}" \
+        #     -o "${RESTORE_OUT}" \
+        #     -s "${RESTORE_RESULTS}/q${qdiv}.txt"
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
         # 结果落 <数据集>/compass/iqa_results/<方法>/q<量化>.txt
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (量化: ${qdiv})"
-            "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                > "${IQA_RESULTS}/${im}/q${qdiv}.txt" 2>&1
-            echo "  结果: ${IQA_RESULTS}/${im}/q${qdiv}.txt"
+            # "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
+            #     > "${IQA_RESULTS}/${im}/q${qdiv}.txt" 2>&1
+            # echo "  结果: ${IQA_RESULTS}/${im}/q${qdiv}.txt"
         done
     done
 done

@@ -64,12 +64,12 @@ typedef struct {
 } base_quality_info_t;
 
 /* 候选优劣比较: 返回 TRUE = a 优于 b。
- * 规则 (逐级比较): 质量 (亮度量化表总和越小质量越高, 最高优先级——
- * 高质量 base 的差量方向收益最大, §7.9) → 链纯度 (无损 > 有损,
- * 保证 DCT_SUB 无损链的可用性) → 差量链层数 (小者优先, 保证有损链/
- * 恢复链最短, §7.7) → 尺寸 (Y 像素面积 w×h 越大越优先——大图做 base
- * 对裁剪变体的覆盖冗余更大; 不用文件字节数, 它混入了压缩质量因素)。
- * 全部相等返回 FALSE (保持先到先得, 结果稳定)。 */
+ * 规则 (逐级比较): 链纯度 (无损 > 有损, 最高优先级——保证 DCT_SUB
+ * 无损链的可用性) → 差量链层数 (小者优先, 保证有损链/恢复链最短,
+ * §7.7) → 质量 (亮度量化表总和越小质量越高——高质量 base 的差量
+ * 方向收益最大, §7.9) → 尺寸 (Y 像素面积 w×h 越大越优先——大图做
+ * base 对裁剪变体的覆盖冗余更大; 不用文件字节数, 它混入了压缩
+ * 质量因素)。全部相等返回 FALSE (保持先到先得, 结果稳定)。 */
 gboolean search_candidate_better(const base_quality_info_t *a,
                                  const base_quality_info_t *b);
 
@@ -78,7 +78,7 @@ void     search_index_cleanup(void);
 
 /* 特征投票匹配 (要求持锁): 每个 feature 在对应索引表中独立匹配
  * (排除自身), 统计各 filepath 命中次数, 取最多者; 最高票并列时按
- * search_candidate_better 规则选优 (高质量 > 无损 > 低层数 > 大尺寸),
+ * search_candidate_better 规则选优 (无损 > 低层数 > 高质量 > 大尺寸),
  * 被逐出的候选经常驻特征副本参与比较。
  * 返回 best 的票数 (0 = 无匹配); best_filepath 恒被填写 (无匹配为空串)。 */
 int      search_index_vote_best(const pipe_item_t *item,
