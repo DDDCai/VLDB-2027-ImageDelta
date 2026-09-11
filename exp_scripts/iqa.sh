@@ -81,6 +81,17 @@ if [ -z "${INPUT_DIR}" ] || [ -z "${ORIG_DIR}" ] || [ -z "${METHOD}" ]; then
     usage
 fi
 
+# 将传入的相对路径转为绝对路径: 脚本随后会 cd 到项目根, 否则按调用时的
+# 工作目录给出的相对路径会被重新解释, 导致目录不存在
+_abs_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *)  printf '%s\n' "${PWD}/$1" ;;
+    esac
+}
+INPUT_DIR="$(_abs_path "${INPUT_DIR}")"
+ORIG_DIR="$(_abs_path "${ORIG_DIR}")"
+
 cd "${PROJECT_ROOT}"
 
 # ---- 编译 IQA C 工具 (psnr/ssim 需要) ----

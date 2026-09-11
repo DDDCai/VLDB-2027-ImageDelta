@@ -246,24 +246,51 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     /* 有损 (SQ/旋转) base 产物无 DCT: 由重建像素 FDCT+量化反演。
      * diff 端 state 驱动分派修复后, DCT_SUB 节点的 base 恒为无损链,
      * 此分支仅对旧版 cmp 文件 (宽松链时期 DCT_SUB 挂有损 base) 兜底;
-     * 反演系数与旧流程 "编码 jpg → 解码 DCT" 逐位一致 */
+     * 反演系数与旧流程 "编码 jpg → 解码 DCT" 逐位一致。
+     *
+     * 按需反演: 只有恢复路径真的会读 base->dct 时才做。判定口径与
+     * restore_by_compass / restore_by_adaptive 的分派一致:
+     *   - METHOD_IMDEDUP (DCT 块复制) 与 compass 恒等 + DCT_SUB
+     *     (base_uni 对齐加法) 需要 base DCT → 反演;
+     *   - SIGNED_QUANT (pixel) 与旋转/翻转路径只用 base 的 Y 像素
+     *     (restore_base_y_pixels 直取 base->img) → 跳过, 反演是整图
+     *     FDCT+量化的白做开销, 还会计入恢复时延统计。 */
     if (!base_prod->dct) {
-        DPRINTF("[restore] base 产物缺 DCT, 像素反演 (旧版 cmp 兜底): %s\n",
-                cmp.base_path);
-        if (product_derive_dct(base_prod) != 0) {
-            fprintf(stderr, "[restore] base DCT 反演失败: %s\n", cmp.base_path);
-            product_free(base_prod);
-            cmp_data_free(&cmp);
-            return -1;
+        int need_dct = 1;
+        if (base_prod->img && cmp.diff_method == METHOD_COMPASS) {
+            int rot  = (cmp.flags & CMP_FLAG_COMPASS_ROT_MASK)
+                       >> CMP_FLAG_COMPASS_ROT_SHIFT;
+            int flip = (cmp.flags & CMP_FLAG_COMPASS_FLIP_MASK)
+                       >> CMP_FLAG_COMPASS_FLIP_SHIFT;
+            if (rot != 0 || flip != 0 ||
+                !(cmp.flags & CMP_FLAG_ADAPTIVE_DCT_SUB))
+                need_dct = 0;
+        }
+        if (need_dct) {
+            DPRINTF("[restore] base 产物缺 DCT, 像素反演 (旧版 cmp 兜底): %s\n",
+                    cmp.base_path);
+            if (product_derive_dct(base_prod) != 0) {
+                fprintf(stderr, "[restore] base DCT 反演失败: %s\n", cmp.base_path);
+                product_free(base_prod);
+                cmp_data_free(&cmp);
+                return -1;
+            }
+        } else {
+            DPRINTF("[restore] base 产物缺 DCT, 当前路径仅需像素, 跳过反演: %s\n",
+                    cmp.base_path);
         }
     }
 
-    /* 使用 cmp 中存储的 cur 块结构 */
+    /* 使用 cmp 中存储的 cur 块结构; 块数缺失时回退 base DCT 的块维度。
+     * 仅 DCT_SUB/IMDEDUP 等需要 DCT 的路径可能用到回退值 (此时 base
+     * DCT 已就绪); 像素路径的 base 产物无 DCT, 块数为 0 亦安全——
+     * 下游 buff 尺寸统一由 jpeg_head 的像素尺寸推导 (见
+     * decompress_pixel_diff / init_cur_pixel_buf)。 */
     int cur_bw[3], cur_bh[3];
     for (int c = 0; c < 3; c++) {
         cur_bw[c] = cmp.cur_blocks_w[c];
         cur_bh[c] = cmp.cur_blocks_h[c];
-        if (cur_bw[c] <= 0 || cur_bh[c] <= 0) {
+        if ((cur_bw[c] <= 0 || cur_bh[c] <= 0) && base_prod->dct) {
             cur_bw[c] = base_prod->dct->blocks_w[c];
             cur_bh[c] = base_prod->dct->blocks_h[c];
         }

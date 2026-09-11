@@ -60,6 +60,15 @@ typedef struct {
     uint32_t lossless_images;
     uint32_t lossy_images;
 
+    /* (4c) g_item_table LRU 逐出统计 (search 阶段, §7.2):
+     * 高水位触发; 摘除在锁内完成, 大块内存销毁移交后台回收线程锁外完成 */
+    uint32_t evict_events;        /* 触发逐出的次数 (每次至少逐出 1 条) */
+    uint64_t evict_items;         /* 累计逐出 item 数 */
+    uint64_t evict_bytes;         /* 累计逐出字节数 (est_mem 口径) */
+    uint64_t evict_hold_us;       /* 逐出临界区累计耗时 (微秒, 含摘除+交接) */
+    uint64_t evict_pending_max;   /* 待后台回收字节数峰值 */
+    uint64_t table_mem_peak;      /* g_item_table 表内占用峰值 (字节) */
+
     /* (5) 总耗时 */
     uint64_t total_elapsed_us;          /* 总耗时 (微秒) */
 
@@ -71,6 +80,16 @@ typedef struct {
 
     /* (7b) feature 子阶段耗时 (图像级流水线 S1~S5, 并行累计 CPU 时间) */
     exp_pipe_timing_t sub_pipe_timing[EXP_SUBPIPE_COUNT];
+
+    /* (7c) 特征投票规模: 一次投票 = NUM_FEATURES 次桶查询 + 逐候选建
+     * match_counter + 并列候选逐个查表比较, 代价正比于被扫到的桶条目总数。
+     * 桶长由 FEATURE_BUCKET_MAX_LEN 在写入侧封顶, 故该组计数既反映索引
+     * 规模, 也用于核对"投票代价与数据集规模解耦"这一性质。 */
+    uint64_t vote_bucket_total;     /* 累计扫到的桶条目数 */
+    uint64_t vote_bucket_max;       /* 单次投票扫到的桶条目数峰值 */
+    uint64_t vote_cand_total;       /* 累计候选 (match_counter 条目) 数 */
+    uint64_t vote_cand_max;         /* 单次投票候选数峰值 */
+    uint32_t vote_count;            /* 投票次数 */
 
     /* 调试统计: 差量分布直方图 (DEBUG_DIFF_DISTRIBUTION) */
     uint64_t diff_hist[256];            /* 差量值直方图 */

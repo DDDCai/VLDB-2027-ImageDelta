@@ -22,6 +22,22 @@ CHAIN_MAX_DEPTH ?= 8
 # 选择性差量: 像素差量量化除数 (diff 阶段除, restore 阶段乘回)
 DELTA_QUANT_DIV ?= 10
 
+# 特征索引单桶最大长度: 桶 = 同一特征值下的图片列表。达到上限后不再向
+# 该桶添加图片 (该特征值已被大量图片共享, 无区分度)。它直接决定单次
+# 投票的代价上界 = NUM_FEATURES × 该值, 从而决定 search 持锁时长
+# (以及 diff/write 的等锁时长)。调小 = 更快, 但同值候选变少 (极端情况下
+# 依赖该特征值凑够票数的匹配会消失, 压缩率可能略降)。
+FEATURE_BUCKET_MAX_LEN ?= 64
+
+# g_item_table LRU 逐出水位 (占内存上限的百分比):
+#   高水位 = 触发逐出的阈值; 低水位 = 逐出目标 (逐到该水位为止)。
+# 高水位留余量避免"贴顶锯齿"; 低水位越低 → 常驻缓存越小 → 被逐出的 base
+# 再次被匹配时触发的 reload 越多 (重读+重解码), 是"缓存命中率 ↔ 内存"
+# 的权衡点。须满足 低水位 < 高水位 (编译期 _Static_assert 校验)。
+# 内存上限 ITEM_TABLE_MAX_MEMORY 由 exp_scripts/build.sh 自动探测传入。
+ITEM_TABLE_HIGH_WATERMARK_PCT ?= 90
+ITEM_TABLE_LOW_WATERMARK_PCT  ?= 50
+
 # 特征窗口计算并行化 (OpenMP, 按窗口列并行; 0=关闭, 1=开启)
 USE_OPENMP ?= 0
 

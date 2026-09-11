@@ -1001,13 +1001,12 @@ int jpeg_encode_pixels_to_dct_direct(const uint8_t *y, const uint8_t *cb, const 
         return -1;
     }
 
-    jvirt_barray_ptr *src_coef = jpeg_read_coefficients(&dcinfo);
-    if (!src_coef) {
-        fprintf(stderr, "[image_utils] 读取假JPEG系数引用失败\n");
-        jpeg_destroy_decompress(&dcinfo);
-        g_free(fake_jpeg);
-        return -1;
-    }
+    /* 注意: 不调用 jpeg_read_coefficients。假 JPEG 的扫描数据只有 1 字节,
+     * 熵解码立刻撞上 EOI, libjpeg 报 "Corrupt JPEG data: premature end of
+     * data segment" 警告 (链上像素产物反演 base DCT 时每图一条); 且会
+     * 污染 dcinfo 的 Huffman/entropy 状态 (同 jpeg_encode_dct_to_mem 的
+     * 规避注释)。本函数只需要 dcinfo 的 comp_info/量化表等 header 参数,
+     * jpeg_read_header 后即已就绪。 */
 
     int max_h = dcinfo.max_h_samp_factor;
     int max_v = dcinfo.max_v_samp_factor;

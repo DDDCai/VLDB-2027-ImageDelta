@@ -40,13 +40,11 @@ static int imdedup_encode_unique_dct(pipe_item_t *item,
         return -1;
     }
 
-    jvirt_barray_ptr *src_coef = jpeg_read_coefficients(&dcinfo);
-    if (!src_coef) {
-        fprintf(stderr, "[pipe_compress:imdedup] 读取假JPEG系数引用失败\n");
-        jpeg_destroy_decompress(&dcinfo);
-        g_free(fake_jpeg);
-        return -1;
-    }
+    /* 注意: 不调用 jpeg_read_coefficients。假 JPEG 的扫描数据只有 1 字节,
+     * 熵解码立刻撞上 EOI, libjpeg 报 "Corrupt JPEG data: premature end of
+     * data segment" 警告, 且会污染 dcinfo 的 Huffman/entropy 状态 (同
+     * jpeg_encode_dct_to_mem 的规避注释)。本函数只需要 dcinfo 的
+     * comp_info/量化表等 header 参数, jpeg_read_header 后即已就绪。 */
 
     int max_v = dcinfo.max_v_samp_factor;
     /* comp_info 由 libjpeg 按 num_components 分配, 访问必须以 ncomp 为界

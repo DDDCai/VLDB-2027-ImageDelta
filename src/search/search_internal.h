@@ -85,7 +85,10 @@ int      search_index_vote_best(const pipe_item_t *item,
                                 char *best_filepath, size_t best_size);
 
 /* 入库配套: 特征加入全部索引表 + 保存常驻特征副本 (要求持锁)。
- * 副本已存在时 (reload/交换后的重 publish) 继承其 child_count。 */
+ * 副本已存在时 (reload/交换后的重 publish) 继承其 child_count。
+ * 单桶长度受 FEATURE_BUCKET_MAX_LEN 封顶: 桶满后拒收新图片 (该特征值已被
+ * 大量图片共享, 无区分度), 使单次投票代价与数据集规模解耦——这是 search
+ * 持锁时长 (以及 diff/write 等锁时长) 不再随链条深度增长的前提。 */
 void     search_index_publish(pipe_item_t *item);
 
 /* 从全部特征索引表移除 item 的特征条目, 并删除常驻特征副本
@@ -131,7 +134,8 @@ pipe_item_t *search_item_table_find(const char *filepath);
 pipe_item_t *search_item_table_hold(const char *filepath);
 
 /* item 正常入库: ref_count = 2 (表 + pipeline), 移到 LRU 链头,
- * 计入内存统计, 超限则 LRU 逐出最近最少访问的 50% (要求持锁) */
+ * 计入内存统计; 越过高水位则 LRU 逐出至低水位——锁内只做摘除 (O(条数)),
+ * 大块内存销毁移交后台回收线程锁外完成 (要求持锁) */
 void         search_item_table_store(pipe_item_t *item);
 
 /* 精确移除单个 item (要求持锁): 释放表持有的引用 (ref_count--),
@@ -145,7 +149,9 @@ void         search_item_table_remove(pipe_item_t *item);
  * base 必已重新入库, NULL 由调用方按现有失败路径降级。 */
 pipe_item_t *search_item_table_acquire(const char *filepath);
 
-/* 释放引用, 降为 0 时销毁 (内部自行加锁, 不得持锁调用) */
+/* 释放引用, 降为 0 时销毁 (内部自行加锁, 不得持锁调用)。
+ * 不在此触发逐出: release 常落在 reload 完成、打回 cur 尚未回到 search
+ * 的窗口内, 此刻逐出会抽走刚 reload 的 base → reload 活锁 */
 void         search_item_table_release(pipe_item_t *item);
 
 /* ============================================================

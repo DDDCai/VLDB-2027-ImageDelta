@@ -19,6 +19,8 @@
 /* NUM_FEATURES 个独立哈希表: 每个 feature 索引一个表 */
 static GHashTable *g_feat_tables[NUM_FEATURES];
 
+_Static_assert(FEATURE_BUCKET_MAX_LEN >= 1, "特征索引桶长上限必须 >= 1");
+
 /* filepath → item_feature_record_t* (常驻特征副本, 永不逐出) */
 static GHashTable *g_feat_records;
 
@@ -39,9 +41,17 @@ static void free_int_value(gpointer p)
 }
 
 /**
- * insert_feature - 将 feature 插入指定哈希表
- * 使用 steal 先取出旧条目 (不触发 destroy), 避免与 new_full 的 value_destroy 冲突
- * steal 后手动释放旧 key, 防止内存泄漏
+ * insert_feature - 将 feature 插入指定哈希表 (受 FEATURE_BUCKET_MAX_LEN 限制)
+ *
+ * 桶长上限: 同一特征值下的图片列表长度达到 FEATURE_BUCKET_MAX_LEN 后,
+ * **不再向该桶添加新图片**。这类特征值已被大量图片共享 (aHash 对亮度缩放
+ * 不变, 平滑/渐变/背景只产生少数几种通用位图), 已无区分度——对桶内每张图
+ * 只均匀贡献 1 票 (噪声), 却让每次投票的代价随数据集线性增长。丢弃插入后
+ * 投票代价上界 = NUM_FEATURES × FEATURE_BUCKET_MAX_LEN, 与数据集规模解耦;
+ * 保留先到先得, 结果确定。
+ *
+ * 使用 steal 先取出旧条目 (不触发 destroy), 避免与 new_full 的 value_destroy
+ * 冲突; steal 后手动释放旧 key, 防止内存泄漏。
  */
 static void insert_feature(GHashTable *feat_table,
                            const feature_t *feat,
@@ -52,6 +62,16 @@ static void insert_feature(GHashTable *feat_table,
 
     GList *existing = g_hash_table_lookup(feat_table, key);
     if (existing) {
+        /* 数到上限即止 (桶长已被上限约束, 代价 O(FEATURE_BUCKET_MAX_LEN)) */
+        guint n = 0;
+        for (GList *l = existing; l; l = l->next) {
+            if (++n >= FEATURE_BUCKET_MAX_LEN) break;
+        }
+        if (n >= FEATURE_BUCKET_MAX_LEN) {
+            g_free(key);   /* key 未入库, 手动释放 (value 侧不动) */
+            return;
+        }
+
         /* steal: 取出旧条目但不触发 key/value 的 destroy 回调,
          * 然后手动释放旧 key (steal 后旧 key 无人释放) */
         gpointer old_key = NULL;
@@ -73,11 +93,13 @@ static void insert_feature(GHashTable *feat_table,
 static void lookup_and_count(GHashTable *feat_table,
                              const feature_t *feat,
                              const char *self_filepath,
-                             GHashTable *match_counter)
+                             GHashTable *match_counter,
+                             uint64_t *scanned)
 {
     GList *filepaths = g_hash_table_lookup(feat_table, feat);
     for (GList *l = filepaths; l; l = l->next) {
         const char *fp = (const char *)l->data;
+        (*scanned)++;   /* 投票规模统计: 累计扫过的桶条目数 */
         if (strcmp(fp, self_filepath) == 0)
             continue;
         int *count = g_hash_table_lookup(match_counter, fp);
@@ -216,6 +238,20 @@ static uint64_t pixel_area(const image_t *img)
 }
 
 /**
+ * item_pixel_count - base 优选的 Y 像素面积 (尺寸 tie-break 依据)
+ *
+ * 有像素图取 Y 平面宽×高; 不解码像素的方法 (IMDEDUP) 取 dct_decode
+ * 阶段按 SOF 尺寸预填的 pixel_count——两者同源 (均为 SOF 尺寸)。
+ * 否则无像素方法的面积恒为 0, 尺寸级比较退化为恒相等 (先到先得)。
+ */
+static uint64_t item_pixel_count(const pipe_item_t *item)
+{
+    if (item->image)
+        return pixel_area(item->image);
+    return item->pixel_count;
+}
+
+/**
  * lookup_candidate_info - 取候选者的优选比较信息 (要求持锁)
  * 优先取表中 item 的实时值 (state 经 write 权威化); item 已被 LRU
  * 逐出时回退常驻特征副本 (state 为 search 预判态, 偏差只会"更无损")。
@@ -229,7 +265,7 @@ static gboolean lookup_candidate_info(const char *filepath,
         out->state = item->state;
         out->chain_depth = item->chain_depth;
         out->lum_quant_sum = item->lum_quant_sum;
-        out->pixel_count = pixel_area(item->image);
+        out->pixel_count = item_pixel_count(item);
         return TRUE;
     }
 
@@ -250,6 +286,8 @@ int search_index_vote_best(const pipe_item_t *item,
 {
     best_filepath[0] = '\0';
 
+    uint64_t scanned = 0;
+
     GHashTable *match_counter = g_hash_table_new_full(
         g_str_hash, g_str_equal,
         g_free,          /* key destroy: g_strdup 的字符串 */
@@ -259,8 +297,17 @@ int search_index_vote_best(const pipe_item_t *item,
     /* 每个 feature 在其对应的哈希表中匹配 (排除自身) */
     for (int i = 0; i < NUM_FEATURES; i++) {
         lookup_and_count(g_feat_tables[i], &item->features[i],
-                         item->filepath, match_counter);
+                         item->filepath, match_counter, &scanned);
     }
+
+    /* 投票规模统计: 扫到的桶条目总数与候选数直接反映索引膨胀程度
+     * (索引永不逐出; 链条越深 → 被 publish 的图越多 → 代价越高) */
+    uint64_t cand = (uint64_t)g_hash_table_size(match_counter);
+    g_exp_stats.vote_bucket_total += scanned;
+    g_exp_stats.vote_cand_total   += cand;
+    if (scanned > g_exp_stats.vote_bucket_max) g_exp_stats.vote_bucket_max = scanned;
+    if (cand    > g_exp_stats.vote_cand_max)   g_exp_stats.vote_cand_max   = cand;
+    g_exp_stats.vote_count++;
 
     /* 第一遍: 找最高票数 */
     int best_count = 0;
@@ -306,7 +353,9 @@ int search_index_vote_best(const pipe_item_t *item,
 
 void search_index_publish(pipe_item_t *item)
 {
-    /* [DBG] publish 前检测桶中是否已有本 filepath (重复 publish 检测) */
+#if DEBUG_PRINTF
+    /* [DBG] publish 前检测桶中是否已有本 filepath (重复 publish 检测)。
+     * 该检查是 O(桶长) 全链表扫描且被调用在锁内, 仅调试构建保留 */
     for (int i = 0; i < NUM_FEATURES; i++) {
         GList *l = (GList *)g_hash_table_lookup(g_feat_tables[i], &item->features[i]);
         for (; l; l = l->next) {
@@ -317,6 +366,7 @@ void search_index_publish(pipe_item_t *item)
             }
         }
     }
+#endif
 
     /* 将当前图片的特征分别加入对应的哈希表 */
     for (int i = 0; i < NUM_FEATURES; i++) {
@@ -338,7 +388,7 @@ void search_index_publish(pipe_item_t *item)
     rec->state = item->state;
     rec->chain_depth = item->chain_depth;
     rec->lum_quant_sum = item->lum_quant_sum;
-    rec->pixel_count = pixel_area(item->image);
+    rec->pixel_count = item_pixel_count(item);
     rec->width  = item->image ? item->image->width  : 0;
     rec->height = item->image ? item->image->height : 0;
     rec->child_count = child_count;
@@ -377,7 +427,8 @@ static void feature_bucket_remove(GHashTable *feat_table,
 
 void search_index_remove(pipe_item_t *item)
 {
-    /* [DBG] remove 前取副本特征快照 (publish 时的特征) */
+#if DEBUG_PRINTF
+    /* [DBG] remove 前取副本特征快照 (publish 时的特征); 仅调试构建保留 */
     item_feature_record_t *rec_dbg =
         (item_feature_record_t *)g_hash_table_lookup(g_feat_records, item->filepath);
     feature_t snap_dbg[NUM_FEATURES];
@@ -386,6 +437,7 @@ void search_index_remove(pipe_item_t *item)
         memcpy(snap_dbg, rec_dbg->features, sizeof(snap_dbg));
         have_snap = 1;
     }
+#endif
 
     for (int i = 0; i < NUM_FEATURES; i++) {
         feature_bucket_remove(g_feat_tables[i], &item->features[i],
@@ -393,6 +445,7 @@ void search_index_remove(pipe_item_t *item)
     }
     g_hash_table_remove(g_feat_records, item->filepath);
 
+#if DEBUG_PRINTF
     /* [DBG] 用副本快照特征查 16 表残留 (remove 后不应再有本 filepath) */
     if (have_snap) {
         for (int i = 0; i < NUM_FEATURES; i++) {
@@ -408,6 +461,7 @@ void search_index_remove(pipe_item_t *item)
     } else {
         fprintf(stderr, "[DBG-NOREC] %s\n", item->filepath);
     }
+#endif
 }
 
 /* ============================================================

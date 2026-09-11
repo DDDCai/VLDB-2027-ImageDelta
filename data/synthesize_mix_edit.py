@@ -11,10 +11,11 @@ synthesize_mix_edit.py
      corner（3% 角标）/ small（10% 徽标）/ large（25% 大图案）
   2. 裁剪：1/2 概率裁剪；一旦裁剪，1/4 概率选裁剪面积
      1/32、1/16、1/8、1/4（四边各裁 x 像素，被剪掉面积占比 ≈ 该比例）
-  3. 旋转：1/2 概率旋转；一旦旋转，1/3 概率选顺时针角度 90/180/270
-  4. 翻转：1/2 概率水平翻转
-  5. 质量：一定改变，各 1/4 概率选 delta ∈
-     0（仅重编码 reencode）/ 5 / 10 / 20（生成质量 = 原图 Q - delta）
+  3. 几何变换（旋转与翻转合并为一次"变换"）：1/2 概率触发变换；
+     一旦触发，必定顺时针旋转（1/3 概率选角度 90/180/270），
+     且其中 1/2 概率同时水平翻转
+  4. 质量：一定改变，1/3 概率选 delta ∈ 5 / 10 / 20
+     （生成质量 = 原图 Q - delta，不含仅重编码 reencode）
 
 处理顺序：叠加图案 -> 裁剪 -> 旋转 -> 水平翻转 -> 按 Q-delta 保存（4:2:0）。
 
@@ -22,9 +23,9 @@ synthesize_mix_edit.py
   原名    = 原图文件名（不含扩展名）
   overlay = none/corner/small/large
   crop    = none/1-32/1-16/1-8/1-4（'/' 写作 '-'）
-  rot     = 0/90/180/270
+  rot     = 0/90/180/270（0 表示未触发变换，即未旋转）
   flip    = 0/1
-  q       = 实际使用的质量偏移 delta（0/5/10/20）
+  q       = 实际使用的质量偏移 delta（5/10/20）
 
 注意：输出目录默认是输入目录的子目录（mix/edit/），输入仅按非递归方式
 读取 mix/ 顶层的图片文件，因此不会把生成的编辑图再次当作输入。
@@ -79,8 +80,8 @@ CROP_CHOICES = [
     ("1-4", 1 / 4),
 ]
 
-# 质量下降选项（delta：生成质量 = 原图 Q - delta；0 表示仅重编码）
-QUALITY_DELTAS = [0, 5, 10, 20]
+# 质量下降选项（delta：生成质量 = 原图 Q - delta；各 1/3 概率）
+QUALITY_DELTAS = [5, 10, 20]
 
 # 叠加参数（与 synthesize_overlay.py / synthesize_oi_dct.py 默认一致）
 TEXT = "SAMPLE"
@@ -95,11 +96,14 @@ def decide_params(rng: random.Random):
     overlay = rng.choice(OVERLAY_CHOICES) if rng.random() < 0.5 else None
     # 2. 裁剪：1/2 概率裁剪；一旦裁剪，1/4 概率选面积
     crop_tag, crop_ratio = rng.choice(CROP_CHOICES) if rng.random() < 0.5 else (None, 0.0)
-    # 3. 旋转：1/2 概率旋转；一旦旋转，1/3 概率选 90/180/270
-    rot = rng.choice([90, 180, 270]) if rng.random() < 0.5 else 0
-    # 4. 翻转：1/2 概率水平翻转
-    flip = 1 if rng.random() < 0.5 else 0
-    # 5. 质量：一定改变，各 1/4 概率选 0(reencode)/5/10/20
+    # 3. 几何变换（旋转/翻转合并）：1/2 概率触发；
+    #    一旦触发必定旋转（1/3 概率选 90/180/270），且 1/2 概率再水平翻转
+    if rng.random() < 0.5:
+        rot = rng.choice([90, 180, 270])
+        flip = 1 if rng.random() < 0.5 else 0
+    else:
+        rot, flip = 0, 0
+    # 4. 质量：一定改变，各 1/3 概率选 5/10/20
     delta = rng.choice(QUALITY_DELTAS)
     return overlay, crop_tag, crop_ratio, rot, flip, delta
 

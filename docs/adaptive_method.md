@@ -202,7 +202,11 @@ flowchart TD
 | `CMP_FLAG_ADAPTIVE_DCT_SUB` | 0x0002 | 标记 DCT_SUB 路径 | image_dedup.h |
 | `OVERFLOW_THRESHOLD` | 127 | int8 溢出判定 | diff_common.h |
 | `CHAIN_MAX_DEPTH` | 8 | 差量链最大层数 M（第 M 层不入特征索引，见 §7.7） | image_dedup.h |
+| `FEATURE_BUCKET_MAX_LEN` | 64 | 特征索引单桶最大长度（满则拒收，见 §7.3.1） | config.mk |
 | `MAX_RESTORE_DEPTH` | 64 | 恢复差量链递归深度上限（防引用环） | restore.c |
+| `ITEM_TABLE_MAX_MEMORY` | 机器内存 70% − 5GiB | g_item_table 内存上限（build.sh 自动探测） | build.sh / image_dedup.h |
+| `ITEM_TABLE_HIGH_WATERMARK_PCT` | 90 | 逐出触发水位（占内存上限百分比，见 §7.2） | config.mk |
+| `ITEM_TABLE_LOW_WATERMARK_PCT` | 70 | 逐出目标水位（须低于高水位） | config.mk |
 
 ---
 
@@ -238,7 +242,7 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 
 **场景边界（设计决策）**：匹配/压缩仅支持**单次运行**——特征索引不持久化，运行内 jpg 永不删除（删除是运行结束后外部行为），故 reload 的重读目标（输入 jpg）在运行内必然存在；跨运行匹配与"从 cmp 递归 reload"明确不做，增量需求以"运行前物化"应对。下述打回机制只需面对运行内的 LRU 逐出。
 
-`g_item_table` 受 `ITEM_TABLE_MAX_MEMORY` 限制，超限按 LRU 逐出 50%（**特征索引与特征副本永不逐出**，被逐出的 base 仍可被匹配到）。当 cur 匹配到的 base 已被逐出时，不再在 diff 阶段就地重读文件，而是**打回流水线头部重载**：
+`g_item_table` 受 `ITEM_TABLE_MAX_MEMORY` 限制：占用超过高水位（`ITEM_TABLE_HIGH_WATERMARK_PCT`，默认 90%）即按 LRU 逐出到低水位（`ITEM_TABLE_LOW_WATERMARK_PCT`，默认 70%）。逐出拆成两段以削掉 search 的停顿尖峰——**锁内只做摘除**（判定 `ref_count==1` 与摘链/移表必须原子，否则并发 `hold` 会 use-after-free；每条都是 O(1) 指针操作，耗时只与条数相关），**大块内存的销毁移交后台回收线程在锁外完成**（`image/dct/jpeg_head` 的 free 才是逐出里真正的耗时项：大块 munmap + TLB shootdown；原实现一次在锁内逐出 50% 并 free 全部缓冲）。交接走无界 `GAsyncQueue`（push 不阻塞，生产端永不等回收线程，无死锁环）；触发与目标口径都只看表内占用，待回收字节仅作观测统计（若计入触发条件，回收线程稍有滞后就会持续触发并把缓存抽空，使刚 reload 回来的 base 在等到打回的 cur 之前又被逐出，形成 reload 活锁）。逐出只由 store 触发（release 落在 reload 窗口内，触发同样会引起上述活锁）。**特征索引与特征副本永不逐出**，被逐出的 base 仍可被匹配到。当 cur 匹配到的 base 已被逐出时，不再在 diff 阶段就地重读文件，而是**打回流水线头部重载**：
 
 0. **reload 前预判（副本通道，零 IO 成本）**：打回前先用常驻特征副本（`item_feature_record_t`：特征字段/宽高/state，永不逐出）做一次判定——变换检测 votes 门控与纯 DCT 模式的无损条件所需的全部信息都在副本中，且 reload 后重查的正式判定信息源与此**相同**（特征与 state 经 `record_restore` 从副本恢复，宽高是同文件的确定性解码值），预判结果与重查判定恒一致。预判为"不可靠匹配"（votes<2，各模式同理）或"纯 DCT 模式下不可压缩"（无损条件不满足）时直接按未匹配入库：该 reload 必然白费（重查后同样否决），免去 base 的读取+解码与 cur 的整圈打回；预判通过才进入下述打回流程，重查后的完整判定（角色交换/state 分派）不变。时序安全：逐出仅取 `ref_count==1` 的 item（write 已完成的静止 item），其副本 state 在逐出后不再被 write 路径修改，预判读到的即权威值。宽高为 0（imdedup 无像素，对应 `image==NULL` 门控）时无从检测，维持打回路径。
 1. 首个触发者：向 read 发 BASE 请求（base 路径），并把自己作为 CUR 请求打回；后续触发者（base 正在 reload）只打回自己。
@@ -257,6 +261,14 @@ write 阶段在写 cmp 文件前比较 `diff.compressed_len` 与 `orig_jpg_size`
 - **可行性**：检测仅依赖双方特征字段与 base 宽高（不需要 DCT/像素数据），且特征只读——search/diff 两时刻输入相同，预计算与原判定逐条一致。宽高同时保存于常驻特征副本（`item_feature_record_t.width/height`），base 被逐出时 `search_transform_detect_record` 用副本在 reload 前预判（§7.2 步骤 0）——reload 恢复的特征来自同一副本、宽高是同文件的确定性解码值，信息源逐位相同，预判与重查判定结果恒一致。
 - **votes < 2**（变换投票不足）：在 search 即按未匹配处理——清 `match_filepath`、状态记无损（原图保留）、正常入库。**base 引用必须在锁外释放**：`pipe_search_put_item` 内部会加 `g_db_mutex`，锁内调用即非递归锁自死锁（search 全程持锁）。
 - **回归性质**：检测输入在两个时刻相同且只读，迁移前后 diff 路径分布应逐图一致（可用于回归比对）。
+
+### 7.3.1 特征索引桶长上限（`FEATURE_BUCKET_MAX_LEN`）
+
+**问题**：索引结构是"特征值 → 图片 filepath 列表"（桶），投票时对 `NUM_FEATURES` 个特征值各查一次桶并逐条计数，故单次投票代价 ∝ 桶长。而 aHash 只做"子窗口和 > 均值"的 64-bit 位图比较，**对亮度缩放不变**：平滑区、渐变、背景、水印这类内容在不同图片里只产生**少数几种通用位图**（而非 2^64 上均匀取值）。又因特征选择取的是 `k×hash+b` 的 **argmin**（`select_features_scalar`/AVX512 实现；§1.3 与 `feature_common.h` 注释写的是"最大值"，两者不一致），argmin 被这些低熵通用模式吸引 → **大量无关图片选中同一特征值**。实测 imagepulsev2 3000 张子集：最长桶 384 条（13%），平均每次投票要扫 158 个桶条目、生成 146 个候选（一次投票只查 16 个桶）。桶长随数据集规模线性增长 ⇒ 投票退化为 O(N) ⇒ search 持 `g_search_mutex` 的时间线性增长 ⇒ 同一把锁上的 diff（取/还 base）与 write（回退/层数修正）一起被拖慢；链条越深，被 publish 进索引的图越多（M=2 每组成员只有链头进索引，M=4 则深度 1/2/3 全进），桶越长、越慢。
+
+**对策**：在写入侧封顶——同一特征值的桶达到 `FEATURE_BUCKET_MAX_LEN`（默认 64）后**不再向该桶添加图片**（先到先得，结果确定）。这类特征值已无区分度：它对桶内每张图只均匀贡献 1 票（噪声），继续堆积只增代价。封顶后单次投票代价上界 = `NUM_FEATURES × FEATURE_BUCKET_MAX_LEN`，与数据集规模解耦；代价是同值候选变少，极端情况下依赖该特征值凑够票数的匹配会消失（压缩率可能微降）。
+
+**度量**：报告新增「特征投票规模」（投票次数、平均/峰值扫桶条目与候选数）。单次投票的条目上界 = `NUM_FEATURES × FEATURE_BUCKET_MAX_LEN`，故对比不同数据集/链条深度下这组数字是否恒定，即可核对"投票代价与数据集规模解耦"是否成立。
 
 ### 7.4 压缩状态二态（链纯度，宽松链策略）
 

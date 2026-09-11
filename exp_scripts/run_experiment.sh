@@ -108,8 +108,8 @@ run_single() {
     # 编译 (已剥离为独立脚本 build.sh: 自动探测 ITEM_TABLE_MAX_MEMORY,
     # 传入 METHOD= 时自动 clean 后全量重编。需要每个实验用各自 METHOD
     # 独立编译时取消注释)
-    # echo "[1/4] 编译 (METHOD=${id})..."
-    # "${SCRIPT_DIR}/build.sh" METHOD="${id}"
+    echo "[1/4] 编译 (METHOD=${id})..."
+    "${SCRIPT_DIR}/build.sh" METHOD="${id}"
 
     # 压缩 + 统计: 委托给独立压缩脚本 run_compress.sh (其他实验亦可直接调用)
     # 该脚本会: 清空并重建输出目录 -> 压缩 (日志: compress.log) -> 打印统计框图
@@ -121,7 +121,7 @@ run_single() {
 
     # 恢复 (已剥离为独立脚本 run_restore.sh: 默认批量恢复, 加 -B 为
     # bench_restore 时延基准。其他实验亦可直接调用; 取消注释以启用)
-    # "${SCRIPT_DIR}/run_restore.sh" -d "${out_dir}" -o "${restore_dir}"
+    "${SCRIPT_DIR}/run_restore.sh" -d "${out_dir}" -o "${restore_dir}"
 
     echo ""
 }

@@ -89,6 +89,27 @@ int pipe_decode_dct_process(pipe_item_t *item)
      * 下游 diff/compress 直接消费, 不再重复解析 head */
     item->ncomp = (uint8_t)cinfo.num_components;
 
+    /* base 优选元数据同款预采集 (纯 header 信息, 不解码像素):
+     *   - lum_quant_sum: Y 分量量化表总和 (越大 = 量化越狠 = 质量越低);
+     *   - pixel_count:   Y 像素面积 (SOF 宽×高), 尺寸 tie-break 依据。
+     * 在此统一采集后, 像素解码阶段空走的方法 (IMDEDUP) 也获得非零
+     * 值——原先它们两项恒为 0, base 优选的质量/尺寸级退化为先到先得。 */
+    {
+        int tbl_no = cinfo.comp_info[0].quant_tbl_no;
+        const JQUANT_TBL *tbl = (tbl_no >= 0 && tbl_no < NUM_QUANT_TBLS)
+                              ? cinfo.quant_tbl_ptrs[tbl_no] : NULL;
+        uint64_t sum = 0;
+        if (tbl) {
+            for (int i = 0; i < 64; i++)
+                sum += tbl->quantval[i];
+        } else {
+            fprintf(stderr, "[pipe_dct_decode] 亮度量化表缺失: %s\n", item->filepath);
+        }
+        item->lum_quant_sum = sum;
+        item->pixel_count = (uint64_t)cinfo.image_width
+                          * (uint64_t)cinfo.image_height;
+    }
+
     /* 提取 JPEG 头部 (像素 pipe 重建 cinfo / 恢复模式重编码用) */
     if (jpeg_extract_head(item->raw_data, item->raw_size,
                           &item->jpeg_head, &item->jpeg_head_len) != 0) {
@@ -165,22 +186,8 @@ int pipe_decode_pixel_process(pipe_item_t *item)
         return -1;
     }
 
-    /* 亮度分量量化表总和 (base 优选依据, 见 pipe_item_t.lum_quant_sum):
-     * 量化值总和越大 = 量化越狠 = 质量越低。cinfo 在此已就绪,
-     * 直接读分量 0 (Y) 引用的量化表求和, 无需再解析 jpeg_head。 */
-    {
-        int tbl_no = cinfo.comp_info[0].quant_tbl_no;
-        const JQUANT_TBL *tbl = (tbl_no >= 0 && tbl_no < NUM_QUANT_TBLS)
-                              ? cinfo.quant_tbl_ptrs[tbl_no] : NULL;
-        uint64_t sum = 0;
-        if (tbl) {
-            for (int i = 0; i < 64; i++)
-                sum += tbl->quantval[i];
-        } else {
-            fprintf(stderr, "[pipe_pixel_decode] 亮度量化表缺失: %s\n", item->filepath);
-        }
-        item->lum_quant_sum = sum;
-    }
+    /* 注: lum_quant_sum / pixel_count 已在 dct_decode 阶段预采集
+     * (纯 header 信息, 不解码像素), 此处不再重复计算 */
 
     int ret = jpeg_decode_pixels_from_dct_coeffs(&cinfo, item->dct, &item->image);
 

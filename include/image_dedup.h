@@ -64,6 +64,32 @@
 #define ITEM_TABLE_MAX_MEMORY  (64ULL * 1024 * 1024 * 1024)
 #endif
 
+/* 特征索引单桶最大长度 (config.mk 可调)。
+ * 索引结构: 特征值 → 该值下所有图片的 filepath 列表 ("桶")。投票时对
+ * NUM_FEATURES 个特征值各查一次桶并逐条计数, 故单次投票代价正比于桶长。
+ * aHash 对亮度缩放不变, 平滑/渐变/背景这类内容在不同图片里只产生少数几种
+ * "通用位图" → 某些特征值会被大量无关图片共享 (实测 3000 张子集里最长桶
+ * 384 条, 占 13%): 桶长随数据集规模线性增长, 投票退化为 O(N), search 持
+ * g_search_mutex 的时间随之线性增长, 并把 diff/write 一起拖慢。
+ * 达到上限后**不再向该桶添加图片**: 这类特征值已无区分度 (对桶内每张图
+ * 各贡献 1 票均匀噪声), 继续堆积只增代价。先到先得, 结果确定。 */
+#ifndef FEATURE_BUCKET_MAX_LEN
+#define FEATURE_BUCKET_MAX_LEN  64
+#endif
+
+/* LRU 逐出水位 (占内存上限的百分比, config.mk 可调):
+ * 占用超过高水位即触发逐出, 逐出到低水位为止 (而非原"一次逐出 50%"的
+ * 贴顶锯齿)。高水位留出余量, 使逐出发生时 search 临界区只做 O(条数) 的
+ * 摘除; 低水位不宜过低——缓存越小, 被逐出的 base 再次被匹配到时触发的
+ * reload 越多 (重读 + 重解码 + cur 整圈打回), 是"缓存命中率 ↔ 内存"的
+ * 权衡点。约束: 低水位 < 高水位 (search_item_table.c 有 _Static_assert)。 */
+#ifndef ITEM_TABLE_HIGH_WATERMARK_PCT
+#define ITEM_TABLE_HIGH_WATERMARK_PCT  90
+#endif
+#ifndef ITEM_TABLE_LOW_WATERMARK_PCT
+#define ITEM_TABLE_LOW_WATERMARK_PCT   50
+#endif
+
 /* 差量链最大层数 M (§7.7, config.mk 可调): 未压缩原图 = 第 1 层, 以第 n 层为 base 的
  * 图 = 第 n+1 层。第 M 层的图不得加入特征索引 (不允许再被当作 base,
  * 因此也不必存入 g_item_table)。层数记录只会虚高不会虚低 (write 回退
@@ -340,10 +366,15 @@ struct pipe_item_s {
     gint      ref_count;
     int       reload_state;    /* reload_state_t: reload 打回机制状态 */
 
-    /* 亮度分量量化表总和 (pixel_decode 阶段从 jpeg_head 采集)。
+    /* 亮度分量量化表总和 (dct_decode 阶段从 header 采集)。
      * 总和越大 = 量化越狠 = 质量越低。search 阶段用于 base 优选:
      * 并列候选 tie-break 与 base/cur 角色交换的"高质量"比较。 */
     uint64_t  lum_quant_sum;
+
+    /* Y 像素面积 (SOF 宽×高, dct_decode 阶段从 header 采集)。
+     * search base 优选的尺寸 tie-break 依据; 与 lum_quant_sum 同款
+     * 预采集, 不解码像素的方法 (IMDEDUP) 也获得非零值, 不依赖 image。 */
+    uint64_t  pixel_count;
 
     /* JPEG 分量数 (dct_decode 阶段从 cinfo 采集): 1=灰度, 3=YCbCr。
      * 解码时已知的事实随 item 传播 (§7.3 预计算同款思想), 下游

@@ -187,6 +187,7 @@ void exp_stats_finish(void)
     fprintf(fp, "%-29s %d\n", "CHAIN_MAX_DEPTH:", CHAIN_MAX_DEPTH);
     fprintf(fp, "%-29s %d\n", "KEPT_BITMAP_BLOCK_SIZE:", 8);
     fprintf(fp, "%-29s %d\n", "DELTA_QUANT_DIV:", DELTA_QUANT_DIV);
+    fprintf(fp, "%-29s %d\n", "FEATURE_BUCKET_MAX_LEN:", FEATURE_BUCKET_MAX_LEN);
 #ifdef _OPENMP
     fprintf(fp, "%-29s %d\n", "USE_OPENMP:", 1);
     fprintf(fp, "%-29s %d\n", "COMPASS_NTHREADS:", COMPASS_NTHREADS);
@@ -199,7 +200,26 @@ void exp_stats_finish(void)
 #else
     fprintf(fp, "%-29s %d\n", "USE_SIMD:", 0);
 #endif
+    fprintf(fp, "%-29s %.2f GB\n", "ITEM_TABLE_MAX_MEMORY:",
+            (double)ITEM_TABLE_MAX_MEMORY / (1024.0 * 1024.0 * 1024.0));
+    fprintf(fp, "%-29s %d%%\n", "ITEM_TABLE_HIGH_WATERMARK:", ITEM_TABLE_HIGH_WATERMARK_PCT);
+    fprintf(fp, "%-29s %d%%\n", "ITEM_TABLE_LOW_WATERMARK:", ITEM_TABLE_LOW_WATERMARK_PCT);
     fprintf(fp, "\n");
+
+    /* (7d) 特征投票规模: 直接反映索引条目/桶长 (链深影响 search 代价的入口) */
+    if (g_exp_stats.vote_count > 0) {
+        fprintf(fp, "--- 特征投票规模 ---\n");
+        fprintf(fp, "投票次数:           %u\n", g_exp_stats.vote_count);
+        fprintf(fp, "平均扫桶条目:       %.1f\n",
+                (double)g_exp_stats.vote_bucket_total / g_exp_stats.vote_count);
+        fprintf(fp, "扫桶条目峰值:       %llu\n",
+                (unsigned long long)g_exp_stats.vote_bucket_max);
+        fprintf(fp, "平均候选数:         %.1f\n",
+                (double)g_exp_stats.vote_cand_total / g_exp_stats.vote_count);
+        fprintf(fp, "候选数峰值:         %llu\n",
+                (unsigned long long)g_exp_stats.vote_cand_max);
+        fprintf(fp, "\n");
+    }
 
     /* (5) 总耗时 */
     double elapsed_sec = g_exp_stats.total_elapsed_us / 1e6;
@@ -274,6 +294,23 @@ void exp_stats_finish(void)
     fprintf(fp, "非Base原始大小:     %.2f MB\n",
             (double)g_exp_stats.nonbase_orig / (1024.0 * 1024.0));
     fprintf(fp, "\n");
+
+    /* (4c) LRU 逐出 (g_item_table): 高水位触发, 锁内摘除 + 后台锁外销毁 */
+    if (g_exp_stats.evict_events > 0) {
+        fprintf(fp, "--- 缓存逐出 (g_item_table LRU) ---\n");
+        fprintf(fp, "逐出触发次数:       %u\n", g_exp_stats.evict_events);
+        fprintf(fp, "逐出条目数:         %llu\n",
+                (unsigned long long)g_exp_stats.evict_items);
+        fprintf(fp, "逐出总字节:         %.2f GB\n",
+                (double)g_exp_stats.evict_bytes / (1024.0 * 1024.0 * 1024.0));
+        fprintf(fp, "逐出临界区耗时:     %.3f 秒 (摘除+交接, 不含后台 free)\n",
+                g_exp_stats.evict_hold_us / 1e6);
+        fprintf(fp, "待回收字节峰值:     %.2f GB\n",
+                (double)g_exp_stats.evict_pending_max / (1024.0 * 1024.0 * 1024.0));
+        fprintf(fp, "表内占用峰值:       %.2f GB\n",
+                (double)g_exp_stats.table_mem_peak / (1024.0 * 1024.0 * 1024.0));
+        fprintf(fp, "\n");
+    }
 
     /* (1)(2) 压缩率 */
     fprintf(fp, "--- 压缩率 ---\n");
