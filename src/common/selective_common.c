@@ -114,11 +114,34 @@ void dequantize_diff_signed(uint8_t *diff, size_t len)
 }
 
 /**
+ * clamp_u8 - 饱和到 uint8 范围 [0, 255]
+ *
+ * 修复"白点"缺陷: base + diff 的和可能越界 (如 base=12, 反量化 diff=-14
+ * → -2)。原实现直接 (uint8_t) 截断, 负数被环绕到 254~255 —— 一个本应
+ * 接近全黑 (原值 0~3) 的像素被恢复成全白, 肉眼可见为孤立白点。
+ *
+ * 触发条件 (实测 test/input-11, Q=10): base ≈ +10 而 cur ≈ 0 的像素,
+ * diff ≈ -10 量化 q=-1, 反量化偏置 -4 → -14, 12-14=-2 环绕成 254。
+ * 该像素在 kept 判定中不构成溢出 (|diff| ≤ 127 且非零率低), 故未被
+ * 保留原 DCT, 直接受此缺陷影响。
+ *
+ * 语义: 越界即饱和 —— 与 JPEG 系编解码器对像素越界的标准处理一致
+ * (编码端 base/diff 均取自合法像素, 越界只源于 Q=10 量化误差 ±5,
+ *  饱和后的误差上界仍由量化步长约束, 不引入新的失真来源)。
+ */
+static inline uint8_t clamp_u8(int v)
+{
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (uint8_t)v;
+}
+
+/**
  * apply_base_plus_diff_signed - signed 版本: base + diff (diff 为 int8 存于 uint8)
  *
- * diff 按 (int8_t) 符号扩展后与 base 相加:
- *   buf = (uint8_t)((int16_t)(uint16_t)base + (int16_t)(int8_t)diff)
- * 保证 int8 符号位正确解释。
+ * diff 按 (int8_t) 符号扩展后与 base 相加, 结果饱和到 [0,255] (clamp_u8):
+ *   buf = clamp_u8((int16_t)base + (int16_t)(int8_t)diff)
+ * 保证 int8 符号位正确解释, 且负和不会环绕到 255 附近形成"白点"。
  */
 int apply_base_plus_diff_signed(const cmp_data_t *cmp,
                                 const image_t *base_img,
@@ -141,9 +164,9 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
             for (int cx = 0; cx < cur_w; cx++) {
                 int bx = cx + off_x_px;
                 if (bx < 0 || bx >= bw) continue;
-                buf->y[cy * cur_w + cx] = (uint8_t)(
-                    (int16_t)(uint16_t)by_ptr[by * bw + bx] +
-                    (int16_t)(int8_t)diff->y[cy * cur_w + cx]);
+                int v = (int)(uint16_t)by_ptr[by * bw + bx] +
+                        (int)(int8_t)diff->y[cy * cur_w + cx];
+                buf->y[cy * cur_w + cx] = clamp_u8(v);
             }
         }
     } else {
@@ -151,12 +174,13 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
         int overlap_h = cur_h < bh ? cur_h : bh;
         for (int y = 0; y < cur_h; y++) {
             for (int x = 0; x < cur_w; x++) {
-                if (y < overlap_h && x < overlap_w)
-                    buf->y[y * cur_w + x] = (uint8_t)(
-                        (int16_t)(uint16_t)by_ptr[y * bw + x] +
-                        (int16_t)(int8_t)diff->y[y * cur_w + x]);
-                else
+                if (y < overlap_h && x < overlap_w) {
+                    int v = (int)(uint16_t)by_ptr[y * bw + x] +
+                            (int)(int8_t)diff->y[y * cur_w + x];
+                    buf->y[y * cur_w + x] = clamp_u8(v);
+                } else {
                     buf->y[y * cur_w + x] = diff->y[y * cur_w + x];
+                }
             }
         }
     }

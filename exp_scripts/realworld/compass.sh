@@ -39,8 +39,8 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(10)          # 依次测试的量化系数 (编译期宏)
-COMPRESS_MODE="auto"                  # 压缩策略 (固定 auto)
+QUANT_DIVS=(20 15)          # 依次测试的量化系数 (编译期宏)
+COMPRESS_MODE="pixel"                  # 压缩策略 (固定 auto)
 IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
 
@@ -59,7 +59,7 @@ declare -A DATASET_PATHS=(
 #   NUM_FEATURES=16    每张图提取的特征个数
 #   DELTA_QUANT_DIV    选择性差量: 量化系数 (diff 阶段除, restore 阶段乘回),
 #                      每轮由 QUANT_DIVS 逐个替换
-BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=4 NUM_FEATURES=16)
+BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=16)
 
 # ==================== 函数定义 ====================
 
@@ -152,11 +152,11 @@ for qdiv in "${QUANT_DIVS[@]}"; do
 
     # [1/3] 编译: 传 METHOD= 让 build.sh 自动 clean (make 不跟踪宏变化,
     # 换量化系数必须全量重编才能生效)
-    echo "[1/3] 编译 (METHOD=10 Compass, CHAIN_MAX_DEPTH=2, NUM_FEATURES=16, DELTA_QUANT_DIV=${qdiv})..."
+    echo "[1/3] 编译 (METHOD=10 Compass, CHAIN_MAX_DEPTH=8, NUM_FEATURES=16, DELTA_QUANT_DIV=${qdiv})..."
     "${EXP_SCRIPTS}/build.sh" "${BUILD_FIXED_ARGS[@]}" DELTA_QUANT_DIV="${qdiv}"
     # 补编 bench_restore: 不带 METHOD= (build.sh 检测到 METHOD= 会 clean, 连带删除
     # 上面刚编好的 image_dedup); 对象已按同一组参数编译, 此处仅编 bench_restore.o 并链接
-    "${EXP_SCRIPTS}/build.sh" -t bench_restore CHAIN_MAX_DEPTH=2 NUM_FEATURES=16 DELTA_QUANT_DIV="${qdiv}"
+    "${EXP_SCRIPTS}/build.sh" -t bench_restore CHAIN_MAX_DEPTH=8 NUM_FEATURES=16 DELTA_QUANT_DIV="${qdiv}"
 
     # ---- 内层: 数据集循环 (compress -> restore -> iqa, 结果落数据集专门目录) ----
     for ds in "${SELECTED_DATASETS[@]}"; do
