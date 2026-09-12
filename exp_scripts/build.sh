@@ -15,8 +15,10 @@
 #   - 可调参数 (METHOD/NUM_FEATURES/...) 统一读自 config.mk, 调参只改配置文件;
 #   - ITEM_TABLE_MAX_MEMORY 默认自动探测 (机器内存 70% - 5GiB, 下限 1GiB),
 #     也可显式传入: exp_scripts/build.sh ITEM_TABLE_MAX_MEMORY=<字节数>;
-#   - make 不跟踪编译宏变化: 修改 config.mk 或用变量覆盖 (如 METHOD=) 后,
-#     增量编译不会重编, 必须全量重建才能生效 (覆盖 METHOD= 时本脚本自动 clean)。
+#   - 宏变化自动生效: Makefile 的编译配置戳 (obj/.build_flags) 覆盖全部 -D 宏,
+#     修改 config.mk 或命令行 VAR= 覆盖后都会自动检测并全量重编 (无需手动 clean)。
+#     覆盖 METHOD= 时本脚本仍先 clean, 属冗余保险 (旧版戳不随命令行覆盖更新时的
+#     历史遗留), 保留以兼容旧习惯。
 
 set -euo pipefail
 

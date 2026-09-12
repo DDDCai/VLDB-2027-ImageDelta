@@ -39,7 +39,7 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(20 15)          # 依次测试的量化系数 (编译期宏)
+QUANT_DIVS=(20)          # 依次测试的量化系数 (编译期宏)
 COMPRESS_MODE="pixel"                  # 压缩策略 (固定 auto)
 IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff

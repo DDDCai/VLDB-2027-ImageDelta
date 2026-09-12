@@ -93,10 +93,19 @@ TARGET = $(BIN_DIR)/image_dedup
 #  把所有影响编译的宏值写入戳文件:
 #    内容变化 -> 戳更新 -> 全部对象自动重编;
 #    内容不变 -> 戳 mtime 不动 -> 不触发无谓重编。
+#
+#  先决条件用 .PHONY 的 FORCE (而非 config.mk/Makefile): 命令行
+#  `make VAR=value` 覆盖不改动 config.mk/Makefile 的 mtime, 若以它们
+#  为依赖, 戳规则根本不会执行 → VAR= 静默失效 (测出来的仍是旧配置的
+#  结果, 实验白跑)。挂 FORCE 后戳规则每次都跑, 内容相同则 cmp 成功、
+#  不改 mtime (不触发无谓重编), 内容变化才更新戳并按需全量重编。
 # ============================================================
 BUILD_FLAGS_STAMP = $(OBJ_DIR)/.build_flags
 
-$(BUILD_FLAGS_STAMP): config.mk Makefile | dirs
+.PHONY: FORCE
+FORCE:
+
+$(BUILD_FLAGS_STAMP): FORCE config.mk Makefile | dirs
 	@printf '%s\n' '$(METHOD) $(NUM_FEATURES) $(CHAIN_MAX_DEPTH) $(DELTA_QUANT_DIV) $(DEBUG_DIFF_DISTRIBUTION) $(DEBUG_SECTION_SIZE) $(DEBUG_PRINTF) $(USE_OPENMP) $(COMPASS_NTHREADS) $(USE_SIMD) $(ITEM_TABLE_MAX_MEMORY) $(ITEM_TABLE_HIGH_WATERMARK_PCT) $(ITEM_TABLE_LOW_WATERMARK_PCT) $(FEATURE_BUCKET_MAX_LEN) $(PROJECT_ROOT_DIR)' > $@.tmp
 	@cmp -s $@.tmp $@ || mv $@.tmp $@
 	@rm -f $@.tmp
