@@ -17,5 +17,8 @@ int jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const u
                                     const uint8_t *jpeg_head, size_t jpeg_head_len,
                                     int quality, int include_head,
                                     uint8_t **out_data, size_t *out_len);
+int jpeg_decode_regions(const uint8_t *data, size_t data_len,
+                        const jpeg_region_t *regions, int nregions,
+                        int *skipped_out);
 
 #endif /* JPEG_UTILS_H */

@@ -16,11 +16,11 @@
 #   exp_scripts/realworld/mlic.sh -q <iqa方法>[,<iqa方法>] [-d <数据集名>[,<数据集名>...]]
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
-# 可选数据集 (-d, 逗号分隔多个, all = 全部):
-#   tb              ${HOME}/data/imdedup_plus/tb
-#   seed-data-edit  ${HOME}/data/seed-data-edit
-#   imagepulsev2    ${HOME}/data/imagepulsev2
-#   mix             ${HOME}/data/syn_oi/mix
+# 可选数据集 (-d, 逗号分隔多个, all = 全部, 均为 data/make_tiny_dataset.py 构建的
+# 小数据集):
+#   seed-data-edit  ${HOME}/data/tiny_datasets/seed-data-edit
+#   imagepulsev2    ${HOME}/data/tiny_datasets/imagepulsev2
+#   mix             ${HOME}/data/tiny_datasets/mix
 #
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
 #   <数据集>/compress/                  压缩输出 (.mlic, 不按质量分级, 每轮运行前清空重建)
@@ -39,7 +39,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUALITIES=(1 2 3 4 5 6)               # 依次测试的模型质量等级 (运行时 -q, 1-6)
+QUALITIES=(6)               # 依次测试的模型质量等级 (运行时 -q, 1-6)
 IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
 
@@ -49,12 +49,21 @@ BENCH_BIN="${PROJECT_ROOT}/bin/bench_restore_recompress"
 EXP_RESULTS_DIR="${PROJECT_ROOT}/exp_results"
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序, 路径用户可用 -d 挑选)
-ALL_DATASET_NAMES=(tb seed-data-edit imagepulsev2 mix)
+ALL_DATASET_NAMES=(seed-data-edit imagepulsev2 mix)
 declare -A DATASET_PATHS=(
-    [tb]="${HOME}/data/imdedup_plus/tb"
-    [seed-data-edit]="${HOME}/data/seed-data-edit"
-    [imagepulsev2]="${HOME}/data/imagepulsev2"
-    [mix]="${HOME}/data/syn_oi/mix"
+    [seed-data-edit]="${HOME}/data/tiny_datasets/seed-data-edit"
+    [imagepulsev2]="${HOME}/data/tiny_datasets/imagepulsev2"
+    [mix]="${HOME}/data/tiny_datasets/mix"
+)
+
+# iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
+# iqa.sh 按 base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
+# 未登记的数据集不传 -b, iqa 默认不含 base 统计 (两节箱线图数据相同)。
+# 注意: 本脚本用 tiny_datasets (非完整数据集), 张数为对应 tiny 目录的原图数
+declare -A DATASET_TOTAL_IMGS=(
+    [seed-data-edit]=1015
+    [imagepulsev2]=1000
+    [mix]=1000
 )
 
 # ==================== 函数定义 ====================
@@ -231,10 +240,16 @@ for qual in "${QUALITIES[@]}"; do
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
         # 结果落 <数据集>/mlic/iqa_results/<方法>/q<质量>.txt
+        # -b 传数据集总图片数, iqa.sh 据此算 base 图数 (总图片数 - 恢复图片数);
+        # 未登记总图片数的数据集不传 (iqa 默认不含 base 统计)
+        iqa_b=()
+        if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
+            iqa_b=(-b "${DATASET_TOTAL_IMGS[$ds]}")
+        fi
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (质量: ${qual})"
             "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
+                ${iqa_b[@]+"${iqa_b[@]}"} > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
             echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.txt"
         done
     done

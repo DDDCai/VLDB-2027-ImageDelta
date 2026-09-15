@@ -9,10 +9,13 @@
 #define COMPASS_PRAGMA(x)        COMPASS_PRAGMA_HELPER(x)
 #define COMPASS_UNROLL_FEATURES  COMPASS_PRAGMA(GCC unroll NUM_FEATURES)
 
-/* 线性变换参数: y = k * x + b (mod 2^64), 共 32 组。
+/* 线性变换参数: y = k * x + b (mod 2^64), 共 64 组。
  * 前 16 组为历史参数 (保持不变, 保证既有实验特征逐位一致);
- * 后 16 组为扩展 (k 全为奇数——奇数模 2^64 可逆, 特征区分度更好)。
- * NUM_FEATURES 上限 32 (见 include/image_dedup.h)。 */
+ * 第 17~32 组为第一批扩展;
+ * 第 33~64 组为第二批扩展 (由 splitmix64(seed=0x243F6A8885A308D3) 生成,
+ * k 取生成值 | 1 保证奇数——奇数模 2^64 可逆, 特征区分度更好)。
+ * 新增组一律追加在尾部, NUM_FEATURES ≤ 32 的特征索引不受影响。
+ * NUM_FEATURES 上限 64 (见 include/image_dedup.h)。 */
 const uint64_t g_lin_k[] = {
     0x76931fac9dab2b37, 0xc248b87d6ae33f9b, 0x62d7183a5d5789e5, 0xb2d6b441e2411dc7, 
     0x09e111c7e1e7acb5, 0xf8cac0bb2fc4c8bd, 0x2ae3baaab9165cc3, 0x58e199cb89f51b13, 
@@ -21,7 +24,15 @@ const uint64_t g_lin_k[] = {
     0x8878d3275c1d1d51, 0xe7f97c41cd581269, 0xe801bd1a8cb22c9d, 0xbab313825a1258a7,
     0x9b6780fd5993bba9, 0xb371b6ffd7d72ded, 0xdf643c0cc7c5165d, 0xe435c06fdf4e7fdf,
     0x07b44e7ce53bfec5, 0x8bd16aeea0db18f3, 0xae6479965b3e62fb, 0xcd5abed2905ff5b5,
-    0x4b19bbfaafaeae9d, 0xda79bba27a3642e3, 0x7f2e27bce87949a9, 0xf7dbc71c4f1f922b
+    0x4b19bbfaafaeae9d, 0xda79bba27a3642e3, 0x7f2e27bce87949a9, 0xf7dbc71c4f1f922b,
+    0x2cb0f69f4abea221, 0x93a9bdb51e5d5285, 0xea23449128f3064b, 0x4534183a9817a9a3,
+    0xecfadd4d91d6e533, 0x551da43bcaf14a9d, 0x5d90b829d18b8789, 0x12c0effa6de2de9b,
+    0x6b66a86e2a0bbf07, 0xaf08cdb219bb7e6f, 0x800b285604529ba9, 0xb0ab1a6c7b1a1333,
+    0x0c170cefe1c82ff1, 0x79d65d9d4bf5fbd9, 0xf7cfa03e3858c593, 0xecda85ebdbeb4377,
+    0xc6dc0ad52096cdb5, 0x055dba93be096ea7, 0xb699cd922647e32b, 0x20a168a9b29a182d,
+    0xb140c25c49b90987, 0xcbed808e1291b969, 0xea661ad8227fba8f, 0x5618c2a2cc10660d,
+    0x58bdf1cab941c259, 0xcf5b9386d0922181, 0xb6c0f584c940c96d, 0xdfba8863bc6e41c9,
+    0x8879fc0ecaa43633, 0x23b87ad281ce4c67, 0xfe6cfdd6360eafab, 0x887ee6f3b00b01df
 };
 
 const uint64_t g_lin_b[] = {
@@ -32,7 +43,15 @@ const uint64_t g_lin_b[] = {
     0x5e900370293c7a33, 0xdeccb17dfc9616db, 0x43bcc35f832284e1, 0x01fc55859e885d86,
     0x82e69c29f6ea17b2, 0x02e53691adb8f08b, 0x7b9543739047e08e, 0x700c9fd38d58f148,
     0x3291c5e0625a7892, 0xd5d0ad2aa2c68a1b, 0x950aee4a96e2d0ab, 0x85fd9f1e576725d8,
-    0xea2725b5b249e343, 0xc2cb6e9735a6e024, 0xdbf98e3cb0320d1b, 0x84fce1b817ecac8a
+    0xea2725b5b249e343, 0xc2cb6e9735a6e024, 0xdbf98e3cb0320d1b, 0x84fce1b817ecac8a,
+    0x2d07395e91d0f75a, 0x9bdd96b1c4ee70f2, 0xfa54930ac83d3782, 0x855ebd7281e70ec5,
+    0x1a03aed7c879ec12, 0xc95580ae228bb8c1, 0xf8046fca52b50c87, 0xd7e9b379867b4aa3,
+    0x0e214a86e0cb6a8a, 0x68e78791095c43dc, 0x563d44624c246075, 0x5b7ecf34a79adb67,
+    0x4c4100de5e0e00be, 0x58941143d90c9a1a, 0xffe21bbfd6c22c1e, 0xa230727b3de84d6f,
+    0xf99aa9899993f523, 0xeb434157d6588451, 0x0c511a31c8a53101, 0x87f4f18572370512,
+    0x1e4fd7beb4485249, 0xf24e09d097f82028, 0x6e0c8ad3f4b429af, 0xa13ca34028b8d67b,
+    0xddb0ff9adac54cca, 0xbbb24983e075f22d, 0xcb86fd235a5765fb, 0x436eb9ce4f504220,
+    0x1422585696e2c5e9, 0x48689e8a6234f790, 0xc43cb18753e9c3ba, 0xf0fb679e9f1dae30
 };
 
 /* 编译期防御: 表长必须 ≥ NUM_FEATURES, 否则 select 阶段越界访问 */
@@ -60,7 +79,7 @@ _Static_assert(sizeof(g_lin_k) / sizeof(g_lin_k[0]) >= NUM_FEATURES &&
  *  2.6 拍/条; 每候选 1 条乘法数学上不可省 → ≥2.6 拍/候选的地板)。
  *  曾试过 2 路候选分段累加 + 向量归约拆 v_min 依赖链, 实测无额外
  *  收益, 已回退为单路简单实现。
- *  NUM_FEATURES=8 时 min 状态全程驻 zmm; 更大值 (≤32) 分组处理。
+ *  NUM_FEATURES=8 时 min 状态全程驻 zmm; 更大值 (≤64) 分组处理。
  *  循环融合 (单遍扫 candidates) 保留。运行时检测 avx512f+avx512dq,
  *  不支持回退标量 (结果逐位一致)。
  * ============================================================ */

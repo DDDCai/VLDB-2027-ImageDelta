@@ -593,31 +593,21 @@ static void jpeg_init_range_limit(struct jpeg_decompress_struct *cinfo)
 }
 
 /**
- * jpeg_decode_pixels_from_dct_coeffs - 从 dct_coeff_t 缓冲重建不上采样 YCbCr 平面
+ * jpeg_prepare_idct_engine - 补齐 transcode (read_coefficients) 模式的 IDCT 前置
  *
- * 供 pixel_decode 阶段使用: DCT 系数由上游 dct_decode 阶段以 dct_coeff_t
- * 形式传递 (熵解码已完成一次), 本函数用 jpeg_head 重建 cinfo 后逐块
- * 逆量化+IDCT, 系数直接读 dct->coeffs, 不再触碰虚拟数组。
- *
- * @cinfo:        JPEG 解码器 (须已调用 jpeg_read_header, quant 表/comp_info 就绪)
- * @dct:          DCT 系数 (熵解码产物, 与 jpeg_read_coefficients 输出逐位一致)
- * @image_out:    [输出] YCbCr 像素 (需用 image_destroy 释放)
- * 返回:          0 成功, -1 失败
+ * 只经 jpeg_read_header / jpeg_read_coefficients 的 cinfo 既未初始化
+ * sample_range_limit 表, 也未 latch 各分量量化表、未创建 IDCT 引擎,
+ * 直接逐块 IDCT 会输出常量。此处复刻 jdmaster.c prepare_range_limit_table、
+ * jdinput.c latch_quant_tables 与 jdmaster.c master_selection 的 IDCT 初始化。
  */
-int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
-                                       const dct_coeff_t *dct,
-                                       image_t **image_out)
+static void jpeg_prepare_idct_engine(struct jpeg_decompress_struct *cinfo)
 {
-    if (!cinfo || !dct || !image_out)
-        return -1;
-
     /* 1. IDCT 输出范围限制表 (transcode 模式不会自动初始化) */
     jpeg_init_range_limit(cinfo);
 
-    /* 2. 手动 latch 各分量量化表 (复刻 jdinput.c latch_quant_tables):
-     *    仅经 jpeg_read_header 的 cinfo 未经历熵解码, quant_table 为
-     *    NULL → IDCT start_pass 跳过构建反量化乘数表 (乘数表保持全零,
-     *    输出恒为 CENTERJSAMPLE)。此处主动补齐。 */
+    /* 2. 手动 latch 各分量量化表: 未经历熵解码时 quant_table 为 NULL,
+     *    IDCT start_pass 会跳过构建反量化乘数表 (乘数表保持全零,
+     *    输出恒为 CENTERJSAMPLE)。 */
     for (int ci = 0; ci < cinfo->num_components; ci++) {
         jpeg_component_info *compptr = &cinfo->comp_info[ci];
         if (compptr->quant_table == NULL
@@ -637,8 +627,31 @@ int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
         jinit_inverse_dct(cinfo);
         ((struct jpeg_inverse_dct_replica *)cinfo->idct)->start_pass(cinfo);
     }
+}
 
-    /* 4. 分配输出图像 (与 jpeg_decode_to_pixels 的 raw_data_out 一致:
+/**
+ * jpeg_decode_pixels_from_dct_coeffs - 从 dct_coeff_t 缓冲重建不上采样 YCbCr 平面
+ *
+ * 供 pixel_decode 阶段使用: DCT 系数由上游 dct_decode 阶段以 dct_coeff_t
+ * 形式传递 (熵解码已完成一次), 本函数用 jpeg_head 重建 cinfo 后逐块
+ * 逆量化+IDCT, 系数直接读 dct->coeffs, 不再触碰虚拟数组。
+ *
+ * @cinfo:        JPEG 解码器 (须已调用 jpeg_read_header, quant 表/comp_info 就绪)
+ * @dct:          DCT 系数 (熵解码产物, 与 jpeg_read_coefficients 输出逐位一致)
+ * @image_out:    [输出] YCbCr 像素 (需用 image_destroy 释放)
+ * 返回:          0 成功, -1 失败
+ */
+int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                       const dct_coeff_t *dct,
+                                       image_t **image_out)
+{
+    if (!cinfo || !dct || !image_out)
+        return -1;
+
+    /* 1. IDCT 前置 (范围限制表 / 量化表 latch / IDCT 引擎) */
+    jpeg_prepare_idct_engine(cinfo);
+
+    /* 2. 分配输出图像 (与 jpeg_decode_to_pixels 的 raw_data_out 一致:
      *    不上采样色度, chroma 为 downsampled 尺寸, 灰度图为 0) */
     int width  = (int)cinfo->output_width;
     int height = (int)cinfo->output_height;
@@ -706,5 +719,148 @@ int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
     }
 
     *image_out = img;
+    return 0;
+}
+
+/* ============================================================
+ *  按区域解码 (恢复端按需取源块)
+ * ============================================================ */
+
+/**
+ * jpeg_decode_regions - 只解出请求区域内的像素, 不做整帧 IDCT
+ *
+ * 恢复端从源 cmp 的 kept_jpeg (或回退源 jpg) 中取回 non-kept 块时,
+ * 往往只需源图上的少数几个 50x50 区域。熵解码无法在 scan 内跳过, 故
+ * 整帧熵解码仍执行一次 (jpeg_read_coefficients), 但每个请求只对覆盖其
+ * 像素范围的 8x8 DCT 块做逆量化+IDCT, 结果直接写入调用方给的目标位置:
+ * 相比整帧像素解码 (jpeg_decode_to_pixels) 省掉无关块的 IDCT、中间行
+ * 缓冲与整平面拷贝, 输出像素与 jpeg_decode_pixels_from_dct_coeffs 一致。
+ *
+ * 请求区域不必与 8x8 DCT 块对齐 (50x50 块 = 6个8 + 2), 覆盖区域所需的
+ * DCT 块集合由 (src_x, src_y, w, h) 推导; 源平面边界处 w/h 自动收缩,
+ * 目标位置不做边界检查 (调用方保证落点在目标平面内)。
+ *
+ * @skipped_out: [可选] 因分量不存在/区域越界而未能写入的区域数
+ * 返回:          0 = 已处理全部请求 (含被跳过的); -1 = JPEG 解码失败
+ *                (此时未写入任何像素, 调用方可回退其他源)
+ */
+int jpeg_decode_regions(const uint8_t *data, size_t data_len,
+                        const jpeg_region_t *regions, int nregions,
+                        int *skipped_out)
+{
+    if (skipped_out) *skipped_out = 0;
+    if (!data || data_len == 0 || !regions || nregions <= 0)
+        return (nregions <= 0) ? 0 : -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr         jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, data_len);
+
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    /* 分量数感知: 1=灰度, 3=YCbCr; 4 分量 (CMYK/YCCK) 无 YCbCr 语义, 拒绝 */
+    int ncomp = cinfo.num_components;
+    if (ncomp < 1 || ncomp > 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    /* 整帧熵解码 (仅熵解码, 不做 IDCT/色彩转换) */
+    jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(&cinfo);
+    if (!coef_arrays) {
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+
+    jpeg_prepare_idct_engine(&cinfo);
+
+    const struct jpeg_inverse_dct_replica *idct =
+        (const struct jpeg_inverse_dct_replica *)cinfo.idct;
+
+    /* 各分量平面尺寸 (与 jpeg_decode_to_pixels 的 raw 模式一致:
+     * Y = 图像尺寸, 色度 = downsampled 尺寸) */
+    int plane_w[3] = { (int)cinfo.image_width,  0, 0 };
+    int plane_h[3] = { (int)cinfo.image_height, 0, 0 };
+    for (int c = 1; c < ncomp; c++) {
+        plane_w[c] = (int)cinfo.comp_info[c].downsampled_width;
+        plane_h[c] = (int)cinfo.comp_info[c].downsampled_height;
+    }
+
+    JSAMPLE tmp_block[DCTSIZE][DCTSIZE];
+    JSAMPROW tmp_rows[DCTSIZE];
+    for (int i = 0; i < DCTSIZE; i++)
+        tmp_rows[i] = tmp_block[i];
+
+    int skipped = 0;
+    for (int i = 0; i < nregions; i++) {
+        const jpeg_region_t *r = &regions[i];
+        int c = r->component;
+        if (c < 0 || c >= ncomp || !r->dst || r->w <= 0 || r->h <= 0) {
+            skipped++;
+            continue;
+        }
+
+        int sx = r->src_x, sy = r->src_y;
+        int w  = r->w,     h  = r->h;
+        if (sx < 0 || sy < 0 || sx >= plane_w[c] || sy >= plane_h[c]) {
+            skipped++;
+            continue;
+        }
+        if (w > plane_w[c] - sx) w = plane_w[c] - sx;
+        if (h > plane_h[c] - sy) h = plane_h[c] - sy;
+
+        /* 覆盖 [sx, sx+w) x [sy, sy+h) 的 8x8 DCT 块范围 */
+        jpeg_component_info *compptr = &cinfo.comp_info[c];
+        int bc0 = sx / DCTSIZE, bc1 = (sx + w - 1) / DCTSIZE;
+        int br0 = sy / DCTSIZE, br1 = (sy + h - 1) / DCTSIZE;
+        if (bc1 > (int)compptr->width_in_blocks  - 1)
+            bc1 = (int)compptr->width_in_blocks  - 1;
+        if (br1 > (int)compptr->height_in_blocks - 1)
+            br1 = (int)compptr->height_in_blocks - 1;
+        if (bc0 > bc1 || br0 > br1) {
+            skipped++;
+            continue;
+        }
+
+        for (int br = br0; br <= br1; br++) {
+            JBLOCKARRAY row_buf = cinfo.mem->access_virt_barray(
+                (j_common_ptr)&cinfo, coef_arrays[c], (JDIMENSION)br, 1, FALSE);
+            if (!row_buf) continue;
+
+            int py0 = br * DCTSIZE, py1 = py0 + DCTSIZE;
+            if (py0 < sy)     py0 = sy;
+            if (py1 > sy + h) py1 = sy + h;
+            if (py0 >= py1) continue;
+
+            for (int bc = bc0; bc <= bc1; bc++) {
+                int px0 = bc * DCTSIZE, px1 = px0 + DCTSIZE;
+                if (px0 < sx)     px0 = sx;
+                if (px1 > sx + w) px1 = sx + w;
+                if (px0 >= px1) continue;
+
+                idct->inverse_DCT[c](&cinfo, compptr, row_buf[0][bc], tmp_rows, 0);
+
+                int nbytes = px1 - px0;
+                int col_in = px0 - bc * DCTSIZE;   /* 8x8 块内列偏移 */
+                int x_in   = px0 - sx;             /* 请求区域内列偏移 */
+                for (int y = py0; y < py1; y++) {
+                    memcpy(r->dst + (size_t)(r->dst_y + (y - sy)) * r->dst_stride
+                                   + (r->dst_x + x_in),
+                           tmp_block[y - br * DCTSIZE] + col_in, (size_t)nbytes);
+                }
+            }
+        }
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    if (skipped_out) *skipped_out = skipped;
     return 0;
 }

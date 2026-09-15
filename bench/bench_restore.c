@@ -14,8 +14,19 @@
  *       不做离群点检测与剔除):
  *         最小值 / P1(1%) / P10(10%) / Q1(25%) / 中位数 / Q3(75%) /
  *         P90(90%) / P99(99%) / 最大值 / 平均值 / IQR
+ *       去重类方法只压缩匹配上的图, 仅作 base 的未压缩图 (无差量、不
+ *       产生 cmp) 恢复时延实为 0; 与 recompress 类方法 (全部图都压缩)
+ *       对比时若只统计 cmp 会高估时延。故按两种口径各出一段统计
+ *       (summary 同文件两段, 段间以 # 注释行分隔):
+ *         [含 base] 首段 (键名与旧版一致): 样本 = 被压缩 cmp 的单图
+ *                   恢复时延 + 仅作 base 的未压缩图 (-b 指定张数, 每张
+ *                   按 -n 重复数计一个 0ms 样本), 即完整数据集口径;
+ *         [不含 base] 尾段 (键名加 nonbase_ 前缀): 仅被压缩 cmp 的
+ *                   单图恢复时延, 等价于旧版统计结果
  *       summary 另含总耗时 (wall_s)、成功恢复图片数与总吞吐
- *       (throughput_imgs_per_s = 成功恢复图片数 / 总耗时)
+ *       (throughput_imgs_per_s = 成功恢复图片数 / 总耗时; 该汇总与
+ *       chain_depth_* 均为实测口径, 只按被压缩 cmp 计, 不含 base 的
+ *       0ms 样本, 两段相同)
  *
  * 链层分布: 统计各 cmp 所在差量链的层数 (口径同 §7.7: 未压缩原图 =
  *       第 1 层, 以第 n 层为 base 的 cmp = 第 n+1 层)。恢复端沿 cmp
@@ -27,12 +38,16 @@
  *
  * 用法:
  *   bin/bench_restore -d <cmp数据集目录|单个.cmp> -o <输出目录> \
- *       [-c <csv路径>] [-s <summary路径>] [-n <每图重复次数>] [-w <预热遍数>]
+ *       [-c <csv路径>] [-s <summary路径>] [-n <每图重复次数>] [-w <预热遍数>] \
+ *       [-b <base图数>]
  *
- *   -c csv:     逐样本明细 "cmp,depth,rep,ms" (离群点判定可自行复现)
- *   -s summary: 箱线图统计汇总 (key=value, outlier 逐行)
+ *   -c csv:     逐样本明细 "cmp,depth,rep,ms" (仅被压缩 cmp, 离群点判定可自行复现)
+ *   -s summary: 箱线图统计汇总 (key=value, 含/不含 base 两段)
  *   -n 重复:    每张图恢复 n 次, 全部样本进入统计 (默认 1)
  *   -w 预热:    测量前把数据集全部文件读入 page cache (默认 0 不预热)
+ *   -b 图数:    仅作 base 的未压缩图张数 (无差量、不产生 cmp 文件), 以
+ *               0ms 样本计入 [含 base] 口径 (每张按 -n 重复数计, 默认 0);
+ *               由压缩统计的 "总图片数: ... base: N" / "Base图片数: N" 得到
  *   -o 指向 /dev/shm 可基本剔除输出写盘的方差
  * 输出保持与数据集一致的相对子目录结构 (<out>/<rel 路径>.jpg)
  */
@@ -340,19 +355,51 @@ static int box_compute(const double *v, size_t n, box_stats_t *b)
     return 0;
 }
 
-/* 控制台打印 */
-static void box_print(const box_stats_t *b, int fail, double wall_s)
+/* 控制台打印 (tag = 口径名; zero_cnt = 该口径中计 0ms 的 base 样本数) */
+static void box_print(const char *tag, const box_stats_t *b, size_t zero_cnt,
+                      int fail, double wall_s)
 {
-    printf("\n[bench] 单图恢复时延 (ms, %zu 样本, 失败 %d, 总耗时 %.1fs):\n",
-           b->count, fail, wall_s);
+    if (zero_cnt > 0)
+        printf("\n[bench] 单图恢复时延 (%s, ms, %zu 样本 = cmp %zu + base %zu,"
+               " 失败 %d, 总耗时 %.1fs):\n",
+               tag, b->count, b->count - zero_cnt, zero_cnt, fail, wall_s);
+    else
+        printf("\n[bench] 单图恢复时延 (%s, ms, %zu 样本, 失败 %d, 总耗时 %.1fs):\n",
+               tag, b->count, fail, wall_s);
     printf("[bench]   均值=%.3f  最小=%.3f  Q1=%.3f  中位=%.3f  Q3=%.3f  最大=%.3f\n",
            b->mean, b->vmin, b->q1, b->median, b->q3, b->vmax);
     printf("[bench]   IQR=%.3f (全部指标按所有样本计算, 不剔除离群点)\n",
            b->iqr);
 }
 
-/* summary 文件: key=value; 时延分位 + 总耗时/总吞吐统计 */
-static int box_save(const char *path, const box_stats_t *b,
+/* summary 单段时延统计 (key=value, 键名顺序与旧版一致)。
+ * prefix: 不含 base 段用 "nonbase_" 与含 base 段同名键并存互不覆盖 */
+static void box_save_block(FILE *f, const box_stats_t *b, const char *prefix,
+                           int fail, double wall_s)
+{
+    fprintf(f, "%scount=%zu\n", prefix, b->count);
+    fprintf(f, "%sfail=%d\n", prefix, fail);
+    fprintf(f, "%swall_s=%.2f\n", prefix, wall_s);
+    fprintf(f, "%smean=%.6f\n", prefix, b->mean);
+    fprintf(f, "%smin=%.6f\n", prefix, b->vmin);
+    fprintf(f, "%sp1=%.6f\n", prefix, b->p1);
+    fprintf(f, "%sp10=%.6f\n", prefix, b->p10);
+    fprintf(f, "%sq1=%.6f\n", prefix, b->q1);
+    fprintf(f, "%smedian=%.6f\n", prefix, b->median);
+    fprintf(f, "%sq3=%.6f\n", prefix, b->q3);
+    fprintf(f, "%sp90=%.6f\n", prefix, b->p90);
+    fprintf(f, "%sp99=%.6f\n", prefix, b->p99);
+    fprintf(f, "%smax=%.6f\n", prefix, b->vmax);
+    fprintf(f, "%siqr=%.6f\n", prefix, b->iqr);
+}
+
+/* summary 文件: 两段 key=value。首段 [含 base] 键名与旧版完全一致
+ * (count/fail/wall_s/mean 至 iqr, chain_depth_*, total_* 系列), 仅时延分位
+ * 改为含 base 0ms 样本的口径; 尾段 [不含 base] 为旧版时延口径 (键名加
+ * nonbase_ 前缀), 与首段并存。chain_depth 与 total_* 汇总为实测口径
+ * (仅被压缩 cmp), 两段相同, 只写一次 */
+static int box_save(const char *path, const box_stats_t *b_with,
+                    const box_stats_t *b_without,
                     int fail, size_t ok_imgs, double wall_s)
 {
     FILE *f = fopen(path, "w");
@@ -361,25 +408,17 @@ static int box_save(const char *path, const box_stats_t *b,
         return -1;
     }
     fprintf(f, "# bench_restore 箱线图统计 (单位: ms, 全部按所有样本计算)\n");
-    fprintf(f, "count=%zu\n", b->count);
-    fprintf(f, "fail=%d\n", fail);
-    fprintf(f, "wall_s=%.2f\n", wall_s);
-    fprintf(f, "mean=%.6f\n", b->mean);
-    fprintf(f, "min=%.6f\n", b->vmin);
-    fprintf(f, "p1=%.6f\n", b->p1);
-    fprintf(f, "p10=%.6f\n", b->p10);
-    fprintf(f, "q1=%.6f\n", b->q1);
-    fprintf(f, "median=%.6f\n", b->median);
-    fprintf(f, "q3=%.6f\n", b->q3);
-    fprintf(f, "p90=%.6f\n", b->p90);
-    fprintf(f, "p99=%.6f\n", b->p99);
-    fprintf(f, "max=%.6f\n", b->vmax);
-    fprintf(f, "iqr=%.6f\n", b->iqr);
+    fprintf(f, "# [含 base] 时延分位含仅作 base 的未压缩图 (计 0ms); "
+               "chain_depth/total_*/throughput 为实测汇总 (仅被压缩 cmp)\n");
+    box_save_block(f, b_with, "", fail, wall_s);
     depth_hist_save(f);
     fprintf(f, "total_time_s=%.2f\n", wall_s);
     fprintf(f, "total_images=%zu\n", ok_imgs);
     fprintf(f, "throughput_imgs_per_s=%.3f\n",
             wall_s > 0.0 ? (double)ok_imgs / wall_s : 0.0);
+    fprintf(f, "# [不含 base] 仅被压缩 cmp 的单图恢复时延 "
+               "(旧版口径, 键名加 nonbase_ 前缀)\n");
+    box_save_block(f, b_without, "nonbase_", fail, wall_s);
     fclose(f);
     return 0;
 }
@@ -389,7 +428,7 @@ int main(int argc, char *argv[])
     setup_omp_threads();
 
     const char *input = NULL, *out = NULL, *csv = NULL, *sum = NULL;
-    int reps = 1, warm = 0;
+    int reps = 1, warm = 0, base_imgs = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) input = argv[++i];
@@ -398,16 +437,19 @@ int main(int argc, char *argv[])
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) sum = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) reps = atoi(argv[++i]);
         else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) warm = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) base_imgs = atoi(argv[++i]);
         else {
             fprintf(stderr, "用法: %s -d <cmp目录|单个.cmp> -o <输出目录>"
-                            " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]\n",
+                            " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
+                            " [-b base图数]\n",
                     argv[0]);
             return 1;
         }
     }
-    if (!input || !out || reps < 1) {
+    if (!input || !out || reps < 1 || base_imgs < 0) {
         fprintf(stderr, "用法: %s -d <cmp目录|单个.cmp> -o <输出目录>"
-                        " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]\n",
+                        " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
+                        " [-b base图数]\n",
                 argv[0]);
         return 1;
     }
@@ -442,6 +484,9 @@ int main(int argc, char *argv[])
     printf("[bench] 方法: %s (ID=%d)\n", m->name, m->method_id);
     printf("[bench] 数据集: %s (%zu 个 cmp), 每图 %d 次, 预热 %d 遍, 输出: %s\n",
            input, g_nents, reps, warm, out);
+    if (base_imgs > 0)
+        printf("[bench] 含 base 口径: 另计 %d 张仅作 base 的未压缩图, 各 0ms "
+               "(共 %zu 样本)\n", base_imgs, (size_t)base_imgs * (size_t)reps);
 
     /* 链层统计: 计时前逐 cmp 静态回溯 base_path 链求层数并累计直方图 */
     for (size_t i = 0; i < g_nents; i++) {
@@ -468,7 +513,9 @@ int main(int argc, char *argv[])
         fprintf(csvf, "cmp,depth,rep,ms\n");
     }
 
-    double *samples = malloc(g_nents * (size_t)reps * sizeof(double));
+    /* 样本缓冲: cmp 样本 + base 0ms 样本 (后者仅计入含 base 口径) */
+    const size_t base_samples = (size_t)base_imgs * (size_t)reps;
+    double *samples = malloc((g_nents * (size_t)reps + base_samples) * sizeof(double));
     if (!samples) {
         fprintf(stderr, "[bench] 样本缓冲分配失败\n");
         if (csvf) fclose(csvf);
@@ -509,18 +556,31 @@ int main(int argc, char *argv[])
         printf("[bench] 逐样本明细: %s\n", csv);
     }
 
-    box_stats_t box;
-    if (box_compute(samples, ns, &box) != 0) {
+    /* base 图 (未压缩, 恢复时延恒 0): 追加为 0ms 样本计入含 base 口径 */
+    for (size_t i = 0; i < base_samples; i++)
+        samples[ns + i] = 0.0;
+
+    box_stats_t box_with, box_without;
+    if (box_compute(samples, ns, &box_without) != 0) {
         fprintf(stderr, "[bench] 统计失败 (无有效样本)\n");
         free(samples);
         free(g_ents);
         return 1;
     }
-    if (sum && box_save(sum, &box, fail, ns, wall_s) == 0)
-        printf("[bench] 箱线图统计: %s\n", sum);
-    box_print(&box, fail, wall_s);
+    if (box_compute(samples, ns + base_samples, &box_with) != 0) {
+        fprintf(stderr, "[bench] 统计失败 (无有效样本)\n");
+        box_free(&box_without);
+        free(samples);
+        free(g_ents);
+        return 1;
+    }
+    if (sum && box_save(sum, &box_with, &box_without, fail, ns, wall_s) == 0)
+        printf("[bench] 箱线图统计: %s (含 base / 不含 base 两段)\n", sum);
+    box_print("含 base", &box_with, base_samples, fail, wall_s);
+    box_print("不含 base", &box_without, 0, fail, wall_s);
 
-    box_free(&box);
+    box_free(&box_with);
+    box_free(&box_without);
     free(samples);
     free(g_ents);
     return fail > 0 ? 1 : 0;

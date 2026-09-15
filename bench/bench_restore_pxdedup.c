@@ -3,11 +3,11 @@
  *
  * 语义: 指纹索引常驻 (整个 bench 生命周期只 fp_index_init +
  *       deserialize 一次, 与数据集目录恢复一致), 逐 .cmp 调用
- *       restore_run_single 单图入口。每图独立维护源 cmp/jpg 解码
- *       缓存 → 调用间无跨图去重, 即 "只恢复该图" 的冷恢复。计时
- *       包含 cmp 读取、指纹查询、源块像素提取、JPEG 重编码与输出
- *       落盘。相比逐图 fork 进程, 免去 exec/动态链接开销, 计时更
- *       纯净。
+ *       restore_run_single 单图入口。每图独立解析其引用的源 cmp/jpg,
+ *       且只解出被请求的源区域 (不做源整帧解码) → 调用间无跨图去重,
+ *       即 "只恢复该图" 的冷恢复。计时包含 cmp 读取、指纹查询、源
+ *       区域解码/像素提取、JPEG 重编码与输出落盘。相比逐图 fork 进程,
+ *       免去 exec/动态链接开销, 计时更纯净。
  *
  * 计时: CLOCK_MONOTONIC 包裹每次 restore_run_single, 统计 WALL
  *       时延 (ms)。

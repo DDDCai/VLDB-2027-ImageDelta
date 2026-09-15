@@ -1,180 +1,549 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-plot_feature_num.py — feature_num (NUM_FEATURES) 压缩实验折线图绘制
+plot_feature_num.py — feature_num (NUM_FEATURES) 实验折线图绘制
 
-数据来源：compress_results/f<特征数>/<数据集>/ 下的实验报告 txt
-    (由 feature_num.sh 生成: 特征数 = 编译期宏 NUM_FEATURES, 每轮全量重编后压缩)
+实验变量: 每张图特征个数 NUM_FEATURES = 8 / 16 / 32 / 64 (编译期宏, 每轮全量重编)
+压缩模式: auto (由 feature_num.sh 的 COMPRESS_MODE 固定)
 
-对三个指标各画一张折线图 (横轴 = 每张图特征个数):
-    1) recall     = 报告"非Base图片数" / <数据集>/edit/ 下图像数
-                    (edit 为派生/编辑图目录, 未达 100% 即有编辑图漏检为 base)
-    2) reduction  = 100 - 压缩率 (输出节省比例, 越高越好)
-                    默认基于"整体压缩率" (含 base 图); --nonbase 基于非Base压缩率
-    3) throughput = 报告"总吞吐" (MB/s, 越高越好)
+数据来源 (与 feature_num.sh 的 EXP_DIR 布局一致):
+    compress_results/f<特征数>/<数据集>/<时间戳>+compass+auto.txt   压缩实验报告
+    (同一目录下可能同时存在 pixel 等其它模式的历史报告, 按文件名末段模式标签过滤;
+     同模式存在多份时取文件名时间戳最新的一份)
 
-共 3 张 png, 输出到 plot/ 目录。
+出图 (默认输出到脚本同级 plot/, 横轴 = 每张图特征个数, 每条折线 = 一个数据集):
+    1) line_throughput.png   折线图: 压缩吞吐 (MB/s, 越高越好)
+    2) line_reduction.png    折线图: reduction率 = 100 - 压缩率 (越高越好)
+    3) line_recall.png       折线图: 召回率 = 非Base图片数 / 数据集派生图真值
+    4) line_metrics_all.png  1x3 组合图 (三个指标并排; COMBINED_ENABLE 控制开关)
+
+指标口径:
+    压缩吞吐    = 报告"总吞吐" (MB/s)
+    reduction率 = 100 - 压缩率 (默认"整体压缩率"含 base 图; --nonbase 改用"非Base压缩率")
+    召回率      = 报告"非Base图片数" / 数据集派生图真值 (分母解析规则见下)
+
+召回率真值 (分母) 解析顺序 (与 plot_compress_mode.py 保持一致):
+    1) --recall-denom <数据集>=<数量> 显式指定 (最高优先级)
+    2) <数据集目录>/edit/ 递归图片数              (mix 布局: 顶层原图 + edit/ 派生图)
+    3) 数据集专属折算规则 RECALL_DENOM_GROUP_RULES
+       (imagepulsev2: Crop/3 + AddRemove/2 + Change/2 + HumanFace/2)
+    4) 派生图命名规则统计                          (seed-data-edit 布局:
+         *[-_]edit<数字>.jpg                      multi_turn_editing 编辑图
+         *_1.jpg (且存在同名 *_0.jpg)              real_editing 原图/编辑图对)
+    5) 以上均无 -> 该数据集召回率置 N/A 并按需提示
+
+样式: 所有可调外观参数集中在下方"样式配置区", 改完直接重跑即可; --list-style 打印生效值。
 
 用法:
-    python3 plot_feature_num.py                  # 全部默认路径
-    python3 plot_feature_num.py --nonbase        # reduction 改用非Base压缩率
-    python3 plot_feature_num.py --results <报告根目录> --input <数据集根目录> --out <png输出目录>
+    python3 plot_feature_num.py                      # 全部默认路径
+    python3 plot_feature_num.py --nonbase            # reduction 改用非Base压缩率
+    python3 plot_feature_num.py --features 8,16,32,64
+    python3 plot_feature_num.py --datasets mix,seed-data-edit
+    python3 plot_feature_num.py --results <根目录> --out <png目录> --dpi 300 [--show]
 """
 
+from __future__ import annotations
+
 import argparse
-import os
 import re
 import sys
 from pathlib import Path
 
 import numpy as np
+import matplotlib
 import matplotlib.pyplot as plt
 
-# ==================== 实验参数配置 ====================
+# ============================================================================
+# 一、样式配置区 (调试外观只改这里; --list-style 可打印全部生效值)
+# ============================================================================
 
-# 报告字段 (行首锚定, 避免误匹配; 报告为 CRLF 行尾, 不锚定行尾)
-RE_NONBASE    = re.compile(r"^非Base图片数:\s*(\d+)", re.M)
-RE_RATIO_NB   = re.compile(r"^非Base压缩率:\s*([\d.]+)%", re.M)
-RE_RATIO_ALL  = re.compile(r"^整体压缩率:\s*([\d.]+)%", re.M)
+# ---------------- 全局 (字体 / 画布 / 保存) ----------------
+FONT_FAMILY = ["DejaVu Sans"]         # 字体族, 如 ["Times New Roman", "SimSun"]
+FONT_SIZE = 11.0                      # 基准字号 (各元素字号默认基于它, 也可单独覆盖)
+FIG_DPI = 200                         # 出图 dpi (--dpi 可覆盖)
+SAVE_TRANSPARENT = False              # 保存背景透明
+SAVE_PAD_INCHES = 0.02                # 保存时四周留白 (inch)
+SHOW_AFTER_SAVE = False               # 保存后是否弹窗显示 (等同 --show)
+AXES_UNICODE_MINUS = False            # 负号用 ASCII 减号 (避免字体缺字)
+
+# ---------------- 数据集外观 (颜色 / 点型 / 线型 / 显示名) ----------------
+DATASET_ORDER = ["mix", "seed-data-edit", "imagepulsev2"]   # 折线与图例顺序
+DATASET_COLORS = {                    # 折线颜色
+    "mix": "#1f77b4",                 # 蓝
+    "seed-data-edit": "#d62728",      # 红
+    "imagepulsev2": "#2ca02c",        # 绿
+}
+DATASET_MARKERS = {                   # 数据点图案
+    "mix": "o",                       # 圆
+    "seed-data-edit": "s",            # 方
+    "imagepulsev2": "^",              # 三角
+}
+DATASET_LINESTYLES = {                # 线型
+    "mix": "-",
+    "seed-data-edit": "--",
+    "imagepulsev2": "-.",
+}
+DATASET_LABELS = {                    # 图例/表格显示名 (未登记的用原名)
+    "mix": "Mix",
+    "seed-data-edit": "Seed-Data-Edit",
+    "imagepulsev2": "ImagePulseV2",
+}
+DEFAULT_COLOR = "#7f7f7f"             # 未登记数据集的兜底颜色
+DEFAULT_MARKER = "D"                  # 未登记数据集的兜底点型
+DEFAULT_LINESTYLE = ":"               # 未登记数据集的兜底线型
+# 单个数据集样式覆写 (键 = 数据集名, 只写要改的字段):
+DATASET_STYLE_OVERRIDES: dict[str, dict] = {
+    # "mix": {"color": "#333333", "marker": "*"},
+}
+
+# ---------------- 折线 / 数据点 ----------------
+LINE_WIDTH = 2.0                      # 线宽
+LINE_ALPHA = 1.0                      # 线透明度
+LINE_ZORDER = 2
+MARKER_SIZE = 7.0                     # 点大小
+MARKER_EDGE_COLOR = "white"           # 点描边色
+MARKER_EDGE_WIDTH = 0.8               # 点描边线宽
+MARKER_FILLED = True                  # 点是否填充 (False = 空心, 用 MARKER_FACE_COLOR)
+MARKER_FACE_COLOR = "white"           # 空心点的填充色
+CLIP_ON = True                        # 数据点超出坐标范围时是否裁切
+
+# ---------------- 数值标注 (数据点旁的数字) ----------------
+VALUE_ANNOTATE = True                 # 是否标注数值
+VALUE_FONTSIZE = 9.0
+VALUE_OFFSET_PTS = (0.0, 9.0)         # 相对数据点的偏移 (points, x 右为正 y 上为正)
+VALUE_OFFSET_PTS_BY_DS: dict[str, tuple] = {}   # 逐数据集微调, 如 {"mix": (0, -14)}
+VALUE_ROTATION = 0                    # 数值旋转角度
+VALUE_HA = "center"                   # 水平对齐 (left / center / right)
+VALUE_VA = "bottom"                   # 垂直对齐 (top / center / bottom)
+VALUE_COLOR_FOLLOW_LINE = True        # 数值颜色跟随折线色 (False = 用 VALUE_COLOR)
+VALUE_COLOR = "black"                 # 固定数值颜色 (VALUE_COLOR_FOLLOW_LINE=False 时生效)
+VALUE_BBOX = None                     # 数值背景框, 如 dict(facecolor="white", alpha=0.7,
+                                      #                        edgecolor="none", pad=0.6)
+VALUE_ZORDER = 3
+
+# ---------------- 坐标轴 / 标题 / 网格 ----------------
+X_CATEGORICAL = False                 # False = 横坐标按特征数数值比例落位 (8→16 间距 8,
+                                      #   16→32 间距 16, 32→64 间距 32); True = 等间距
+XLABEL = "Features per Image (NUM_FEATURES)"
+XLABEL_FONTSIZE = 12.0
+XLABEL_PAD = 6.0
+YLABEL_FONTSIZE = 12.0
+YLABEL_PAD = 6.0
+TITLE_FONTSIZE = 12.5
+TITLE_PAD = 8.0
+TICK_FONTSIZE = 10.5                  # 刻度数字字号
+X_TICK_ROTATION = 0                   # x 轴刻度旋转角度
+Y_TICK_ROTATION = 0
+TICK_DIRECTION = "out"                # 刻度朝向 (out / in / inout)
+TICK_LENGTH = 3.5
+TICK_WIDTH = 0.8
+TICK_COLOR = "black"
+SPINE_LINEWIDTH = 0.8                 # 坐标轴边框线宽
+SPINE_COLOR = "black"
+SPINE_TOP_RIGHT = True                # 是否保留上/右边框
+GRID_PROPS = dict(which="major", axis="both", linestyle="--", linewidth=0.7, alpha=0.45)
+AXES_BELOW = True                     # 网格置于数据线之下
+X_MARGIN = 0.06                       # 首末数据点距左右边界的留白 (占 x 轴跨度比例)
+Y_PAD_LO = 0.08                       # y 下限 = 最小值 - 该比例 x 数据跨度
+Y_PAD_HI = 0.12                       # y 上限 = 最大值 + 该比例 x 数据跨度
+Y_MIN_ZERO = False                    # y 下限是否强制取 0 (True 时忽略 Y_PAD_LO)
+# 各指标 y 轴硬指定范围 (None = 自动), 如 {"recall": (40, 100)}
+Y_LIMITS: dict[str, tuple | None] = {
+    "throughput": None,
+    "reduction": None,
+    "recall": None,
+}
+
+# ---------------- 图例 ----------------
+LEGEND = dict(show=True, loc="best", ncol=3, fontsize=9.5, frameon=False,
+              bbox=None,                  # 如 (0.5, 1.02) 配合 loc="lower center"
+              handlelength=2.0, handletextpad=0.6, columnspacing=1.2,
+              labelspacing=0.4, title=None)
+
+# ---------------- 单指标画布 (每张折线图一张画布) ----------------
+PANEL_SIZE = (7.2, 4.8)               # 画布尺寸 (宽, 高) inch
+PANEL_MARGINS = dict(left=0.105, right=0.975, top=0.90, bottom=0.145)
+
+# ---------------- 组合图 (1xN 指标并排) ----------------
+COMBINED_ENABLE = True                # 是否额外输出 1x3 组合图
+COMBINED_NAME = "line_metrics_all.png"
+COMBINED_PANEL_SIZE = (4.9, 4.3)      # 单个子图尺寸; 总宽 = 宽 x 指标数
+COMBINED_MARGINS = dict(left=0.055, right=0.995, top=0.88, bottom=0.185, wspace=0.24)
+COMBINED_SUPTITLE = ""                # 组合图总标题 (留空不出)
+COMBINED_SUPTITLE_FONTSIZE = 13.0
+COMBINED_LEGEND = dict(show=True, loc="lower center", bbox=(0.5, 0.005), ncol=3,
+                       fontsize=9.5, frameon=False, columnspacing=1.0,
+                       handlelength=1.8, title=None)
+
+# ---------------- 三个指标 (键, 出图名, 标题, y 轴标签, 数值格式, 数值单位) ----------------
+# 标题中 {ratio} 会被替换为 reduction 的口径说明 (overall ratio / non-base ratio)
+METRICS = [
+    dict(key="throughput", out="line_throughput.png",
+         title="Compression Throughput vs Feature Num",
+         ylabel="Throughput (MB/s)", fmt="{:.1f}", unit=""),
+    dict(key="reduction", out="line_reduction.png",
+         title="Reduction vs Feature Num (1 - {ratio})",
+         ylabel="Reduction (%)", fmt="{:.2f}", unit="%"),
+    dict(key="recall", out="line_recall.png",
+         title="Recall vs Feature Num",
+         ylabel="Recall (%)", fmt="{:.2f}", unit="%"),
+]
+
+# ============================================================================
+# 二、实验数据配置 (结果布局 / 顺序 / 数据集路径 / 召回率真值规则)
+# ============================================================================
+
+COMPRESS_ROOT = "compress_results"    # 报告根目录 (位于 --results 下)
+MODE_TAG = "auto"                     # 只取该压缩模式报告 (文件名末段标签)
+METHOD_TAG = "compass"                # 只取该方法的报告 (文件名中段标签; "" = 不过滤)
+FEATURE_NUMS = [8, 16, 32, 64]        # 横轴特征数 (只画这些; --features 可覆盖)
+
+DATASET_PATHS = {                     # 数据集名 -> 目录 (召回率真值统计用)
+    "tb": "~/data/imdedup_plus/tb",
+    "seed-data-edit": "~/data/seed-data-edit",
+    "imagepulsev2": "~/data/imagepulsev2",
+    "mix": "~/data/syn_oi/mix",
+}
+DATASET_PATH_FALLBACK = "~/data/{ds}"          # 未登记数据集尝试的目录模板
+
+IMAGE_EXTS = (".jpg", ".jpeg")                 # 与压缩器输入口径一致 (只读 jpg/jpeg)
+RECALL_EDIT_DIRNAME = "edit"                   # 规则2: <数据集>/edit/ 为派生图目录
+RE_DERIVED_STEM = re.compile(r"[-_]edit\d*$", re.I)   # 规则4: <名>-edit3 / <名>_edit12
+PAIR_ORIG_SUFFIX, PAIR_DERIVED_SUFFIX = "_0", "_1"    # 规则4: <名>_0(原图) / _1(编辑图)
+# 规则3: 数据集专属折算规则 (子目录 -> 该子目录每样本图片数; 真值 = Σ 图片数/每样本图数)
+RECALL_DENOM_GROUP_RULES: dict[str, dict[str, int]] = {
+    "imagepulsev2": {"Crop": 3, "AddRemove": 2, "Change": 2, "HumanFace": 2},
+}
+
+# ---------------- 报告字段正则 (行首锚定, 报告为 CRLF 行尾故不锚定行尾) ----------------
+RE_NONBASE = re.compile(r"^非Base图片数:\s*(\d+)", re.M)
+RE_TOTAL_IMG = re.compile(r"^总图片数:\s*(\d+)", re.M)
+RE_RATIO_NB = re.compile(r"^非Base压缩率:\s*([\d.]+)%", re.M)
+RE_RATIO_ALL = re.compile(r"^整体压缩率:\s*([\d.]+)%", re.M)
 RE_THROUGHPUT = re.compile(r"^总吞吐:\s*([\d.]+)\s*MB/s", re.M)
+RE_FDIR = re.compile(r"^f(\d+)$")              # 特征数结果目录: f8 / f16 / ...
+RE_REPORT_TIME = re.compile(r"^(\d{8}_\d{6})")  # 报告文件名前缀时间戳
 
-RE_FDIR = re.compile(r"^f(\d+)$")     # 特征数结果目录: f8 / f12 / ...
-LINE_COLOR = "#1f77b4"
 
-
-# ==================== 报告解析 ====================
+# ============================================================================
+# 三、报告解析
+# ============================================================================
 
 def parse_report(path: Path):
-    """解析单份实验报告, 失败返回 None。"""
+    """解析单份压缩实验报告, 缺字段为 None, 报告不可用返回 None。"""
     text = path.read_text(encoding="utf-8", errors="replace")
     m_nb = RE_NONBASE.search(text)
     if m_nb is None:
         return None
     return dict(
         nonbase=int(m_nb.group(1)),
+        total=int(m.group(1)) if (m := RE_TOTAL_IMG.search(text)) else None,
         ratio_nonbase=float(m.group(1)) if (m := RE_RATIO_NB.search(text)) else None,
         ratio_overall=float(m.group(1)) if (m := RE_RATIO_ALL.search(text)) else None,
         throughput=float(m.group(1)) if (m := RE_THROUGHPUT.search(text)) else None,
     )
 
 
-def count_dataset_images(folder: Path):
-    """统计数据集文件夹下的图片数量 (平铺文件), 目录不存在返回 None。"""
-    if not folder.is_dir():
+def find_report(fdir: Path, ds: str):
+    """定位 f<特征数>/<数据集>/ 下目标模式的报告: 按文件名模式标签过滤, 取时间戳最新。"""
+    comp_dir = fdir / ds
+    if not comp_dir.is_dir():
         return None
-    return sum(1 for p in folder.iterdir() if p.is_file())
+    best_time, best = "", None
+    for p in sorted(comp_dir.glob("*.txt")):
+        tags = p.stem.split("+")
+        if tags[-1] != MODE_TAG:                       # 末段 = 压缩模式
+            continue
+        if METHOD_TAG and METHOD_TAG not in tags[:-1]:  # 中段 = 压缩方法
+            continue
+        t = m.group(1) if (m := RE_REPORT_TIME.match(p.stem)) else ""
+        if best is None or t >= best_time:
+            best_time, best = t, p
+    return best
 
 
-def discover_features(results_dir: Path):
-    """扫描结果根目录, 返回按特征数升序的 (特征数, f目录) 列表。"""
-    feats = []
+# ============================================================================
+# 四、结果发现与读取
+# ============================================================================
+
+def discover_features(results_dir: Path, wanted: list[int]) -> list[int]:
+    """扫描结果根目录下的 f<特征数> 目录, 返回与 wanted 有交集且按 wanted 排序的列表。"""
+    present = set()
     for d in sorted(results_dir.iterdir()):
-        m = RE_FDIR.match(d.name)
-        if d.is_dir() and m:
-            feats.append((int(m.group(1)), d))
-    feats.sort(key=lambda t: t[0])
-    return feats
+        if d.is_dir() and (m := RE_FDIR.match(d.name)):
+            present.add(int(m.group(1)))
+    if not present:
+        sys.exit(f"错误: 结果根目录下无 f<特征数> 目录: {results_dir}")
+    nums = [n for n in wanted if n in present]
+    extra = sorted(present - set(nums))
+    if extra:
+        print(f"[提示] 结果中存在但未绘制的特征数: {extra} (可用 --features 指定)")
+    if not nums:
+        sys.exit(f"错误: 结果目录中不存在特征数 {wanted} 的数据: {results_dir}")
+    return nums
 
 
-def find_report_dir(fdir: Path, ds_name: str):
-    """定位 f<num> 下的报告目录: 优先 <数据集名>, 否则取唯一/第一个子目录。"""
-    cand = fdir / ds_name
-    if cand.is_dir():
-        return cand
-    subs = sorted(d for d in fdir.iterdir() if d.is_dir())
-    return subs[0] if subs else None
+def discover_datasets(results_dir: Path, feats: list[int]) -> list[str]:
+    """汇总各 f<特征数> 目录下出现的数据集名, 按 DATASET_ORDER 排序。"""
+    names: set[str] = set()
+    for n in feats:
+        d = results_dir / f"f{n}"
+        if d.is_dir():
+            names.update(p.name for p in d.iterdir() if p.is_dir())
+    ordered = [d for d in DATASET_ORDER if d in names]
+    ordered += sorted(d for d in names if d not in DATASET_ORDER)
+    return ordered
 
 
-def load_data(results_dir: Path, input_dir: Path, use_nonbase: bool):
-    """读入全部特征数的报告。
+def count_images(folder: Path, exts=IMAGE_EXTS) -> int:
+    """递归统计目录下图片数 (目录不存在返回 0)。"""
+    if not folder.is_dir():
+        return 0
+    return sum(1 for p in folder.rglob("*")
+               if p.is_file() and p.suffix.lower() in exts)
 
-    返回 (特征数列表, recall/reduction/throughput 数组, edit 图片数)。
+
+def count_derived_images(root: Path, exts=IMAGE_EXTS) -> int:
+    """按命名规则统计派生图: *[-_]edit<数字>.jpg / 成对 *_1.jpg (存在同名 *_0.jpg)。"""
+    n = 0
+    for p in root.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in exts:
+            continue
+        stem = p.stem
+        if RE_DERIVED_STEM.search(stem):
+            n += 1
+        elif stem.endswith(PAIR_DERIVED_SUFFIX):
+            orig = p.with_name(stem[: -len(PAIR_DERIVED_SUFFIX)] + PAIR_ORIG_SUFFIX + p.suffix)
+            if orig.exists():
+                n += 1
+    return n
+
+
+def count_group_derived(root: Path, groups: dict[str, int], exts=IMAGE_EXTS):
+    """按数据集专属折算规则统计派生图真值, 返回 (数量, 说明)。"""
+    total, parts, missing = 0, [], []
+    for sub, div in groups.items():
+        d = root / sub
+        if not d.is_dir():
+            missing.append(sub)
+            continue
+        n = count_images(d, exts)
+        if div > 0 and n % div:
+            print(f"[警告] {d} 图片数 {n} 不能被每样本图数 {div} 整除, 按整数折算",
+                  file=sys.stderr)
+        total += n // max(div, 1)
+        parts.append(f"{sub} {n}/{div}")
+    if missing:
+        print(f"[警告] 数据集专属规则中的子目录不存在, 已跳过: {'/'.join(missing)}"
+              f" ({root})", file=sys.stderr)
+    return total, ("数据集专属折算规则 (" + " + ".join(parts) + ")" if parts else "")
+
+
+def resolve_dataset_path(ds: str, overrides: dict[str, str]) -> Path | None:
+    """数据集目录: CLI 覆写 > DATASET_PATHS 注册表 > ~/data/<ds> 兜底。"""
+    if ds in overrides:
+        return Path(overrides[ds]).expanduser()
+    if ds in DATASET_PATHS:
+        return Path(DATASET_PATHS[ds]).expanduser()
+    cand = Path(DATASET_PATH_FALLBACK.format(ds=ds)).expanduser()
+    return cand if cand.is_dir() else None
+
+
+def resolve_recall_denom(ds: str, overrides: dict[str, int], path_overrides: dict[str, str]):
+    """解析召回率分母 (派生图真值总数), 返回 (分母 or nan, 来源说明)。"""
+    if ds in overrides:
+        return float(overrides[ds]), "命令行 --recall-denom 指定"
+    root = resolve_dataset_path(ds, path_overrides)
+    if root is None or not root.is_dir():
+        return np.nan, f"数据集目录不存在 (尝试: {root})"
+    edit_dir = root / RECALL_EDIT_DIRNAME
+    if (n := count_images(edit_dir)):
+        return float(n), f"{edit_dir} 递归图片数"
+    if ds in RECALL_DENOM_GROUP_RULES:
+        n, desc = count_group_derived(root, RECALL_DENOM_GROUP_RULES[ds])
+        if n:
+            return float(n), desc
+    if (n := count_derived_images(root)):
+        return n, "派生图命名规则统计 (edit<数字> / _0-_1 成对)"
+    return np.nan, f"未找到真值 (可用 --recall-denom {ds}=<数量> 指定)"
+
+
+def load_matrices(results_dir: Path, feats: list[int], datasets: list[str],
+                  denoms: dict[str, float], use_nonbase: bool):
+    """读入全部 (特征数 x 数据集) 报告, 返回各指标矩阵 [n_ds, n_feat]。
+
+    矩阵元素为 nan 表示该项缺失 (画图时跳过该点, 校验表中显示 N/A)。
     """
-    feats = discover_features(results_dir)
-    if not feats:
-        print(f"[错误] 结果根目录下无 f<特征数> 目录: {results_dir}", file=sys.stderr)
-        sys.exit(1)
+    n_d, n_f = len(datasets), len(feats)
+    mats = {k: np.full((n_d, n_f), np.nan)
+            for k in ("throughput", "reduction", "recall", "nonbase", "total")}
+    ratio_key = "非Base压缩率" if use_nonbase else "整体压缩率"
+    for j, ds in enumerate(datasets):
+        for i, num in enumerate(feats):
+            path = find_report(results_dir / f"f{num}", ds)
+            if path is None:
+                print(f"[警告] 缺少 f{num}/{ds} 的 {MODE_TAG} 模式报告, 该点置 N/A",
+                      file=sys.stderr)
+                continue
+            rep = parse_report(path)
+            if rep is None:
+                print(f"[警告] 报告解析失败: {path}", file=sys.stderr)
+                continue
+            if rep["throughput"] is not None:
+                mats["throughput"][j, i] = rep["throughput"]
+            else:
+                print(f"[警告] 报告缺吞吐字段: {path.name}", file=sys.stderr)
+            ratio = rep["ratio_nonbase"] if use_nonbase else rep["ratio_overall"]
+            if ratio is not None:
+                mats["reduction"][j, i] = 100.0 - ratio      # reduction率 = 1 - 压缩率
+            else:
+                print(f"[警告] 报告缺{ratio_key}字段: {path.name}", file=sys.stderr)
+            mats["nonbase"][j, i] = float(rep["nonbase"])
+            mats["total"][j, i] = float(rep["total"]) if rep["total"] is not None else np.nan
+            if np.isfinite(denoms[ds]):
+                mats["recall"][j, i] = 100.0 * rep["nonbase"] / denoms[ds]
+            print(f"[读取] f{num}/{ds}: {path.name} "
+                  f"(吞吐 {fmt_cell(mats['throughput'][j, i])} MB/s, "
+                  f"reduction {fmt_cell(mats['reduction'][j, i])}%, "
+                  f"recall {fmt_cell(mats['recall'][j, i])}%)")
+    return mats
 
-    edit_total = count_dataset_images(input_dir / "edit")
-    if not edit_total:
-        print(f"[警告] edit 目录不存在或为空, 召回率置 N/A: {input_dir / 'edit'}",
-              file=sys.stderr)
 
-    n = len(feats)
-    recall = np.full(n, np.nan)
-    reduction = np.full(n, np.nan)
-    throughput = np.full(n, np.nan)
-    ds_name = input_dir.name
+# ============================================================================
+# 五、绘图
+# ============================================================================
 
-    for i, (num, fdir) in enumerate(feats):
-        rep_dir = find_report_dir(fdir, ds_name)
-        if rep_dir is None:
-            print(f"[警告] f{num} 下无数据集报告目录", file=sys.stderr)
+def apply_rc():
+    """应用全局样式。"""
+    matplotlib.rcParams["font.family"] = FONT_FAMILY
+    matplotlib.rcParams["font.size"] = FONT_SIZE
+    matplotlib.rcParams["axes.unicode_minus"] = AXES_UNICODE_MINUS
+    matplotlib.rcParams["figure.dpi"] = FIG_DPI
+    matplotlib.rcParams["savefig.dpi"] = FIG_DPI
+
+
+def ds_label(ds: str) -> str:
+    return DATASET_LABELS.get(ds, ds)
+
+
+def ds_style(ds: str) -> dict:
+    """数据集 -> 折线样式 (支持 DATASET_STYLE_OVERRIDES 覆写)。"""
+    style = dict(color=DATASET_COLORS.get(ds, DEFAULT_COLOR),
+                 marker=DATASET_MARKERS.get(ds, DEFAULT_MARKER),
+                 linestyle=DATASET_LINESTYLES.get(ds, DEFAULT_LINESTYLE))
+    style.update(DATASET_STYLE_OVERRIDES.get(ds, {}))
+    return style
+
+
+def x_positions(nums: list[int], categorical: bool | None = None) -> np.ndarray:
+    """横轴坐标: 类别模式 = 等间距序号; 数值模式 = 特征数本身 (间距按数值比例)。"""
+    if X_CATEGORICAL if categorical is None else categorical:
+        return np.arange(len(nums), dtype=float)
+    return np.asarray(nums, dtype=float)
+
+
+def metric_spec(key: str) -> dict:
+    for spec in METRICS:
+        if spec["key"] == key:
+            return spec
+    sys.exit(f"错误: METRICS 中未定义指标 {key}")
+
+
+def draw_series(ax, key: str, nums, datasets, mats, spec, annotate=None):
+    """在 ax 上画某指标的全部折线 (每条 = 一个数据集) 并标注数值。"""
+    x = x_positions(nums)
+    show_ann = VALUE_ANNOTATE if annotate is None else annotate
+    drawn = False
+    for j, ds in enumerate(datasets):
+        y = mats[key][j]
+        mask = np.isfinite(y)
+        if not mask.any():
             continue
-        txts = sorted(rep_dir.glob("*.txt"))
-        if not txts:
-            print(f"[警告] 缺少实验报告: {rep_dir}", file=sys.stderr)
+        st = ds_style(ds)
+        color = st["color"]
+        ax.plot(x[mask], y[mask], linewidth=LINE_WIDTH, markersize=MARKER_SIZE,
+                markeredgecolor=MARKER_EDGE_COLOR, markeredgewidth=MARKER_EDGE_WIDTH,
+                markerfacecolor=color if MARKER_FILLED else MARKER_FACE_COLOR,
+                alpha=LINE_ALPHA, label=ds_label(ds), clip_on=CLIP_ON,
+                zorder=LINE_ZORDER, **st)
+        drawn = True
+        if not show_ann:
             continue
-        rep = parse_report(txts[-1])
-        if rep is None:
-            print(f"[警告] 报告解析失败: {txts[-1].name}", file=sys.stderr)
-            continue
-
-        if edit_total:
-            recall[i] = 100.0 * rep["nonbase"] / edit_total
-        else:
-            print(f"[警告] 无法计算 f{num} 召回率 (分母缺失)", file=sys.stderr)
-
-        ratio_pct = rep["ratio_nonbase"] if use_nonbase else rep["ratio_overall"]
-        if ratio_pct is not None:
-            reduction[i] = 100.0 - ratio_pct  # reduction率 = 1 - 压缩率
-        else:
-            print(f"[警告] 报告缺少压缩率字段: {txts[-1].name}", file=sys.stderr)
-
-        if rep["throughput"] is not None:
-            throughput[i] = rep["throughput"]
-        else:
-            print(f"[警告] 报告缺少吞吐字段: {txts[-1].name}", file=sys.stderr)
-
-    return [num for num, _ in feats], recall, reduction, throughput, edit_total
+        dx, dy = VALUE_OFFSET_PTS_BY_DS.get(ds, VALUE_OFFSET_PTS)
+        for xv, yv in zip(x[mask], y[mask]):
+            ax.annotate(spec["fmt"].format(yv) + spec.get("unit", ""), (xv, yv),
+                        textcoords="offset points", xytext=(dx, dy),
+                        ha=VALUE_HA, va=VALUE_VA, rotation=VALUE_ROTATION,
+                        fontsize=VALUE_FONTSIZE, zorder=VALUE_ZORDER,
+                        color=color if VALUE_COLOR_FOLLOW_LINE else VALUE_COLOR,
+                        bbox=VALUE_BBOX, clip_on=CLIP_ON)
+    return drawn
 
 
-# ==================== 画图 ====================
-
-def plot_line(x, y, title, ylabel, out_png: Path, dpi: int, show: bool,
-              unit: str = ""):
-    """单指标一张折线图, 横轴 = 特征数, 保存 png。"""
-    fig, ax = plt.subplots(figsize=(7.0, 4.8))
-
-    mask = ~np.isnan(y)
-    if mask.any():
-        ax.plot(np.asarray(x)[mask], y[mask], marker="o", markersize=7,
-                linewidth=2.0, color=LINE_COLOR)
-        # 数值标注
-        for xv, yv in zip(np.asarray(x)[mask], y[mask]):
-            ax.annotate(f"{yv:.2f}{unit}", (xv, yv), textcoords="offset points",
-                        xytext=(0, 9), ha="center", fontsize=10)
-
+def setup_axis(ax, key: str, nums, datasets, mats, spec, xlabel: str | None,
+               title: str | None, legend: dict, ratio_label: str = ""):
+    """设置坐标轴刻度/标签/标题/网格/图例 (单图与组合图共用)。"""
+    x = x_positions(nums)
+    span = float(x.max() - x.min()) if len(x) > 1 else 1.0
+    ax.set_xlim(x.min() - X_MARGIN * span, x.max() + X_MARGIN * span)
     ax.set_xticks(x)
-    ax.set_xticklabels([str(v) for v in x], fontsize=11)
-    ax.set_xlabel("Features per Image (NUM_FEATURES)", fontsize=12)
-    ax.set_ylabel(ylabel, fontsize=12)
-    ax.set_title(title, fontsize=12, pad=10)
-    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.set_xticklabels([str(n) for n in nums], fontsize=TICK_FONTSIZE,
+                       rotation=X_TICK_ROTATION)
 
-    # 纵轴上下各留 8% 余量, 避免极值贴边
-    vals = y[mask]
-    if vals.size:
-        lo, hi = float(vals.min()), float(vals.max())
-        if hi > lo:
-            pad = 0.08 * (hi - lo)
-            ax.set_ylim(lo - pad, hi + pad)
-        else:
-            ax.set_ylim(max(0.0, lo - 1.0), hi + 1.0)
+    # y 范围: 优先硬指定, 否则由数据 min/max 加留白
+    ylim = Y_LIMITS.get(key)
+    if ylim is None:
+        vals = mats[key][np.isfinite(mats[key])]
+        if vals.size:
+            lo, hi = float(vals.min()), float(vals.max())
+            span_y = (hi - lo) if hi > lo else max(abs(hi), 1.0)
+            y0 = 0.0 if Y_MIN_ZERO else lo - Y_PAD_LO * span_y
+            ylim = (y0, hi + Y_PAD_HI * span_y)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
 
-    fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
+    ax.set_xlabel(xlabel if xlabel is not None else XLABEL,
+                  fontsize=XLABEL_FONTSIZE, labelpad=XLABEL_PAD)
+    ax.set_ylabel(spec["ylabel"], fontsize=YLABEL_FONTSIZE, labelpad=YLABEL_PAD)
+    if title:
+        ax.set_title(title, fontsize=TITLE_FONTSIZE, pad=TITLE_PAD)
+    ax.tick_params(axis="x", labelsize=TICK_FONTSIZE, rotation=X_TICK_ROTATION,
+                   direction=TICK_DIRECTION, length=TICK_LENGTH, width=TICK_WIDTH,
+                   color=TICK_COLOR)
+    ax.tick_params(axis="y", labelsize=TICK_FONTSIZE, rotation=Y_TICK_ROTATION,
+                   direction=TICK_DIRECTION, length=TICK_LENGTH, width=TICK_WIDTH,
+                   color=TICK_COLOR)
+    for name, spine in ax.spines.items():
+        spine.set_linewidth(SPINE_LINEWIDTH)
+        spine.set_color(SPINE_COLOR)
+        if name in ("top", "right"):
+            spine.set_visible(SPINE_TOP_RIGHT)
+    ax.grid(**GRID_PROPS)
+    ax.set_axisbelow(AXES_BELOW)
+    if legend and legend.get("show"):
+        ax.legend(loc=legend.get("loc", "best"), ncol=legend.get("ncol", 1),
+                  fontsize=legend.get("fontsize", FONT_SIZE),
+                  frameon=legend.get("frameon", False),
+                  bbox_to_anchor=legend.get("bbox"),
+                  handlelength=legend.get("handlelength", 2.0),
+                  handletextpad=legend.get("handletextpad", 0.6),
+                  columnspacing=legend.get("columnspacing", 1.2),
+                  labelspacing=legend.get("labelspacing", 0.4),
+                  title=legend.get("title"))
+    return ax
+
+
+def metric_title(spec: dict, ratio_label: str) -> str:
+    return spec["title"].format(ratio=ratio_label) if "{ratio}" in spec["title"] \
+        else spec["title"]
+
+
+def save_fig(fig, out_png: Path, show: bool):
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=FIG_DPI, bbox_inches="tight", pad_inches=SAVE_PAD_INCHES,
+                transparent=SAVE_TRANSPARENT)
     print(f"[已保存] {out_png}")
-    if show:
+    if show or SHOW_AFTER_SAVE:
         try:
             plt.show()
         except Exception:
@@ -182,77 +551,214 @@ def plot_line(x, y, title, ylabel, out_png: Path, dpi: int, show: bool,
     plt.close(fig)
 
 
-# ==================== 主流程 ====================
+def plot_single(key: str, nums, datasets, mats, out_png: Path, ratio_label: str,
+                show: bool):
+    """单指标一张折线图 (横轴 = 特征数, 每条折线 = 一个数据集)。"""
+    spec = metric_spec(key)
+    fig, ax = plt.subplots(figsize=PANEL_SIZE)
+    fig.subplots_adjust(**PANEL_MARGINS)
+    draw_series(ax, key, nums, datasets, mats, spec)
+    setup_axis(ax, key, nums, datasets, mats, spec, None,
+               metric_title(spec, ratio_label), LEGEND, ratio_label)
+    save_fig(fig, out_png, show)
 
-def print_table(nums, recall, reduction, throughput, edit_total):
-    """stdout 打印数值校验表。"""
-    head = f"{'特征数':<8}" + "".join(f"{n:>10}" for n in nums)
-    print(f"--- 数值校验 (recall 分母 = edit 目录图片数: "
-          f"{edit_total if edit_total else '未知'}) ---")
+
+def plot_combined(nums, datasets, mats, out_png: Path, ratio_label: str, show: bool):
+    """1xN 组合图: 三个指标子图并排, 共用一套数据集图例。"""
+    ncol = len(METRICS)
+    fig, axes = plt.subplots(1, ncol, figsize=(COMBINED_PANEL_SIZE[0] * ncol,
+                                              COMBINED_PANEL_SIZE[1]))
+    handles = labels = None
+    for ax, spec in zip(axes, METRICS):
+        key = spec["key"]
+        draw_series(ax, key, nums, datasets, mats, spec)
+        setup_axis(ax, key, nums, datasets, mats, spec, XLABEL,
+                   metric_title(spec, ratio_label), {**LEGEND, "show": False},
+                   ratio_label)
+        if handles is None:                       # 图例取首个子图 (每个数据集一个样本)
+            handles, labels = ax.get_legend_handles_labels()
+    if COMBINED_SUPTITLE:
+        fig.suptitle(COMBINED_SUPTITLE, fontsize=COMBINED_SUPTITLE_FONTSIZE)
+    fig.subplots_adjust(**COMBINED_MARGINS)
+    if COMBINED_LEGEND.get("show") and handles:
+        fig.legend(handles, labels, loc=COMBINED_LEGEND["loc"],
+                   bbox_to_anchor=COMBINED_LEGEND["bbox"],
+                   ncol=min(COMBINED_LEGEND["ncol"], len(datasets)),
+                   fontsize=COMBINED_LEGEND["fontsize"],
+                   frameon=COMBINED_LEGEND["frameon"],
+                   columnspacing=COMBINED_LEGEND["columnspacing"],
+                   handlelength=COMBINED_LEGEND["handlelength"],
+                   title=COMBINED_LEGEND["title"])
+    save_fig(fig, out_png, show)
+
+
+# ============================================================================
+# 六、文本校验表
+# ============================================================================
+
+def fmt_cell(v, width: int = 10, spec: str = ".2f") -> str:
+    return f"{v:>{width}{spec}}" if np.isfinite(v) else f"{'N/A':>{width}}"
+
+
+def print_table(title: str, mat: np.ndarray, datasets, feats, spec=".2f", width=10):
+    """行 = 数据集, 列 = 特征数。"""
+    print(f"--- {title} ---")
+    head = f"{'dataset':<16}" + "".join(f"{n:>{width}}" for n in feats)
     print(head)
-    for name, arr in (("recall%", recall),
-                      ("reduction%", reduction),
-                      ("throughput", throughput)):
-        row = "".join(
-            f"{v:>10.2f}" if not np.isnan(v) else f"{'N/A':>10}"
-            for v in arr
-        )
-        print(f"{name:<8}{row}")
+    for j, ds in enumerate(datasets):
+        row = "".join(fmt_cell(mat[j, i], width, spec) for i in range(len(feats)))
+        print(f"{ds_label(ds):<16}{row}")
     print()
 
 
+# ============================================================================
+# 七、主流程
+# ============================================================================
+
+def parse_kv_pairs(raw: str, cast=str) -> dict:
+    """解析 "k=v,k=v" 形式的命令行参数。"""
+    out = {}
+    if not raw:
+        return out
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            sys.exit(f"错误: 参数项格式应为 <键>=<值>, 实际为 '{item}'")
+        k, v = item.split("=", 1)
+        out[k.strip()] = cast(v.strip())
+    return out
+
+
+def list_style():
+    """打印当前生效的样式配置 (便于对照调试)。"""
+    for name in ("FONT_FAMILY", "FONT_SIZE", "FIG_DPI", "SAVE_TRANSPARENT",
+                 "SAVE_PAD_INCHES", "SHOW_AFTER_SAVE", "AXES_UNICODE_MINUS",
+                 "DATASET_ORDER", "DATASET_COLORS", "DATASET_MARKERS",
+                 "DATASET_LINESTYLES", "DATASET_LABELS", "DEFAULT_COLOR",
+                 "DEFAULT_MARKER", "DEFAULT_LINESTYLE", "DATASET_STYLE_OVERRIDES",
+                 "LINE_WIDTH", "LINE_ALPHA", "LINE_ZORDER", "MARKER_SIZE",
+                 "MARKER_EDGE_COLOR", "MARKER_EDGE_WIDTH", "MARKER_FILLED",
+                 "MARKER_FACE_COLOR", "CLIP_ON", "VALUE_ANNOTATE", "VALUE_FONTSIZE",
+                 "VALUE_OFFSET_PTS", "VALUE_OFFSET_PTS_BY_DS", "VALUE_ROTATION",
+                 "VALUE_HA", "VALUE_VA", "VALUE_COLOR_FOLLOW_LINE", "VALUE_COLOR",
+                 "VALUE_BBOX", "VALUE_ZORDER", "X_CATEGORICAL", "XLABEL",
+                 "XLABEL_FONTSIZE", "XLABEL_PAD", "YLABEL_FONTSIZE", "YLABEL_PAD",
+                 "TITLE_FONTSIZE", "TITLE_PAD", "TICK_FONTSIZE", "X_TICK_ROTATION",
+                 "Y_TICK_ROTATION", "TICK_DIRECTION", "TICK_LENGTH", "TICK_WIDTH",
+                 "TICK_COLOR", "SPINE_LINEWIDTH", "SPINE_COLOR", "SPINE_TOP_RIGHT",
+                 "GRID_PROPS", "AXES_BELOW", "X_MARGIN", "Y_PAD_LO", "Y_PAD_HI",
+                 "Y_MIN_ZERO", "Y_LIMITS", "LEGEND", "PANEL_SIZE", "PANEL_MARGINS",
+                 "COMBINED_ENABLE", "COMBINED_NAME", "COMBINED_PANEL_SIZE",
+                 "COMBINED_MARGINS", "COMBINED_SUPTITLE", "COMBINED_SUPTITLE_FONTSIZE",
+                 "COMBINED_LEGEND", "METRICS"):
+        print(f"{name}: {globals().get(name)}")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="feature_num (NUM_FEATURES) 压缩实验折线图绘制")
+    global FIG_DPI
     here = Path(__file__).resolve().parent
-    ap.add_argument("--results", default=str(here / "compress_results"),
-                    help="实验报告根目录 (默认: 脚本同级 compress_results/)")
-    ap.add_argument("--input", default=os.path.expanduser("~/data/syn_oi/mix"),
-                    help="数据集根目录, recall 分母取其下 edit/ 图片数 "
-                         "(默认: ~/data/syn_oi/mix)")
+    ap = argparse.ArgumentParser(
+        description="feature_num 实验折线图绘制 (NUM_FEATURES = 8/16/32/64, auto 模式)",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--results", default=str(here),
+                    help=f"实验结果根目录, 内含 {COMPRESS_ROOT}/f<特征数>/<数据集>/ "
+                         f"(默认: 脚本同级目录 {here})")
     ap.add_argument("--out", default=str(here / "plot"),
                     help="png 输出目录 (默认: 脚本同级 plot/)")
+    ap.add_argument("--features", default="",
+                    help="只画指定的特征数 (逗号分隔; 默认 "
+                         + ",".join(str(n) for n in FEATURE_NUMS) + ")")
+    ap.add_argument("--datasets", default="",
+                    help="只画指定数据集 (逗号分隔; 默认全部自动发现)")
     ap.add_argument("--nonbase", action="store_true",
                     help="reduction 基于非Base压缩率 (默认基于整体压缩率, 含 base 图)")
-    ap.add_argument("--dpi", type=int, default=200, help="png 分辨率 (默认 200)")
+    ap.add_argument("--dataset-path", default="",
+                    help="数据集目录覆写, 形如 ds=/path,ds=/path")
+    ap.add_argument("--recall-denom", default="",
+                    help="召回率分母(派生图真值总数)覆写, 形如 ds=12345,ds=678")
+    ap.add_argument("--dpi", type=int, default=None, help=f"png 分辨率 (默认 {FIG_DPI})")
     ap.add_argument("--show", action="store_true", help="保存后弹窗显示")
+    ap.add_argument("--list-style", action="store_true", help="打印当前样式配置后退出")
     args = ap.parse_args()
 
-    results_dir = Path(args.results)
-    input_dir = Path(args.input)
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.list_style:
+        list_style()
+        return
+
+    if args.dpi:
+        FIG_DPI = args.dpi
+    apply_rc()
+
+    results_dir = Path(args.results).expanduser()
+    # --results 给实验根目录时自动下沉到 compress_results/ (也允许直接指向它)
+    if (sub := results_dir / COMPRESS_ROOT).is_dir():
+        results_dir = sub
+    elif not results_dir.is_dir():
+        sys.exit(f"错误: 结果目录不存在: {results_dir}")
+    out_dir = Path(args.out).expanduser()
+    path_overrides = {k: str(Path(v).expanduser())
+                      for k, v in parse_kv_pairs(args.dataset_path).items()}
+    denom_overrides = parse_kv_pairs(args.recall_denom, int)
     ratio_key = "非Base压缩率" if args.nonbase else "整体压缩率"
-    ratio_label_en = "non-base" if args.nonbase else "overall (incl. base)"
+    ratio_label = "non-base ratio" if args.nonbase else "overall ratio"
 
-    nums, recall, reduction, throughput, edit_total = load_data(
-        results_dir, input_dir, args.nonbase)
-    n_ok = int(np.sum(~np.isnan(recall)))
-    print(f"[数据] 特征数: {nums}, 有效召回率: {n_ok} / {len(nums)}")
+    # ---- 特征数与数据集 ----
+    wanted = ([int(v) for v in args.features.split(",") if v.strip()]
+              if args.features else FEATURE_NUMS)
+    feats = discover_features(results_dir, wanted)
+    datasets = discover_datasets(results_dir, feats)
+    if args.datasets:
+        want_ds = [d.strip() for d in args.datasets.split(",") if d.strip()]
+        missing = [d for d in want_ds if d not in datasets]
+        if missing:
+            sys.exit(f"错误: 结果目录中不存在数据集 {missing} (可用: {datasets})")
+        datasets = want_ds
+    if not datasets:
+        sys.exit(f"错误: 结果目录中未发现实验数据: {results_dir}")
 
-    plot_line(
-        nums, recall,
-        title=f"Recall vs Feature Num: non-base count / edit total ({edit_total})",
-        ylabel="Recall (%)",
-        out_png=out_dir / "recall.png",
-        dpi=args.dpi, show=args.show, unit="%",
-    )
-    plot_line(
-        nums, reduction,
-        title=f"Reduction vs Feature Num: 1 - {ratio_label_en}, higher is better",
-        ylabel="Reduction (%)",
-        out_png=out_dir / "reduction.png",
-        dpi=args.dpi, show=args.show, unit="%",
-    )
-    plot_line(
-        nums, throughput,
-        title="Compression Throughput vs Feature Num",
-        ylabel="Throughput (MB/s)",
-        out_png=out_dir / "throughput.png",
-        dpi=args.dpi, show=args.show, unit="",
-    )
+    print(f"[结果根目录] {results_dir}")
+    print(f"[压缩模式] {MODE_TAG} (方法 {METHOD_TAG or '不限'})")
+    print(f"[特征数] " + " | ".join(str(n) for n in feats))
+    print(f"[数据集] " + " | ".join(ds_label(d) for d in datasets))
+    print(f"[口径] reduction = 1 - {ratio_key}; 召回率 = 非Base图片数 / 派生图真值")
 
-    print_table(nums, recall, reduction, throughput, edit_total)
-    print(f"reduction 口径: 1 - {ratio_key}")
+    # ---- 召回率分母 (每个数据集一次, 直接扫盘) ----
+    denoms, denom_src = {}, {}
+    for ds in datasets:
+        denoms[ds], denom_src[ds] = resolve_recall_denom(ds, denom_overrides,
+                                                         path_overrides)
+        if not np.isfinite(denoms[ds]):
+            print(f"[警告] {ds_label(ds)} 召回率真值缺失 ({denom_src[ds]}), "
+                  f"该数据集召回率置 N/A", file=sys.stderr)
+    print("[召回率真值] " + "; ".join(
+        f"{ds_label(d)}: " + (f"{denoms[d]:.0f} ({denom_src[d]})"
+                              if np.isfinite(denoms[d]) else denom_src[d])
+        for d in datasets))
+
+    # ---- 读数 ----
+    mats = load_matrices(results_dir, feats, datasets, denoms, args.nonbase)
+
+    # ---- 出图: 三个指标各一张折线图 (+ 可选组合图) ----
+    for spec in METRICS:
+        plot_single(spec["key"], feats, datasets, mats, out_dir / spec["out"],
+                    ratio_label, args.show)
+    if COMBINED_ENABLE:
+        plot_combined(feats, datasets, mats, out_dir / COMBINED_NAME, ratio_label,
+                      args.show)
+
+    # ---- 文本校验表 ----
+    print_table("压缩吞吐 (MB/s)", mats["throughput"], datasets, feats, ".2f")
+    print_table(f"reduction率 (%) = 1 - {ratio_key}", mats["reduction"], datasets,
+                feats, ".2f")
+    print_table("召回率 (%) = 非Base图片数 / 派生图真值 (分母: "
+                + ", ".join(f"{ds_label(d)}=" + (f"{denoms[d]:.0f}"
+                                                 if np.isfinite(denoms[d]) else "N/A")
+                            for d in datasets) + ")",
+                mats["recall"], datasets, feats, ".2f")
+    print_table("非Base图片数 (分子, 供核对)", mats["nonbase"], datasets, feats, ".0f")
+    print(f"reduction 口径: 1 - {ratio_key}; 图已输出到 {out_dir}")
 
 
 if __name__ == "__main__":

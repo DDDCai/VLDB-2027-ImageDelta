@@ -201,6 +201,22 @@ int  jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
                                         const dct_coeff_t *dct,
                                         image_t **image_out);
 
+/* 按区域解码 (恢复端按需取源块): 只对覆盖请求区域的 8x8 DCT 块做
+ * 逆量化+IDCT, 结果直接写入目标平面。整帧熵解码一次 (scan 内无法跳过),
+ * 但不做与请求无关的 IDCT 与整平面拷贝 */
+typedef struct {
+    int      component;      /* COMPONENT_Y / COMPONENT_CB / COMPONENT_CR */
+    int      src_x, src_y;   /* 源平面像素原点 */
+    int      w, h;           /* 请求尺寸 (源平面边界处自动收缩) */
+    uint8_t *dst;            /* 目标平面 */
+    int      dst_stride;     /* 目标平面行距 */
+    int      dst_x, dst_y;   /* 目标像素原点 */
+} jpeg_region_t;
+
+int  jpeg_decode_regions(const uint8_t *data, size_t data_len,
+                         const jpeg_region_t *regions, int nregions,
+                         int *skipped_out);
+
 /* fp_index.c */
 void fp_index_init(void);
 void fp_index_cleanup(void);

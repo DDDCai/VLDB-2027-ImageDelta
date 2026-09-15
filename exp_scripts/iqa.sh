@@ -3,7 +3,7 @@
 # IQA 统一评估脚本 - 支持多种图像质量评估方法
 #
 # 用法:
-#   ./run_iqa.sh -i <input_dir> -o <original_dir> -m <method>
+#   ./run_iqa.sh -i <input_dir> -o <original_dir> -m <method> [-b <总图片数>]
 #
 # 方法:
 #   psnr, ssim          - C 实现的 IQA (iqa/bin/iqa)
@@ -15,11 +15,19 @@
 #   ./run_iqa.sh -i test/restore/exp1 -o test/input -m alex
 #   ./run_iqa.sh -i test/restore/exp1 -o test/input -m diff
 #   ./run_iqa.sh -i test/restore/exp1 -o test/input -m psnr -v
+#   ./run_iqa.sh -i test/restore/exp1 -o test/input -m psnr -b 204408
 #
-# 箱线图数据: 打分方法 (psnr/ssim/alex/vgg/squeeze) 额外输出
+# 箱线图数据: 打分方法 (psnr/ssim/alex/vgg/squeeze) 额外输出两套口径
+# (同 bench_restore 的 含 base / 不含 base):
 #   失真样本数及失真值明细 (按固定阈值划分, 非离群点算法: psnr<20 dB; ssim<0.8; lpips>0.3)
 #   及非失真样本的 最大值/最小值/1%分位/10%分位/25%分位/中位值/75%分位/90%分位/99%分位/平均值
 #   psnr 统计封顶: 大于 100 dB 的值按 100 dB 计入 (与完全相同样本的返回值一致)
+#   口径一 (原有): 仅被压缩 (非base) 图, 即 cmp 恢复出的图
+#   口径二 (追加): 另计 base 图 (仅作 base 的未压缩图, 无差量、不产生 cmp,
+#     完全无损) — 按无损分值计入: psnr=100 dB, ssim=1, lpips=0。
+#     base 图不产生 cmp、恢复阶段也不输出, 故需显式给出总图片数 -b 才能算出:
+#       base 图数 = 总图片数 - 恢复图片数 (input 目录的 jpg/jpeg 数 = 非base 数)
+#     未给 -b 时按 base 0 张计, 两节箱线图数据完全相同 (仅为保持输出格式)
 # 脚本末尾额外输出本次运行的总耗时 (墙钟时间)
 #
 
@@ -39,37 +47,46 @@ JPEG_TURBO_DIR="${PROJECT_ROOT}/libjpeg-turbo-1.5.2/install-simd"
 INPUT_DIR=""
 ORIG_DIR=""
 METHOD=""
+TOTAL_IMGS=""               # -b: 数据集总图片数 (空 = 不给, 不计 base)
 VERBOSE=0
 
 usage() {
-    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method> [-v]"
+    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method> [-b <总图片数>] [-v]"
     echo ""
     echo "选项:"
     echo "  -i <目录>    待评估图片目录 (例如 restore 输出目录)"
     echo "  -o <目录>    原始图片目录 (ground truth)"
     echo "  -m <方法>    IQA 方法: psnr | ssim | alex | vgg | squeeze | diff"
+    echo "  -b <总图片数> 数据集总图片数 (仅 \"含 base\" 口径的箱线图数据用)。给了则"
+    echo "                base 图数 = 总图片数 - 恢复图片数 (input 目录的 jpg/jpeg"
+    echo "                数, 即非 base 图数), base 图按无损计入 (psnr=100 dB,"
+    echo "                ssim=1, lpips=0); 不给则不含 base (两节统计完全相同,"
+    echo "                仅为保持输出格式); -b 只影响打分方法, diff 忽略"
     echo "  -v           详细输出 (每个文件的 IQA 值)"
     echo "  -h           帮助"
     echo ""
-    echo "箱线图数据 (psnr/ssim/alex/vgg/squeeze 自动输出):"
+    echo "箱线图数据 (psnr/ssim/alex/vgg/squeeze 自动输出两套口径):"
     echo "  失真样本: psnr<20 dB; ssim<0.8; lpips>0.3 (固定阈值, 非离群点算法)"
     echo "  psnr 统计封顶: >100 dB 的值按 100 dB 计入"
     echo "  失真值明细: 输出全部失真样本分值 (升序, 供作图标记)"
     echo "  非失真样本: 最大值/最小值/1%分位/10%分位/25%分位/中位值/75%分位/90%分位/99%分位/平均值"
+    echo "  口径一: 仅被压缩 (非base) 图 (原有); 口径二: 另计 base 图 (需 -b 总图片数, 按无损计)"
     echo ""
     echo "示例:"
     echo "  $0 -i test/restore/exp1 -o test/input -m psnr"
     echo "  $0 -i test/restore/exp1 -o test/input -m ssim"
     echo "  $0 -i test/restore/exp1 -o test/input -m alex"
     echo "  $0 -i test/restore/exp1 -o test/input -m diff"
+    echo "  $0 -i test/restore/exp1 -o test/input -m psnr -b 204408"
     exit 0
 }
 
-while getopts "i:o:m:vh" opt; do
+while getopts "i:o:m:b:vh" opt; do
     case $opt in
         i) INPUT_DIR="$OPTARG" ;;
         o) ORIG_DIR="$OPTARG" ;;
         m) METHOD="$OPTARG" ;;
+        b) TOTAL_IMGS="$OPTARG" ;;
         v) VERBOSE=1 ;;
         h) usage ;;
         *) usage ;;
@@ -91,6 +108,33 @@ _abs_path() {
 }
 INPUT_DIR="$(_abs_path "${INPUT_DIR}")"
 ORIG_DIR="$(_abs_path "${ORIG_DIR}")"
+
+# 参考图路径解析 (后缀回退): 恢复输出统一写成 .jpg, 而原图可能是
+# .jpeg/.JPG 等后缀 (见 pxdedup/restore.c: 去扩展名 + .jpg), 只按同名
+# 查找会把这类图误判为 "原图缺失"。同名找不到时, 在 rel 所在目录下按
+# 去后缀同名 (后缀为 jpg/jpeg, 不分大小写) 再找一次; 找不到回显空串。
+resolve_orig() {
+    local orig_dir="$1" rel="$2" cand d stem b bn nb ext n
+    cand="${orig_dir}/${rel}"
+    if [ -f "${cand}" ]; then
+        printf '%s\n' "${cand}"
+        return 0
+    fi
+    d="$(dirname "${rel}")"
+    b="$(basename "${rel}")"
+    stem="${b%.*}"
+    for n in "${orig_dir}/${d}"/*; do
+        [ -f "${n}" ] || continue
+        bn="$(basename "${n}")"
+        nb="${bn%.*}"
+        ext="${bn##*.}"
+        [ "${nb}" = "${stem}" ] || continue
+        case "${ext,,}" in
+            jpg|jpeg) printf '%s\n' "${n}"; return 0 ;;
+        esac
+    done
+    return 0
+}
 
 cd "${PROJECT_ROOT}"
 
@@ -156,8 +200,36 @@ case "${METHOD}" in
         ;;
 esac
 
-# ---- 统计输入 (递归遍历所有子目录) ----
+# ---- 统计输入 (递归遍历所有子目录): 恢复图片数 = 非 base 图数 ----
 IMG_COUNT=$(find "${INPUT_DIR}" \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)
+
+# ---- base 图数 (仅作 base 的未压缩图, 供 "含 base" 口径; 仅打分方法使用) ----
+# base 图无差量、不产生 cmp, 恢复阶段不会输出, 故需调用方显式给出总图片数
+# (-b) 才能算出: base = 总图片数 - 恢复图片数 (input 目录图片数)。
+# 不给 -b 则按 base 0 张计 (两节箱线图数据完全相同, 仅为保持输出格式)。
+BASE_N=0
+BASE_SRC=""
+case "${METHOD}" in
+    psnr|ssim|alex|vgg|squeeze)
+        if [ -z "${TOTAL_IMGS}" ]; then
+            BASE_SRC="未指定总图片数 (-b), 按 base 0 张计"
+        else
+            case "${TOTAL_IMGS}" in
+                ''|*[!0-9]*)
+                    echo "错误: 总图片数必须为非负整数: ${TOTAL_IMGS}"
+                    exit 1
+                    ;;
+            esac
+            if [ "${TOTAL_IMGS}" -lt "${IMG_COUNT}" ]; then
+                echo "警告: 总图片数 ${TOTAL_IMGS} 小于恢复图片数 ${IMG_COUNT}, 按 base 0 张计"
+                BASE_SRC="总图片数 ${TOTAL_IMGS} < 恢复图片数 ${IMG_COUNT}, 按 base 0 张计"
+            else
+                BASE_N=$((TOTAL_IMGS - IMG_COUNT))
+                BASE_SRC="-b ${TOTAL_IMGS} (总图片数) - ${IMG_COUNT} (恢复图片数) = ${BASE_N}"
+            fi
+        fi
+        ;;
+esac
 
 echo ""
 echo "============================================================"
@@ -167,6 +239,10 @@ echo "  方法:        ${METHOD}"
 echo "  input 目录:  ${INPUT_DIR}"
 echo "  original 目录: ${ORIG_DIR}"
 echo "  文件数量:    ${IMG_COUNT}"
+if [ -n "${BASE_SRC}" ]; then
+    echo "  base 图数:   ${BASE_N} (仅作 base 的未压缩图, 按无损计入含 base 口径;"
+    echo "               来源: ${BASE_SRC})"
+fi
 echo "============================================================"
 echo ""
 
@@ -207,13 +283,14 @@ case "${METHOD}" in
         missing=0
 
         # 递归遍历 INPUT_DIR, 参考图按相同子目录路径在 ORIG_DIR 下查找
+        # (后缀回退: 原图可能是 .jpeg/.JPG, 见 resolve_orig)
         while IFS= read -r f; do
             [ -f "$f" ] || continue
             rel="${f#"${INPUT_DIR}"/}"
-            orig="${ORIG_DIR}/${rel}"
+            orig="$(resolve_orig "${ORIG_DIR}" "${rel}")"
             total=$((total + 1))
 
-            if [ ! -f "${orig}" ]; then
+            if [ -z "${orig}" ]; then
                 if [ "${VERBOSE}" = 1 ]; then
                     echo "  [跳过] ${rel} (原图缺失)"
                 fi
@@ -238,11 +315,15 @@ esac
 # ---- 箱线图数据统计 ----
 # 失真区域按固定阈值划分 (非离群点算法):
 #   psnr < 20 dB / ssim < 0.8 / lpips > 0.3 记为失真值, 不参与箱线图统计
+# 两套口径: 口径一仅被压缩 (非base) 图 (原有); 口径二另计 base 图 —
+# base 无差量、不产生 cmp, 完全无损, 按无损分值 BASE_VAL 计入
+# (psnr=100 dB / ssim=1 / lpips=0, 即各方法的 "完全一致" 返回值)
 PSNR_CAP=""
+BASE_VAL=""
 case "${METHOD}" in
-    psnr)             DISTORT_MODE="lt"; DISTORT_THR="20";  DISTORT_UNIT=" dB"; PSNR_CAP="100 dB" ;;
-    ssim)             DISTORT_MODE="lt"; DISTORT_THR="0.8"; DISTORT_UNIT="" ;;
-    alex|vgg|squeeze) DISTORT_MODE="gt"; DISTORT_THR="0.3"; DISTORT_UNIT="" ;;
+    psnr)             DISTORT_MODE="lt"; DISTORT_THR="20";  DISTORT_UNIT=" dB"; PSNR_CAP="100 dB"; BASE_VAL="100" ;;
+    ssim)             DISTORT_MODE="lt"; DISTORT_THR="0.8"; DISTORT_UNIT="";     BASE_VAL="1" ;;
+    alex|vgg|squeeze) DISTORT_MODE="gt"; DISTORT_THR="0.3"; DISTORT_UNIT="";     BASE_VAL="0" ;;
     *)                DISTORT_MODE="" ;;
 esac
 
@@ -261,14 +342,45 @@ if [ -n "${DISTORT_MODE}" ]; then
     if [ -s "${TMP_SORTED}" ]; then
         awk -v method="${METHOD}" -v mode="${DISTORT_MODE}" \
             -v thr="${DISTORT_THR}" -v unit="${DISTORT_UNIT}" \
-            -v cap="${PSNR_CAP}" '
-        function pct(p,    idx, lo, frac) {   # 线性插值分位数 (同 numpy 默认)
-            if (nd <= 1) return a[1]
-            idx  = (nd - 1) * p
+            -v cap="${PSNR_CAP}" -v nb="${BASE_N}" -v bv="${BASE_VAL}" \
+            -v bsrc="${BASE_SRC}" '
+        # 当前口径 (pass) 的取值/样本数/求和: pass=1 仅被压缩 cmp 恢复图,
+        # pass=2 另计 base 图 (无损常量 bv)
+        function gval(i) { return (pass == 2 && nb > 0) ? m[i] : a[i] }
+        function gn()    { return (pass == 2) ? nd + nb : nd }
+        function gsum()  { return (pass == 2) ? sum + nb * bv : sum }
+        # 线性插值分位数 (同 numpy 默认, 与 bench 统计一致)
+        function pct(p,    n, idx, lo, frac) {
+            n = gn()
+            if (n <= 1) return gval(1)
+            idx  = (n - 1) * p
             lo   = int(idx)
             frac = idx - lo
-            if (lo + 1 >= nd) return a[nd]
-            return a[lo + 1] + frac * (a[lo + 2] - a[lo + 1])
+            if (lo + 1 >= n) return gval(n)
+            return gval(lo + 1) + frac * (gval(lo + 2) - gval(lo + 1))
+        }
+        # 当前口径的非失真统计 (失真值/明细由调用处先行输出)
+        function stats(   n) {
+            n = gn()
+            if (pass == 2)
+                printf "  非失真样本: %d 张 (非base %d 张 + base %d 张)\n", n, nd, nb
+            else
+                printf "  非失真样本: %d 张\n", n
+            if (n > 0) {
+                printf "%s统计:\n", (pass == 2) ? "  含 base " : "  非失真"
+                printf "    最大值    : %.4f%s\n", gval(n), unit
+                printf "    最小值    : %.4f%s\n", gval(1), unit
+                printf "    1%%分位    : %.4f%s\n", pct(0.01), unit
+                printf "    10%%分位   : %.4f%s\n", pct(0.10), unit
+                printf "    25%%分位   : %.4f%s\n", pct(0.25), unit
+                printf "    中位值    : %.4f%s\n", pct(0.50), unit
+                printf "    75%%分位   : %.4f%s\n", pct(0.75), unit
+                printf "    90%%分位   : %.4f%s\n", pct(0.90), unit
+                printf "    99%%分位   : %.4f%s\n", pct(0.99), unit
+                printf "    平均值    : %.4f%s\n", gsum() / n, unit
+            } else {
+                print "  无非失真样本, 无法计算箱线图统计"
+            }
         }
         {
             if (NF == 0) next
@@ -280,6 +392,17 @@ if [ -n "${DISTORT_MODE}" ]; then
             } else { nd++; a[nd] = v; sum += v }
         }
         END {
+            # base 样本 (无损常量 bv) 并入升序样本: 插在全部小于 bv 的样本之后
+            if (nb > 0) {
+                k = 0
+                while (k < nd && a[k + 1] < bv) k++
+                for (i = 1; i <= k; i++)       m[i]      = a[i]
+                for (i = 1; i <= nb; i++)      m[k + i]  = bv
+                for (i = k + 1; i <= nd; i++)  m[nb + i] = a[i]
+            }
+
+            # ---- 口径一: 仅被压缩 (非base) 图, 即 cmp 恢复图 ----
+            pass = 1
             print ""
             print "============================================================"
             print "  箱线图数据 (失真区域按固定阈值划分, 非离群点算法)"
@@ -297,22 +420,27 @@ if [ -n "${DISTORT_MODE}" ]; then
             } else {
                 print "  失真值明细: 无"
             }
-            printf "  非失真样本: %d 张\n", nd
-            if (nd > 0) {
-                printf "  非失真统计:\n"
-                printf "    最大值    : %.4f%s\n", a[nd], unit
-                printf "    最小值    : %.4f%s\n", a[1], unit
-                printf "    1%%分位    : %.4f%s\n", pct(0.01), unit
-                printf "    10%%分位   : %.4f%s\n", pct(0.10), unit
-                printf "    25%%分位   : %.4f%s\n", pct(0.25), unit
-                printf "    中位值    : %.4f%s\n", pct(0.50), unit
-                printf "    75%%分位   : %.4f%s\n", pct(0.75), unit
-                printf "    90%%分位   : %.4f%s\n", pct(0.90), unit
-                printf "    99%%分位   : %.4f%s\n", pct(0.99), unit
-                printf "    平均值    : %.4f%s\n", sum / nd, unit
+            stats()
+
+            # ---- 口径二: 另计 base 图 (base 完全无损, 不会失真) ----
+            pass = 2
+            print ""
+            print "============================================================"
+            print "  箱线图数据 (含 base 口径: base 图按无损计入)"
+            print "============================================================"
+            if (nb > 0) {
+                if (cap != "")
+                    printf "  注: %s > %s 的样本按 %s 计入统计 (base 图无损, 不受影响)\n", method, cap, cap
+                printf "  注: base 图 %d 张按无损计入: %s = %s%s\n", nb, method, bv, unit
             } else {
-                print "  无非失真样本, 无法计算箱线图统计"
+                print "  注: base 图 0 张, 本节统计与上一节完全相同"
             }
+            printf "  base 图数来源: %s\n", bsrc
+            if (mode == "lt")
+                printf "  失真值 (%s < %s%s) : %d 张 (与上一节相同, base 无损不计失真)\n", method, thr, unit, bad
+            else
+                printf "  失真值 (%s > %s%s) : %d 张 (与上一节相同, base 无损不计失真)\n", method, thr, unit, bad
+            stats()
         }' "${TMP_SORTED}"
     fi
 fi

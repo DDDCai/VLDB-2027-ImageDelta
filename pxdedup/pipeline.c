@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "pxdedup.h"
@@ -50,6 +51,8 @@ void image_destroy(image_t *img)
 
 int ensure_dir_exists(const char *dir_path)
 {
+    if (!dir_path) return -1;
+
     struct stat st;
     if (stat(dir_path, &st) == 0) {
         if (S_ISDIR(st.st_mode)) return 0;
@@ -57,11 +60,27 @@ int ensure_dir_exists(const char *dir_path)
         return -1;
     }
 
-    char cmd[MAX_PATH_LEN + 32];
-    snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\"", dir_path);
-    int ret = system(cmd);
-    if (ret != 0) {
-        fprintf(stderr, "[pxdedup] 创建目录失败: %s\n", dir_path);
+    /* 逐级 mkdir(2) 创建 (与主项目 src/common/utils.c 一致)。
+     * 不要用 system("mkdir -p ..."): 本进程有 7 个线程且常驻内存达十几 GB
+     * (指纹索引), 此时每次 fork+exec 实测需 90~460ms (≈25ms/GB RSS),
+     * 而输出目录与输入同构 (本数据集约 2.2 万个), 会凭空多出数小时开销。 */
+    char tmp[MAX_PATH_LEN];
+    snprintf(tmp, sizeof(tmp), "%s", dir_path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                fprintf(stderr, "[pxdedup] 创建目录失败: %s (%s)\n",
+                        tmp, strerror(errno));
+                *p = '/';
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[pxdedup] 创建目录失败: %s (%s)\n",
+                tmp, strerror(errno));
         return -1;
     }
     return 0;

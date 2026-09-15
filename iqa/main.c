@@ -126,6 +126,69 @@ static int has_ext(const char *name, const char *ext)
     return nl > el && strcasecmp(name + nl - el, ext) == 0;
 }
 
+/* 是否为 jpg/jpeg 后缀 (不分大小写) */
+static int is_jpeg_name(const char *name)
+{
+    return has_ext(name, ".jpg") || has_ext(name, ".jpeg");
+}
+
+/* ============================================================
+ *  原始图路径解析 (后缀回退)
+ *
+ *  恢复输出统一写成 .jpg (见 pxdedup/restore.c: 去扩展名 + .jpg),
+ *  而原始数据集里同一张图可能带 .jpeg/.JPG 等后缀, 只按同名查找会
+ *  误判为 "原图缺失"。这里先按同名尝试, 失败再在 rel 所在目录下查找
+ *  去掉后缀后同名 (后缀为 jpg/jpeg, 不分大小写) 的文件。
+ *  成功写入 out 并返回 0, 找不到返回 -1。
+ * ============================================================ */
+static int resolve_orig_path(const char *orig_dir, const char *rel,
+                             char *out, size_t out_size)
+{
+    struct stat st;
+    snprintf(out, out_size, "%s/%s", orig_dir, rel);
+    if (stat(out, &st) == 0 && S_ISREG(st.st_mode))
+        return 0;
+
+    /* 拆出目录与文件名: rel 用 '/' 分隔, 文件名后缀必为 jpg/jpeg */
+    const char *slash = strrchr(rel, '/');
+    const char *base  = slash ? slash + 1 : rel;
+    char dir_path[2048];
+    if (slash)
+        snprintf(dir_path, sizeof(dir_path), "%s/%.*s",
+                 orig_dir, (int)(slash - rel), rel);
+    else
+        snprintf(dir_path, sizeof(dir_path), "%s", orig_dir);
+
+    const char *dot = strrchr(base, '.');
+    size_t stem_len = dot ? (size_t)(dot - base) : strlen(base);
+
+    DIR *dir = opendir(dir_path);
+    if (!dir) return -1;
+
+    int found = -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!is_jpeg_name(ent->d_name))
+            continue;
+        const char *edot = strrchr(ent->d_name, '.');
+        if (!edot || (size_t)(edot - ent->d_name) != stem_len)
+            continue;
+        if (strncmp(ent->d_name, base, stem_len) != 0)
+            continue;
+        /* 手工拼接, 避免 snprintf 截断告警; 装不下则视为未找到 */
+        size_t dlen = strlen(dir_path), nlen = strlen(ent->d_name);
+        if (dlen + 1 + nlen + 1 > out_size)
+            continue;
+        memcpy(out, dir_path, dlen);
+        out[dlen] = '/';
+        memcpy(out + dlen + 1, ent->d_name, nlen + 1);
+        found = 0;
+        break;
+    }
+    closedir(dir);
+    return found;
+}
+
 /* ============================================================
  *  目录栈递归遍历辅助 (仿 pipe_read / restore)
  * ============================================================ */
@@ -289,15 +352,16 @@ int main(int argc, char **argv)
                     while (*rel == '/') rel++;
                 }
 
-                /* 参考图按相同子目录路径在 orig_dir 下查找 */
+                /* 参考图按相同子目录路径在 orig_dir 下查找
+                 * (后缀回退: 原图可能是 .jpeg/.JPG, 见 resolve_orig_path) */
                 char orig_path[2048];
-                snprintf(orig_path, sizeof(orig_path), "%s/%s", orig_dir, rel);
 
                 int wo, ho, wr, hr;
                 uint8_t *po = NULL, *pr = NULL;
                 size_t no, nr;
 
-                if (read_jpeg_gray(orig_path, &wo, &ho, &po, &no) != 0) {
+                if (resolve_orig_path(orig_dir, rel, orig_path, sizeof(orig_path)) != 0 ||
+                    read_jpeg_gray(orig_path, &wo, &ho, &po, &no) != 0) {
                     fprintf(stderr, "[iqa] 跳过 (原始图缺失或解码失败): %s\n", rel);
                     continue;
                 }

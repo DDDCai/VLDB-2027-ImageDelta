@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
 #include "pxdedup.h"
 #include "exp_stats.h"
 
@@ -57,33 +59,56 @@ int pipe_write_process(pipe_item_t *item)
     }
 
     if (!item->cmp_data || item->cmp_len == 0) {
-        /* 回退: 直接复制原始 JPEG */
-        FILE *src = fopen(item->filepath, "rb");
-        if (!src) {
-            fprintf(stderr, "[pipe_write] 无法打开源文件: %s\n", item->filepath);
-            return -1;
+        /* 回退: 保留原始 JPEG。
+         *
+         * 优先硬链接 (输入与输出通常在同一文件系统): 原图字节无需搬运,
+         * 省掉整文件复制 (本数据集约 9.3 万张、~21GB 读 + ~21GB 写), 且
+         * 输出侧仍是一份完整可读的 JPEG, 恢复端按同路径 .jpg 读取即可;
+         * 删除输出目录只减少链接数, 不影响输入数据集。
+         * 跨设备 (EXDEV)、权限受限或不支持硬链接时回退为字节复制。
+         * 注意: 硬链接与原图共享 inode, 因此压缩输出目录内的 .jpg
+         * 与输入数据集是同一份数据, 不要对其做原地修改。 */
+        int linked = 0;
+        if (link(item->filepath, out_path) == 0) {
+            linked = 1;
+        } else if (errno == EEXIST) {
+            /* 目标已存在 (输出目录未清理): 覆盖, 与复制分支的语义一致 */
+            if (unlink(out_path) == 0 && link(item->filepath, out_path) == 0)
+                linked = 1;
         }
-        FILE *dst = fopen(out_path, "wb");
-        if (!dst) {
+
+        if (linked) {
+            DPRINTF("[pipe_write] 保留原 JPEG (硬链接): %s\n", out_path);
+        } else {
+            /* 字节复制 (跨设备/不支持硬链接时的回退) */
+            FILE *src = fopen(item->filepath, "rb");
+            if (!src) {
+                fprintf(stderr, "[pipe_write] 无法打开源文件: %s\n", item->filepath);
+                return -1;
+            }
+            FILE *dst = fopen(out_path, "wb");
+            if (!dst) {
+                fclose(src);
+                fprintf(stderr, "[pipe_write] 无法创建文件: %s\n", out_path);
+                return -1;
+            }
+            uint8_t buf[65536];
+            size_t remain = item->orig_size, n;
+            while (remain > 0 && (n = fread(buf, 1, sizeof(buf) < remain ? sizeof(buf) : remain, src)) > 0) {
+                fwrite(buf, 1, n, dst);
+                remain -= n;
+            }
             fclose(src);
-            fprintf(stderr, "[pipe_write] 无法创建文件: %s\n", out_path);
-            return -1;
+            fclose(dst);
+
+            DPRINTF("[pipe_write] 保留原 JPEG (复制): %s\n", out_path);
         }
-        uint8_t buf[65536];
-        size_t remain = item->orig_size, n;
-        while (remain > 0 && (n = fread(buf, 1, sizeof(buf) < remain ? sizeof(buf) : remain, src)) > 0) {
-            fwrite(buf, 1, n, dst);
-            remain -= n;
-        }
-        fclose(src);
-        fclose(dst);
 
         g_pxd_stats.total_images++;
         g_pxd_stats.fallback_images++;
         g_pxd_stats.orig_total += item->orig_size;
         g_pxd_stats.output_total += item->orig_size;  /* 保留原图, 大小不变 */
 
-        DPRINTF("[pipe_write] 保留原 JPEG: %s\n", out_path);
         return 0;
     }
 

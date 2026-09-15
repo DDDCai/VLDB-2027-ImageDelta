@@ -40,8 +40,8 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-FEATURE_NUMS=(8 16 24 32)           # 依次测试的每张图特征个数 (编译期宏) 8 12 16 20 24 28 32
-COMPRESS_MODE="pixel"                  # 压缩策略 (固定 auto)
+FEATURE_NUMS=(8 16 32 64)           # 依次测试的每张图特征个数 (编译期宏)
+COMPRESS_MODE="auto"                  # 压缩策略 (固定 auto)
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序, 路径用户可用 -d 挑选)
 ALL_DATASET_NAMES=(tb seed-data-edit imagepulsev2 mix)

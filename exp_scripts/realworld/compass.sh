@@ -39,8 +39,8 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(20)          # 依次测试的量化系数 (编译期宏)
-COMPRESS_MODE="pixel"                  # 压缩策略 (固定 auto)
+QUANT_DIVS=(10)          # 依次测试的量化系数 (编译期宏)
+COMPRESS_MODE="auto"                  # 压缩策略 (固定 auto)
 IQA_METHOD=""                         # iqa 方法原始输入 (用户指定, 逗号分隔可两个)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
 
@@ -51,6 +51,16 @@ declare -A DATASET_PATHS=(
     [seed-data-edit]="${HOME}/data/seed-data-edit"
     [imagepulsev2]="${HOME}/data/imagepulsev2"
     [mix]="${HOME}/data/syn_oi/mix"
+)
+
+# iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
+# iqa.sh 按 base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
+# 未登记的数据集不传 -b, iqa 默认不含 base 统计 (两节箱线图数据相同)
+declare -A DATASET_TOTAL_IMGS=(
+    [tb]=317812
+    [seed-data-edit]=204408
+    [imagepulsev2]=226118
+    [mix]=285133
 )
 
 # 固定编译参数 (透传给 build.sh 的 make 变量):
@@ -200,9 +210,11 @@ for qdiv in "${QUANT_DIVS[@]}"; do
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
         # 结果落 <数据集>/compass/iqa_results/<方法>/q<量化>.txt
+        # (-b 传数据集总图片数, iqa.sh 据此算 base 图数 = 总图片数 - 恢复图片数)
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (量化: ${qdiv})"
             # "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
+            #     -b "${DATASET_TOTAL_IMGS[$ds]}" \
             #     > "${IQA_RESULTS}/${im}/q${qdiv}.txt" 2>&1
             # echo "  结果: ${IQA_RESULTS}/${im}/q${qdiv}.txt"
         done

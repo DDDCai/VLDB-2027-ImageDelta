@@ -13,7 +13,7 @@
 METHOD ?= 10
 
 # 每张图提取的特征个数 (1..32, 见 image_dedup.h 注释; 改变后需重跑压缩)
-NUM_FEATURES ?= 16
+NUM_FEATURES ?= 32
 
 # 差量链最大层数 M (§7.7): 未压缩 = 第 1 层, 以第 n 层为 base = 第 n+1 层;
 # 第 M 层的图不入特征索引 (不允许再被当作 base)

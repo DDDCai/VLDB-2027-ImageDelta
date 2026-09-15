@@ -37,6 +37,30 @@ for a in sys.argv[3:]:
 
 loss_fn = lpips.LPIPS(net=model)
 
+
+def resolve_orig(a_dir, rel):
+    """按相同子目录路径在 a_dir 下查找参考图, 失败返回 None.
+
+    恢复输出统一写成 .jpg, 而原始数据集里同一张图可能带 .jpeg/.JPG 等
+    后缀 (见 pxdedup/restore.c), 故同名找不到时在同一目录下按去后缀同名
+    (后缀为 jpg/jpeg, 不分大小写) 再找一次.
+    """
+    ap = os.path.join(a_dir, rel)
+    if os.path.isfile(ap):
+        return ap
+    d = os.path.dirname(rel)
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    try:
+        names = os.listdir(os.path.join(a_dir, d))
+    except OSError:
+        return None
+    for n in names:
+        s, e = os.path.splitext(n)
+        if s == stem and e.lower() in ('.jpg', '.jpeg'):
+            return os.path.join(a_dir, d, n)
+    return None
+
+
 # 递归遍历 dir_b, 参考图按相同子目录路径在 dir_a 下查找
 files = []
 for root, _dirs, fs in os.walk(b_dir):
@@ -52,9 +76,9 @@ LPIPS_MID = 0.05   # (0.05, 0.15] 计为中等; ≤0.05 达标
 LPIPS_EPS = 1e-6        # 小于该值计为完全一致 (0)
 
 for rel in files:
-    ap = os.path.join(a_dir, rel)
+    ap = resolve_orig(a_dir, rel)
     bp = os.path.join(b_dir, rel)
-    if not os.path.exists(ap):
+    if ap is None:
         print(f'  [跳过] {rel} (原图缺失)', file=sys.stderr)
         continue
     a = transform(Image.open(ap).convert('RGB')).unsqueeze(0)

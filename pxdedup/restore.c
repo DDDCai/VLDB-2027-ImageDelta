@@ -5,9 +5,17 @@
  *   1. 加载三路 fp_index
  *   2. 遍历 .cmp 文件
  *   3. 解析 .cmp 获取 kept_jpeg + jpeg_head + 三路块元数据
- *   4. 解码 kept_jpeg 为像素
- *   5. 对 non-kept 块: 三路独立查 fp_index → 找到源 cmp → 提取块像素 → 填充
+ *   4. 解码本图 kept_jpeg 为像素 (整帧, 本图全部 kept 块都要)
+ *   5. 对 non-kept 块: 三路独立查 fp_index → 按源文件归组 → 每个源文件
+ *      解析一次, 只解出被请求的源区域 (jpeg_decode_regions: 一次熵解码 +
+ *      仅覆盖请求区域的 8x8 块 IDCT) → 直接写入本图对应块位置。
+ *      自引用 (源块即本图 kept 块) 直接同平面拷贝, 不回源文件。
  *   6. 用 jpeg_head 重压为 JPG 输出
+ *
+ * 源文件定位 (见 decode_source_group): 索引里的 source_file 是压缩端记录
+ * 的相对路径 (无论该源图最终写成 cmp 还是回退保留原 jpg, 记录名都是 .cmp),
+ * 故优先按同路径取 .cmp, 不存在时取同路径 .jpg, 两者都没有才按 basename
+ * 递归搜索整棵输入树 (兜底)。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,12 +37,103 @@ static inline uint32_t read_u32(const uint8_t *p)
            ((uint32_t)p[1] << 8)  | p[0];
 }
 
-/* cached source pixels; 每张图片的 restore_single_cmp 内独立维护一个 cache,
- * 避免同张图中多个 non-kept 块重复解码同一源 cmp。图片完成后整个 cache 释放。 */
+/* 读整个文件到内存 (调用方 g_free); 失败返回 NULL */
+static uint8_t *read_file_all(const char *path, size_t *len_out)
+{
+    if (len_out) *len_out = 0;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+
+    fseek(fp, 0, SEEK_END);
+    long size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (size <= 0) { fclose(fp); return NULL; }
+
+    uint8_t *data = g_malloc((size_t)size);
+    if (!data) { fclose(fp); return NULL; }
+
+    if (fread(data, 1, (size_t)size, fp) != (size_t)size) {
+        fclose(fp);
+        g_free(data);
+        return NULL;
+    }
+    fclose(fp);
+
+    if (len_out) *len_out = (size_t)size;
+    return data;
+}
+
+/* ============================================================
+ *  源区域请求: 按源文件归组, 每个源只解码一次
+ *
+ *  恢复一个 cmp 时, non-kept 块只需源文件上的少数区域。这里把请求
+ *  收集到源文件粒度, 一次熵解码 + 仅对请求区域覆盖的 8x8 块做 IDCT
+ *  (jpeg_decode_regions), 结果直接写入本图平面。不缓存源图整帧像素。
+ * ============================================================ */
+
 typedef struct {
-    image_t *image;
-    uint8_t *y, *cb, *cr;   /* shortcut pointers */
-} cached_cmp_t;
+    jpeg_region_t *regs;
+    int            nregs, cap;
+} src_group_t;
+
+static void src_group_free(gpointer data)
+{
+    src_group_t *g = (src_group_t *)data;
+    if (!g) return;
+    free(g->regs);
+    free(g);
+}
+
+/* 取 (或按需新建) 某源文件对应的请求组 */
+static src_group_t *src_group_get(GHashTable *groups, const char *source_file)
+{
+    src_group_t *g = g_hash_table_lookup(groups, source_file);
+    if (g) return g;
+
+    g = calloc(1, sizeof(src_group_t));
+    if (!g) return NULL;
+    g_hash_table_insert(groups, g_strdup(source_file), g);
+    return g;
+}
+
+/* 追加一个区域请求 (按需扩容) */
+static int src_group_add(src_group_t *g, const jpeg_region_t *reg)
+{
+    if (g->nregs == g->cap) {
+        int nc = g->cap ? g->cap * 2 : 64;
+        jpeg_region_t *nr = realloc(g->regs, (size_t)nc * sizeof(jpeg_region_t));
+        if (!nr) return -1;
+        g->regs = nr;
+        g->cap  = nc;
+    }
+    g->regs[g->nregs++] = *reg;
+    return 0;
+}
+
+/* 同平面块拷贝 (自引用: 源块即本图 kept 块, 像素已在当前平面)。
+ * 50 像素对齐的块互不部分重叠, memcpy 安全。 */
+static void copy_block_in_plane(uint8_t *plane, int stride,
+                                int src_bx, int src_by,
+                                int dst_x, int dst_y,
+                                int plane_w, int plane_h)
+{
+    int sx = src_bx * BLOCK_SIZE;
+    int sy = src_by * BLOCK_SIZE;
+    if (sx == dst_x && sy == dst_y) return;
+    if (sx < 0 || sy < 0 || sx >= plane_w || sy >= plane_h) return;
+
+    int bw = BLOCK_SIZE, bh = BLOCK_SIZE;
+    if (sx + bw > plane_w) bw = plane_w - sx;
+    if (sy + bh > plane_h) bh = plane_h - sy;
+    if (dst_x + bw > plane_w) bw = plane_w - dst_x;
+    if (dst_y + bh > plane_h) bh = plane_h - dst_y;
+    if (bw <= 0 || bh <= 0) return;
+
+    for (int y = 0; y < bh; y++)
+        memcpy(plane + (size_t)(dst_y + y) * stride + dst_x,
+               plane + (size_t)(sy + y) * stride + sx, (size_t)bw);
+}
 
 /* ============================================================
  *  .cmp 文件解析
@@ -79,20 +178,9 @@ static void parsed_cmp_free(parsed_cmp_t *p)
 
 static parsed_cmp_t *parse_cmp(const char *cmp_path)
 {
-    FILE *fp = fopen(cmp_path, "rb");
-    if (!fp) return NULL;
-
-    fseek(fp, 0, SEEK_END);
-    size_t file_size = (size_t)ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-
-    uint8_t *data = g_malloc(file_size);
-    if (!data || fread(data, 1, file_size, fp) != file_size) {
-        fclose(fp);
-        g_free(data);
-        return NULL;
-    }
-    fclose(fp);
+    size_t file_size = 0;
+    uint8_t *data = read_file_all(cmp_path, &file_size);
+    if (!data) return NULL;
 
     parsed_cmp_t *p = calloc(1, sizeof(parsed_cmp_t));
     if (!p) { g_free(data); return NULL; }
@@ -172,55 +260,6 @@ fail:
     return NULL;
 }
 
-/* ============================================================
- *  恢复时的块像素提取和填充
- * ============================================================ */
-
-static int fill_block_from_src(uint8_t *dst_plane, int dst_w,
-                                int dst_bx, int dst_by,
-                                const cached_cmp_t *src_cache,
-                                int src_bx, int src_by,
-                                int plane_w, int plane_h,
-                                int component)
-{
-    const uint8_t *src_plane = NULL;
-    switch (component) {
-        case COMPONENT_Y:  src_plane = src_cache->y;  break;
-        case COMPONENT_CB: src_plane = src_cache->cb; break;
-        case COMPONENT_CR: src_plane = src_cache->cr; break;
-        default: return -1;
-    }
-
-    int bw = BLOCK_SIZE;
-    int bh = BLOCK_SIZE;
-    int src_x = src_bx * BLOCK_SIZE;
-    int src_y = src_by * BLOCK_SIZE;
-    if (src_x >= plane_w || src_y >= plane_h) return 0;
-
-    if (src_x + BLOCK_SIZE > plane_w) bw = plane_w - src_x;
-    if (src_y + BLOCK_SIZE > plane_h) bh = plane_h - src_y;
-
-    int dst_x = dst_bx * BLOCK_SIZE;
-    int dst_y = dst_by * BLOCK_SIZE;
-
-    for (int y = 0; y < bh; y++)
-        memcpy(dst_plane + (size_t)(dst_y + y) * dst_w + dst_x,
-               src_plane + (size_t)(src_y + y) * plane_w + src_x, (size_t)bw);
-
-    return 0;
-}
-
-/* ============================================================
- *  cache: cmp_path → cached_cmp_t*  (per-image, 无 LRU)
- * ============================================================ */
-
-static void cached_cmp_free(cached_cmp_t *c)
-{
-    if (!c) return;
-    if (c->image) image_destroy(c->image);
-    free(c);
-}
-
 /* 递归查找指定文件名的文件 (用于 source_file 引用解析回退) */
 static int find_file_recursive(const char *dir, const char *name,
                                char *out, size_t out_sz)
@@ -250,92 +289,101 @@ static int find_file_recursive(const char *dir, const char *name,
     return found;
 }
 
-/* 解析源文件完整路径: 先平铺查找 (input_dir/name), 找不到则递归搜索 basename */
-static int resolve_source_path(const char *input_dir, const char *name,
-                               char *out, size_t out_sz)
+/* 同路径查找: input_dir/name (索引里的 source_file 就是压缩端记录的
+ * 相对路径, 同路径即正确源文件) */
+static int try_same_path(const char *input_dir, const char *name,
+                         char *out, size_t out_sz)
 {
     snprintf(out, out_sz, "%s/%s", input_dir, name);
     struct stat st;
-    if (stat(out, &st) == 0)
-        return 0;
+    return (stat(out, &st) == 0) ? 0 : -1;
+}
 
+/* 递归搜索 basename (兜底: 恢复输入目录与压缩输出目录结构不一致时)。
+ * 代价 = 遍历整棵输入树, 大目录下极贵, 只在同路径都找不到时才用。 */
+static int try_recursive(const char *input_dir, const char *name,
+                         char *out, size_t out_sz)
+{
     const char *base = strrchr(name, '/');
     if (base) base++; else base = name;
     return find_file_recursive(input_dir, base, out, out_sz);
 }
 
-/* 按需解码 source cmp 并加入 cache */
-static cached_cmp_t *get_or_decode_cmp(GHashTable *cache,
-                                        const char *cmp_path, const char *input_dir)
+/* 解析并区域解码一个源 .cmp; 失败返回 0 */
+static int decode_src_cmp(const src_group_t *g, const char *path, int *skipped)
 {
-    cached_cmp_t *cached = (cached_cmp_t *)g_hash_table_lookup(cache, cmp_path);
-    if (cached) return cached;
+    parsed_cmp_t *parsed = parse_cmp(path);
+    if (!parsed) return 0;
 
-    image_t *img = NULL;
-    char full_path[MAX_PATH_LEN];
-
-    /* 1. 先尝试作为 .cmp 解析 (平铺优先, 找不到则递归搜索 basename) */
-    if (resolve_source_path(input_dir, cmp_path, full_path, sizeof(full_path)) == 0) {
-        parsed_cmp_t *parsed = parse_cmp(full_path);
-        if (parsed) {
-            if (jpeg_decode_to_pixels(parsed->kept_jpeg, parsed->kept_jpeg_len, &img) != 0) {
-                fprintf(stderr, "[restore] 无法解码源 kept_jpeg: %s\n", full_path);
-                parsed_cmp_free(parsed);
-                return NULL;
-            }
-            parsed_cmp_free(parsed);
-        }
+    int ret = jpeg_decode_regions(parsed->kept_jpeg, parsed->kept_jpeg_len,
+                                  g->regs, g->nregs, skipped);
+    parsed_cmp_free(parsed);
+    if (ret != 0) {
+        fprintf(stderr, "[restore] 无法解码源 kept_jpeg: %s\n", path);
+        return 0;
     }
-
-    /* 2. .cmp 解析失败, 尝试同名 .jpg (该源图当初被放弃 cmp、回退为原图) */
-    if (!img) {
-        char jpg_name[MAX_PATH_LEN];
-        snprintf(jpg_name, sizeof(jpg_name), "%s", cmp_path);
-        char *dot = strrchr(jpg_name, '.');
-        if (dot) strcpy(dot, ".jpg");
-        if (resolve_source_path(input_dir, jpg_name, full_path, sizeof(full_path)) == 0) {
-            if (jpeg_decode_file_to_pixels(full_path, &img) != 0) {
-                fprintf(stderr, "[restore] 无法解码源 jpg: %s\n", full_path);
-                return NULL;
-            }
-            DPRINTF("[restore] 从 JPEG 源解码: %s (%dx%d)\n",
-                    cmp_path, img->width, img->height);
-        }
-    }
-
-    if (!img) {
-        fprintf(stderr, "[restore] 找不到源文件 (cmp/jpg 均失败): %s\n", cmp_path);
-        return NULL;
-    }
-
-    cached = malloc(sizeof(cached_cmp_t));
-    if (!cached) {
-        image_destroy(img);
-        return NULL;
-    }
-
-    cached->image = img;
-    size_t y_size  = (size_t)img->width * img->height;
-    size_t cb_size = (size_t)img->chroma_width * img->chroma_height;
-    cached->y  = img->data;
-    cached->cb = img->data + y_size;
-    cached->cr = img->data + y_size + cb_size;
-
-    g_hash_table_insert(cache, g_strdup(cmp_path), cached);
-
-    DPRINTF("[restore] 临时缓存源: %s (%dx%d)\n", cmp_path, img->width, img->height);
-    return cached;
+    return 1;
 }
 
-/* 释放 cache 中所有条目 */
-static void cache_destroy(GHashTable *cache)
+/* 读文件并区域解码一个源 .jpg (源图当初被放弃 cmp、回退保留原图); 失败返回 0 */
+static int decode_src_jpg(const src_group_t *g, const char *path, int *skipped)
 {
-    GHashTableIter iter;
-    gpointer k, v;
-    g_hash_table_iter_init(&iter, cache);
-    while (g_hash_table_iter_next(&iter, &k, &v))
-        cached_cmp_free((cached_cmp_t *)v);
-    g_hash_table_destroy(cache);
+    size_t len = 0;
+    uint8_t *data = read_file_all(path, &len);
+    if (!data) return 0;
+
+    int ret = jpeg_decode_regions(data, len, g->regs, g->nregs, skipped);
+    g_free(data);
+    if (ret != 0) {
+        fprintf(stderr, "[restore] 无法解码源 jpg: %s\n", path);
+        return 0;
+    }
+    return 1;
+}
+
+/* 解码一个源文件组的全部请求区域。
+ *
+ * 候选源按优先级: 同路径 .cmp → 同路径 .jpg → 递归 .cmp → 递归 .jpg。
+ * 索引里的 source_file 是压缩端记录的相对路径, 压缩写出 cmp 时同路径必
+ * 命中; 该源图当初放弃 cmp (输出不小于原图) 时同路径只有 .jpg, 也必须先
+ * 试同路径 jpg —— 否则每次都会先做一遍整树递归搜索 (大目录下是主要开销)。
+ * 整组只做一次熵解码, 且只对请求区域覆盖的 8x8 块做 IDCT, 解出的像素
+ * 直接写入各请求的目标位置。
+ * 返回 0 = 已写入; -1 = 源不可用 (该组请求的块保持原状) */
+static int decode_source_group(const src_group_t *g, const char *source_file,
+                               const char *input_dir)
+{
+    char full_path[MAX_PATH_LEN];
+    char jpg_name[MAX_PATH_LEN];
+    int  skipped = 0;
+    int  ok = 0;
+
+    snprintf(jpg_name, sizeof(jpg_name), "%s", source_file);
+    char *dot = strrchr(jpg_name, '.');
+    if (dot) strcpy(dot, ".jpg");
+
+    if (try_same_path(input_dir, source_file, full_path, sizeof(full_path)) == 0)
+        ok = decode_src_cmp(g, full_path, &skipped);
+
+    if (!ok && try_same_path(input_dir, jpg_name, full_path, sizeof(full_path)) == 0)
+        ok = decode_src_jpg(g, full_path, &skipped);
+
+    if (!ok && try_recursive(input_dir, source_file, full_path, sizeof(full_path)) == 0)
+        ok = decode_src_cmp(g, full_path, &skipped);
+
+    if (!ok && try_recursive(input_dir, jpg_name, full_path, sizeof(full_path)) == 0)
+        ok = decode_src_jpg(g, full_path, &skipped);
+
+    if (!ok) {
+        fprintf(stderr, "[restore] 找不到源文件 (cmp/jpg 均失败): %s\n", source_file);
+        return -1;
+    }
+
+    if (skipped > 0)
+        fprintf(stderr, "[restore] 源 %s: %d 个请求区域越界被跳过\n",
+                source_file, skipped);
+    DPRINTF("[restore] 源按需解码: %s (%d 个区域)\n", source_file, g->nregs);
+    return 0;
 }
 
 /* ============================================================
@@ -345,21 +393,17 @@ static void cache_destroy(GHashTable *cache)
 static int restore_single_cmp(const char *cmp_path, const char *input_dir,
                                const char *output_dir)
 {
-    /* 每张图片独立的缓存, 避免重复解码同一源 cmp */
-    GHashTable *cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-
     char full_path[MAX_PATH_LEN];
     snprintf(full_path, sizeof(full_path), "%s/%s", input_dir, cmp_path);
 
     parsed_cmp_t *p = parse_cmp(full_path);
-    if (!p) { cache_destroy(cache); return -1; }
+    if (!p) return -1;
 
-    /* 解码当前图的 kept_jpeg 为像素 */
+    /* 解码当前图的 kept_jpeg 为像素 (整帧: 本图全部 kept 块都需要) */
     image_t *cur_img = NULL;
     if (jpeg_decode_to_pixels(p->kept_jpeg, p->kept_jpeg_len, &cur_img) != 0) {
         fprintf(stderr, "[restore] 无法解码 kept_jpeg: %s\n", full_path);
         parsed_cmp_free(p);
-        cache_destroy(cache);
         return -1;
     }
 
@@ -374,62 +418,86 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
     uint8_t *cb_plane = cur_img->data + y_size;
     uint8_t *cr_plane = cur_img->data + y_size + cb_size;
 
-    /* ---- 填充 Y 路 non-kept 块 ---- */
-    for (int by = 0; by < p->num_blocks_y_y; by++) {
-        for (int bx = 0; bx < p->num_blocks_x_y; bx++) {
-            int idx = by * p->num_blocks_x_y + bx;
-            if (p->kept_y[idx]) continue;  /* kept, 已有效 */
+    /* ---- 收集 non-kept 块的源区域请求 (自引用直接同平面拷贝) ---- */
+    struct {
+        uint8_t    *plane;
+        int         width;      /* 行距 = 平面宽 (三平面连续存储, 无 padding) */
+        int         height;
+        int         num_bx, num_by;
+        const int  *kept;
+        const fp_t *fps;
+    } planes[NUM_COMPONENTS] = {
+        { y_plane,  w,  h,  p->num_blocks_x_y,  p->num_blocks_y_y,  p->kept_y,  p->fp_y  },
+        { cb_plane, cw, ch, p->num_blocks_x_cb, p->num_blocks_y_cb, p->kept_cb, p->fp_cb },
+        { cr_plane, cw, ch, p->num_blocks_x_cr, p->num_blocks_y_cr, p->kept_cr, p->fp_cr },
+    };
+    const char *comp_names[NUM_COMPONENTS] = { "Y", "Cb", "Cr" };
 
-            /* 查 fp_index 找源 */
-            fp_entry_t *ref = NULL;
-            if (fp_index_lookup(&p->fp_y[idx], COMPONENT_Y, &ref) != 0 || !ref) {
-                fprintf(stderr, "[restore] 指纹未找到 (Y [%d,%d]): %s\n", bx, by, cmp_path);
-                continue;
+    GHashTable *groups = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, src_group_free);
+    int unfilled = 0;
+
+    for (int c = 0; c < NUM_COMPONENTS; c++) {
+        for (int by = 0; by < planes[c].num_by; by++) {
+            for (int bx = 0; bx < planes[c].num_bx; bx++) {
+                int idx = by * planes[c].num_bx + bx;
+                if (planes[c].kept[idx]) continue;   /* kept, 已有效 */
+
+                /* 查 fp_index 找源 */
+                fp_entry_t *ref = NULL;
+                if (fp_index_lookup(&planes[c].fps[idx], c, &ref) != 0 || !ref) {
+                    fprintf(stderr, "[restore] 指纹未找到 (%s [%d,%d]): %s\n",
+                            comp_names[c], bx, by, cmp_path);
+                    unfilled++;
+                    continue;
+                }
+
+                int dst_x = bx * BLOCK_SIZE;
+                int dst_y = by * BLOCK_SIZE;
+
+                /* 自引用: 源块即本图 kept 块, 像素已在当前平面 */
+                if (strcmp(ref->source_file, cmp_path) == 0) {
+                    copy_block_in_plane(planes[c].plane, planes[c].width,
+                                        ref->block_x, ref->block_y, dst_x, dst_y,
+                                        planes[c].width, planes[c].height);
+                    continue;
+                }
+
+                jpeg_region_t reg = {
+                    .component  = c,
+                    .src_x      = ref->block_x * BLOCK_SIZE,
+                    .src_y      = ref->block_y * BLOCK_SIZE,
+                    .w          = BLOCK_SIZE,
+                    .h          = BLOCK_SIZE,
+                    .dst        = planes[c].plane,
+                    .dst_stride = planes[c].width,
+                    .dst_x      = dst_x,
+                    .dst_y      = dst_y,
+                };
+                src_group_t *g = src_group_get(groups, ref->source_file);
+                if (!g || src_group_add(g, &reg) != 0) {
+                    fprintf(stderr, "[restore] 请求缓冲分配失败: %s\n", cmp_path);
+                    unfilled++;
+                }
             }
-            cached_cmp_t *src = get_or_decode_cmp(cache, ref->source_file, input_dir);
-            if (!src) continue;
-
-            fill_block_from_src(y_plane, w, bx, by, src,
-                                ref->block_x, ref->block_y,
-                                src->image->width, src->image->height, COMPONENT_Y);
         }
     }
 
-    /* ---- 填充 Cb 路 non-kept 块 ---- */
-    for (int by = 0; by < p->num_blocks_y_cb; by++) {
-        for (int bx = 0; bx < p->num_blocks_x_cb; bx++) {
-            int idx = by * p->num_blocks_x_cb + bx;
-            if (p->kept_cb[idx]) continue;
-
-            fp_entry_t *ref = NULL;
-            if (fp_index_lookup(&p->fp_cb[idx], COMPONENT_CB, &ref) != 0 || !ref)
-                continue;
-            cached_cmp_t *src = get_or_decode_cmp(cache, ref->source_file, input_dir);
-            if (!src) continue;
-
-            fill_block_from_src(cb_plane, cw, bx, by, src,
-                                ref->block_x, ref->block_y,
-                                src->image->chroma_width, src->image->chroma_height, COMPONENT_CB);
+    /* ---- 每个源文件一次: 只解出被请求的源区域, 直接写入本图平面 ---- */
+    if (g_hash_table_size(groups) > 0) {
+        GHashTableIter it;
+        gpointer key, val;
+        g_hash_table_iter_init(&it, groups);
+        while (g_hash_table_iter_next(&it, &key, &val)) {
+            src_group_t *g = (src_group_t *)val;
+            if (decode_source_group(g, (const char *)key, input_dir) != 0)
+                unfilled += g->nregs;
         }
     }
+    g_hash_table_destroy(groups);
 
-    /* ---- 填充 Cr 路 non-kept 块 ---- */
-    for (int by = 0; by < p->num_blocks_y_cr; by++) {
-        for (int bx = 0; bx < p->num_blocks_x_cr; bx++) {
-            int idx = by * p->num_blocks_x_cr + bx;
-            if (p->kept_cr[idx]) continue;
-
-            fp_entry_t *ref = NULL;
-            if (fp_index_lookup(&p->fp_cr[idx], COMPONENT_CR, &ref) != 0 || !ref)
-                continue;
-            cached_cmp_t *src = get_or_decode_cmp(cache, ref->source_file, input_dir);
-            if (!src) continue;
-
-            fill_block_from_src(cr_plane, cw, bx, by, src,
-                                ref->block_x, ref->block_y,
-                                src->image->chroma_width, src->image->chroma_height, COMPONENT_CR);
-        }
-    }
+    if (unfilled > 0)
+        DPRINTF("[restore] %s: %d 个 non-kept 块未能填充\n", cmp_path, unfilled);
 
     /* ---- 重新压缩为 JPG (用 jpeg_head) ----
      * 保留子目录结构: cmp_path 是相对 input_dir 的路径, 去扩展名 + .jpg */
@@ -465,7 +533,6 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
         fprintf(stderr, "[restore] JPEG编码失败: %s\n", cmp_path);
         image_destroy(cur_img);
         parsed_cmp_free(p);
-        cache_destroy(cache);
         return -1;
     }
 
@@ -482,7 +549,6 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
 
     image_destroy(cur_img);
     parsed_cmp_free(p);
-    cache_destroy(cache);
     return 0;
 }
 

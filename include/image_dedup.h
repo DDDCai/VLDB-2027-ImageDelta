@@ -23,8 +23,8 @@
 #define FEATURE_DIM       8       /* 特征向量维度 (8 字节 = 64-bit hash) */
 
 /* 每张图提取的特征个数 (config.mk 可调)。
- * 约束: 1..32——特征线性变换参数表 g_lin_k/g_lin_b (feature_common.c)
- * 各备有 32 组 (k,b), 且有 _Static_assert 保证表长 ≥ NUM_FEATURES。
+ * 约束: 1..64——特征线性变换参数表 g_lin_k/g_lin_b (feature_common.c)
+ * 各备有 64 组 (k,b), 且有 _Static_assert 保证表长 ≥ NUM_FEATURES。
  * 改变该值会改变特征索引/匹配行为, 产出的 cmp 与既有特征索引不兼容,
  * 需重跑压缩。 */
 #ifndef NUM_FEATURES
