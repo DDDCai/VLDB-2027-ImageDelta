@@ -42,6 +42,9 @@ typedef struct {
     /* 指纹索引统计 (序列化后由 main 填入) */
     uint32_t fp_entries[3];      /* Y/Cb/Cr 条目数 */
     uint64_t fp_bytes[3];        /* Y/Cb/Cr 索引文件字节数 */
+    uint64_t fp_total_bytes;     /* 三路索引文件字节数合计 (stats_finish 汇总;
+                                  * 索引是恢复端定位源块的唯一依据, 故整体
+                                  * 压缩率的分子计入其大小) */
 
     /* 结果文件路径 */
     char     result_filepath[600];

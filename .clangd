@@ -11,6 +11,8 @@ CompileFlags:
     - -I/home/dc/atc26/libjpeg-turbo-1.5.2/install-simd/include
     - -I/home/dc/atc26/pxdedup
     - -I/home/dc/atc26/recompress
+    - -I/home/dc/atc26/xdelta
+    - -I/home/dc/atc26/xdelta/third_party
     - -I/usr/include/glib-2.0
     - -I/usr/lib64/glib-2.0/include
     - -DMETHOD=10

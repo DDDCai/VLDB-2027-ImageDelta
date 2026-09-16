@@ -220,7 +220,7 @@ pxdedup要算上索引大小
 <!-- compass（新的特征数量） -->
 compass+jxl（增加先diff判断的方法回避大量iqa）
 compass+mlic（要能够正常统计base的恢复时间，此时不再是0）
-xdelta（子项目）
+<!-- xdelta（子项目） -->
 
 -----------compass在tiny上开一次各部分数据的大小占比，可以换算一下kept部分被mlic压缩后压缩率是多少-------------
 -----------在GPU上跑一下mlic-----------

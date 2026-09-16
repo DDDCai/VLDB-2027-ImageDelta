@@ -114,7 +114,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore bench_restore_pxdedup bench_restore_recompress pxdedup-objs recompress-objs dirs
+.PHONY: all clean clangd iqa bench_restore bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -157,11 +157,30 @@ RC_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
           method_mlic_restore.c exp_stats.c
 RC_OBJS = $(addprefix recompress/obj/,$(RC_SRCS:.c=.o))
 
-.PHONY: pxdedup-objs recompress-objs
+XD_SRCS = pipeline.c pipe_read.c pipe_odess.c pipe_select.c fea_index.c \
+          pipe_search.c pipe_xdelta.c pipe_write.c lru_cache.c \
+          xdelta_format.c restore.c exp_stats.c
+XD_OBJS = $(addprefix xdelta/obj/,$(XD_SRCS:.c=.o))
+
+# xdelta 编译期参数 (与 xdelta/Makefile 同名变量): 两处构建 (子项目对象 / bench)
+# 由同一组变量驱动, 保证宏一致 (命令行 `make ... XDELTA_CHAIN_MAX_DEPTH=4` 即可)
+XDELTA_MATCH_THRESHOLD   ?= 2
+XDELTA_FEATURE_BUCKET_MAX ?= 64
+XDELTA_CHAIN_MAX_DEPTH   ?= 8
+XDELTA_BASE_CACHE_MAX    ?= 2147483648
+
+XDELTA_MAKE_ARGS = XDELTA_MATCH_THRESHOLD=$(XDELTA_MATCH_THRESHOLD) \
+                   XDELTA_FEATURE_BUCKET_MAX=$(XDELTA_FEATURE_BUCKET_MAX) \
+                   XDELTA_CHAIN_MAX_DEPTH=$(XDELTA_CHAIN_MAX_DEPTH) \
+                   XDELTA_BASE_CACHE_MAX=$(XDELTA_BASE_CACHE_MAX)
+
+.PHONY: pxdedup-objs recompress-objs xdelta-objs
 pxdedup-objs:
 	$(MAKE) -C pxdedup
 recompress-objs:
 	$(MAKE) -C recompress
+xdelta-objs:
+	$(MAKE) -C xdelta $(XDELTA_MAKE_ARGS)
 
 # JPEG XL 本地目录 (recompress 方法族链接需要)
 JXL_DIR = libjxl-0.7.2/install
@@ -185,6 +204,25 @@ bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dir
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
 	      bench/bench_restore_recompress.c $(RC_OBJS) $(RC_LDFLAGS)
 
+# ------------------------------------------------------------
+#  xdelta (传统文件级差量压缩基线): 单图恢复时延 bench
+#  一次只恢复一个 .cmp: base 链上的中间文件只在内存中解开, 不落盘。
+#  编译宏与子项目对象同源 (XDELTA_MAKE_ARGS 同一组变量), 不会出现
+#  宏不一致导致的结构体布局偏差。
+# ------------------------------------------------------------
+BENCH_XD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -DDEBUG_PRINTF=0 \
+                  -DXDELTA_MATCH_THRESHOLD=$(XDELTA_MATCH_THRESHOLD) \
+                  -DXDELTA_FEATURE_BUCKET_MAX=$(XDELTA_FEATURE_BUCKET_MAX) \
+                  -DXDELTA_CHAIN_MAX_DEPTH=$(XDELTA_CHAIN_MAX_DEPTH) \
+                  -DXDELTA_BASE_CACHE_MAX=$(XDELTA_BASE_CACHE_MAX) \
+                  -Ixdelta -Ixdelta/third_party \
+                  $(shell pkg-config --cflags glib-2.0)
+XD_LDFLAGS = $(LDFLAGS) -Lxdelta/third_party -lxdelta -llzma
+
+bench_restore_xdelta: bench/bench_restore_xdelta.c xdelta-objs | dirs
+	$(CC) $(BENCH_XD_CFLAGS) -o $(BIN_DIR)/$@ \
+	      bench/bench_restore_xdelta.c $(XD_OBJS) $(XD_LDFLAGS)
+
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -207,6 +245,8 @@ clangd:
 	  echo "    - -I$(PROJECT_ROOT)/$(JPEG_TURBO_DIR)/include"; \
 	  echo "    - -I$(PROJECT_ROOT)/pxdedup"; \
 	  echo "    - -I$(PROJECT_ROOT)/recompress"; \
+	  echo "    - -I$(PROJECT_ROOT)/xdelta"; \
+	  echo "    - -I$(PROJECT_ROOT)/xdelta/third_party"; \
 	  pkg-config --cflags glib-2.0 2>/dev/null | tr ' ' '\n' | while read -r flag; do \
 	    [ -n "$$flag" ] && echo "    - $$flag"; \
 	  done; \
