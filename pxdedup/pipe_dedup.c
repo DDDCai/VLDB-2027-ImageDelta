@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "pxdedup.h"
+#include "exp_stats.h"
 
 int pipe_dedup_init(void)
 {
@@ -39,6 +40,9 @@ static int dedup_component(const char *cmp_name,
         for (int bx = 0; bx < num_bx; bx++) {
             int idx = by * num_bx + bx;
 
+            /* 统计: 本路分出的块数 (边缘块也计入) */
+            g_pxd_stats.block_total[component]++;
+
             /* 边缘块直接保留 */
             if (is_edge_block(bx, num_bx, by, num_by, plane_w, plane_h)) {
                 block_kept[idx] = 1;
@@ -50,6 +54,7 @@ static int dedup_component(const char *cmp_name,
             if (fp_index_lookup(&block_fps[idx], component, &entry) == 0) {
                 /* 指纹已存在 → 不保留 */
                 block_kept[idx] = 0;
+                g_pxd_stats.block_dup[component]++;
             } else {
                 /* 指纹不存在 → 保留 + 注册 */
                 block_kept[idx] = 1;
@@ -64,7 +69,14 @@ static int dedup_component(const char *cmp_name,
 
 int pipe_dedup_process(pipe_item_t *item)
 {
-    if (!item || !item->image) {
+    if (!item)
+        return -1;
+
+    /* 上游 dct_decode 失败: 静默空走 (失败已在上游报告, 不触碰 fp_index) */
+    if (item->decode_failed)
+        return 0;
+
+    if (!item->image) {
         fprintf(stderr, "[pipe_dedup] 无效条目\n");
         return -1;
     }

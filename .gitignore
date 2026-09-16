@@ -17,6 +17,7 @@ compress_results/
 iqa_results/
 restore_results/
 plot/
+plot_nonbase/
 describe_results/
 restore_batch/
 imagepulsev2/

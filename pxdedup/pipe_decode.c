@@ -58,9 +58,13 @@ int pipe_decode_dct_process(pipe_item_t *item)
     }
 
     /* 第3步: 熵解码, 量化 DCT 系数进入 item->dct */
-    if (jpeg_decode_to_dct(item->raw_data, item->raw_size, &item->dct) != 0 || !item->dct) {
-        fprintf(stderr, "[pipe_dct_decode] DCT 解码失败: %s\n", item->filepath);
+    if (jpeg_decode_to_dct(item->raw_data, item->raw_size,
+                           item->filepath, &item->dct) != 0 || !item->dct) {
+        /* 具体原因 (分量数不支持/头部解析失败等) 已由 jpeg_decode_to_dct
+         * 打印。置失败标记: 下游 fp/dedup/compress 静默空走 (不再级联报
+         * "无效条目"), item 流转到 write 回退保留原图 (fallback)。 */
         item->dct = NULL;
+        item->decode_failed = 1;
         g_free(item->raw_data);
         item->raw_data = NULL;
         item->raw_size = 0;

@@ -115,7 +115,15 @@ static int compute_fps_for_component(const uint8_t *plane, int plane_w, int plan
 
 int pipe_fp_process(pipe_item_t *item)
 {
-    if (!item || !item->image) {
+    if (!item)
+        return -1;
+
+    /* 上游 dct_decode 失败 (如 4 分量 CMYK 图): 静默空走, 失败已在上游
+     * 报告, item 继续流转到 write 回退保留原图 */
+    if (item->decode_failed)
+        return 0;
+
+    if (!item->image) {
         fprintf(stderr, "[pipe_fp] 无效的图像数据\n");
         return -1;
     }

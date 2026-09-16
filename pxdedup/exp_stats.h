@@ -46,6 +46,11 @@ typedef struct {
                                   * 索引是恢复端定位源块的唯一依据, 故整体
                                   * 压缩率的分子计入其大小) */
 
+    /* 块级去重统计 (pipe_dedup 收集) */
+    uint64_t block_total[3];     /* Y/Cb/Cr 分出的总块数 (含边缘块) */
+    uint64_t block_dup[3];       /* 成功找到冗余的块数 (指纹已存在, 不保留;
+                                  * 边缘块不查索引, 恒不计入) */
+
     /* 结果文件路径 */
     char     result_filepath[600];
 } pxd_exp_stats_t;

@@ -101,6 +101,9 @@ typedef struct pipe_item_s {
     size_t   jpeg_head_len;
     int      quality_Q;
     int      compress_q;
+    int      decode_failed;   /* dct_decode 失败标记 (如 4 分量 CMYK 图):
+                               * 下游 fp/dedup/compress 静默空走,
+                               * write 回退保留原图 */
 
     /* pipe_fp 产出: 三路各自独立的块网格 */
     /* Y 路 */
@@ -196,7 +199,8 @@ int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const 
                                      uint8_t **out_data, size_t *out_len);
 /* DCT 域解码 (decode 拆分: dct_decode/pixel_decode 两阶段) */
 struct jpeg_decompress_struct;   /* 前向声明: 本头文件不包含 jpeglib.h */
-int  jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out);
+int  jpeg_decode_to_dct(const uint8_t *data, size_t data_len, const char *filepath,
+                        dct_coeff_t **dct_out);
 int  jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
                                         const dct_coeff_t *dct,
                                         image_t **image_out);

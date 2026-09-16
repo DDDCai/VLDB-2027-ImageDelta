@@ -166,6 +166,33 @@ void pxd_stats_finish(void)
     }
     fprintf(fp, "\n");
 
+    /* 块级去重统计: 冗余块 = 指纹在索引中已存在 (kept=0, 内容由源块回填)。
+     * 边缘块 (实际像素 < 50x50) 不查索引、必然保留, 仍计入总块数 */
+    {
+        uint64_t blk_total = g_pxd_stats.block_total[0] + g_pxd_stats.block_total[1]
+                             + g_pxd_stats.block_total[2];
+        uint64_t blk_dup   = g_pxd_stats.block_dup[0] + g_pxd_stats.block_dup[1]
+                             + g_pxd_stats.block_dup[2];
+        double blk_dup_pct = (blk_total > 0)
+                             ? 100.0 * (double)blk_dup / (double)blk_total : 0.0;
+
+        fprintf(fp, "--- 块去重统计 ---\n");
+        fprintf(fp, "Y 总块数:           %llu (冗余 %llu)\n",
+                (unsigned long long)g_pxd_stats.block_total[0],
+                (unsigned long long)g_pxd_stats.block_dup[0]);
+        fprintf(fp, "Cb 总块数:          %llu (冗余 %llu)\n",
+                (unsigned long long)g_pxd_stats.block_total[1],
+                (unsigned long long)g_pxd_stats.block_dup[1]);
+        fprintf(fp, "Cr 总块数:          %llu (冗余 %llu)\n",
+                (unsigned long long)g_pxd_stats.block_total[2],
+                (unsigned long long)g_pxd_stats.block_dup[2]);
+        fprintf(fp, "总块数:             %llu\n", (unsigned long long)blk_total);
+        fprintf(fp, "冗余块数:           %llu (指纹已存在, 不保留)\n",
+                (unsigned long long)blk_dup);
+        fprintf(fp, "冗余率:             %.2f%% (冗余块数/总块数)\n", blk_dup_pct);
+        fprintf(fp, "\n");
+    }
+
     /* 指纹索引统计 */
     {
         uint32_t entries = g_pxd_stats.fp_entries[0] + g_pxd_stats.fp_entries[1]

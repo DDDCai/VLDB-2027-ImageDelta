@@ -10,12 +10,16 @@ plot_compress_mode.py — compress_mode 实验绘图
     iqa_results/<模式>[/q<量化>]/<数据集>.txt          iqa 恢复质量报告
     (dct 无量化维度, 目录不带 q<量化> 一级; 模式/数据集全部自动发现)
 
-出图 (默认输出到脚本同级 plot/):
-    1) bar_metrics.png   柱状图 1x3: 压缩吞吐 | reduction率 | 召回率
+出图 (默认输出到脚本同级 plot/; 格式 = FIG_EXTS / --format, 默认 png + pdf):
+    1) bar_metrics.<ext>   柱状图 1x3: 压缩吞吐 | reduction率 | 召回率
        x 轴 = 数据集分组, 每组 n 根柱子 = n 个压缩模式 (颜色=方法族, 条纹=量化系数),
-       数值标注在柱顶, 图例在图下方
-    2) box_quality.png   箱线图 1xN: 恢复质量 (每个数据集一个子图, 各模式并排)
-    3) box_latency.png   箱线图 1xN: 恢复时延 (同上; 上须极长时该子图自动升级为断轴)
+       数值标注在柱顶
+    2) box_quality.<ext>   箱线图 1xN: 恢复质量 (每个数据集一个子图, 各模式并排)
+    3) box_latency.<ext>   箱线图 1xN: 恢复时延 (同上; 上须极长时该子图自动升级为断轴)
+    4) legend.<ext>        单独的图例图 (颜色=方法族, 条纹=量化系数); 柱状图与箱线图
+       共用同一套配色, 故只出这一份, 便于论文排版时单独摆放 (见 LEGEND_FIG)
+    说明: 子图标题默认都不出 (柱状图的指标名 = BAR_SHOW_TITLE, 箱线图的数据集名 =
+    BOX_SHOW_TITLE), 需要时置 True 恢复; 箱线图的模式名仍在 x 轴刻度上。
 
 指标口径:
     压缩吞吐    = 报告"总吞吐" (MB/s)
@@ -45,7 +49,9 @@ plot_compress_mode.py — compress_mode 实验绘图
     python3 plot_compress_mode.py --latency-include-base
     python3 plot_compress_mode.py --recall-denom imagepulsev2=113059
     python3 plot_compress_mode.py --datasets mix,seed-data-edit
-    python3 plot_compress_mode.py --results <根目录> --out <png目录> --dpi 300 [--show]
+    python3 plot_compress_mode.py --format png,pdf  # 同时出 png 与 pdf (pdf 为矢量图)
+    python3 plot_compress_mode.py --format pdf      # 只出 pdf
+    python3 plot_compress_mode.py --results <根目录> --out <图目录> --dpi 300 [--show]
 """
 
 from __future__ import annotations
@@ -59,6 +65,7 @@ from pathlib import Path
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 
 # ============================================================================
 # 一、样式配置区 (调试外观只改这里)
@@ -66,9 +73,16 @@ import matplotlib.pyplot as plt
 
 # ---------------- 全局 (字体/画布/保存) ----------------
 FONT_FAMILY = ["DejaVu Sans"]        # 字体族 (可填 ["Times New Roman", "SimSun"] 等)
-FONT_SIZE = 11.0                     # 基准字号 (各元素字号默认都基于它, 也可单独覆盖)
+FONT_SIZE = 15.0                     # 基准字号 (字号总开关: 下方所有 *_FONTSIZE 都按它的比例派生)
+# 下方字号 = 系数 x FONT_SIZE (括号内为 11pt 基准下的标定原值); 整套缩放只改 FONT_SIZE,
+# 只想单独调某一类文字时改对应那一行的系数即可。
 HATCH_LW = 0.8                       # 条纹线宽
-FIG_DPI = 200                        # 出图 dpi
+FIG_DPI = 200                        # 出图 dpi (位图分辨率; pdf 等矢量格式不受其影响)
+# 输出格式列表: 每项各存一份同名文件 ("png"/"pdf"/"svg" 等; CLI --format 覆写)。
+# pdf/svg 为矢量图 (文字线条不糊), 论文排版常用; 只想出 png 时设 ["png"] 或传 --format png。
+FIG_EXTS = ["png", "pdf"]
+PDF_FONT_TYPE = 42                   # pdf/ps 字体嵌入类型 (42 = TrueType 内嵌, 投稿常见要求;
+                                     # 3 = Matplotlib 默认 Type3)
 SAVE_TRANSPARENT = False             # 保存背景透明
 SAVE_PAD_INCHES = 0.02               # 保存时四周留白 (单位: inch)
 SHOW_AFTER_SAVE = False              # 保存后是否弹窗显示 (等同 --show)
@@ -101,16 +115,17 @@ BAR_PANEL_SIZE = (4.9, 4.3)          # 单个子图尺寸 (宽, 高); 图宽 = �
 BAR_MARGINS = dict(left=0.055, right=0.995, top=0.90, bottom=0.185, wspace=0.24)
 BAR_GROUP_WIDTH = 0.78               # 一个数据集组占 x 轴的总宽 (x 轴组间距为 1)
 BAR_INNER_GAP_RATIO = 0.10           # 组内柱间距 / 单柱槽宽
-BAR_XTICK_FONTSIZE = 10.0            # 数据集名 (x 轴刻度) 字号
+BAR_XTICK_FONTSIZE = 0.91 * FONT_SIZE   # 数据集名 (x 轴刻度) 字号 (11pt 基准下 = 10.0)
 BAR_XTICK_ROTATION = 0               # 数据集名旋转角度
-BAR_YLABEL_FONTSIZE = 11.0
-BAR_YTICK_FONTSIZE = 9.5
-BAR_TITLE_FONTSIZE = 12.5
+BAR_YLABEL_FONTSIZE = 1.00 * FONT_SIZE  # (11.0)
+BAR_YTICK_FONTSIZE = 0.86 * FONT_SIZE   # (9.5)
+BAR_SHOW_TITLE = False               # 是否画子图标题 (指标名, 见 BAR_METRICS; 默认不出)
+BAR_TITLE_FONTSIZE = 1.14 * FONT_SIZE   # (11pt 基准下 = 12.5)
 BAR_TITLE_PAD = 8.0
 BAR_SUPTITLE = ""                    # 总标题 (留空不出)
-BAR_SUPTITLE_FONTSIZE = 13.0
+BAR_SUPTITLE_FONTSIZE = 1.18 * FONT_SIZE   # (13.0)
 BAR_VALUE_SHOW = True                # 是否标注柱顶数值
-BAR_VALUE_FONTSIZE = 6.8
+BAR_VALUE_FONTSIZE = 0.62 * FONT_SIZE      # (6.8)
 BAR_VALUE_ROTATION = 90              # 数值旋转角度 (柱子窄时可设 90 防重叠)
 BAR_VALUE_OFFSET_FRAC = 0.015        # 数值相对 y 轴上限的抬高量
 BAR_VALUE_NA = "N/A"                 # 缺失值显示文本
@@ -118,9 +133,17 @@ BAR_VALUE_NA_COLOR = "0.45"
 BAR_YLIM_HEADROOM = 1.16             # y 轴上限 = 最大值 x 该系数
 BAR_YLIM_MIN = 1.0                   # 全缺失时的兜底上限
 BAR_GRID_PROPS = dict(axis="y", linestyle="--", linewidth=0.7, alpha=0.45)
-BAR_LEGEND = dict(show=True, loc="lower center", bbox=(0.5, 0.005), ncol=7,
-                  fontsize=9.5, frameon=False, columnspacing=1.0, handlelength=1.5,
+# 主图内图例: 默认关闭 (图例已改为单独出一张图, 见 LEGEND_FIG); 置 show=True 恢复画在图内
+BAR_LEGEND = dict(show=False, loc="lower center", bbox=(0.5, 0.005), ncol=7,
+                  fontsize=0.86 * FONT_SIZE, frameon=False, columnspacing=1.0, handlelength=1.5,
                   handleheight=0.9, title=None)
+
+# ---------------- 单独图例图 (图例从主图移出, 单独出一张) ----------------
+# 柱状图与箱线图共用同一套配色/条纹 (颜色 = 方法族, 条纹 = 量化系数), 故图例只出一份:
+# out/legend.<ext>, 便于论文排版时单独摆放 (可缩放/换行数); enable=False 则不生成。
+LEGEND_FIG = dict(enable=True, name="legend", loc="center", ncol=7, fontsize=1.00 * FONT_SIZE,
+                  frameon=False, columnspacing=1.4, handlelength=1.6, handleheight=1.0,
+                  labelspacing=0.5, title=None, figsize=(6.4, 0.8))
 # 三个指标 (键, 子图标题, y 轴标签, 数值格式)
 BAR_METRICS = [
     ("throughput", "Compression Throughput", "Throughput (MB/s)", "{:.1f}"),
@@ -143,13 +166,14 @@ BOX_MEAN_PROPS = dict(marker="D", markerfacecolor="white", markeredgecolor="blac
                       markersize=5.0, markeredgewidth=0.8)
 BOX_FLIER_PROPS = dict(marker="o", markersize=3.0, markerfacecolor="0.35",
                        markeredgecolor="0.35", alpha=0.55)
-BOX_XTICK_FONTSIZE = 9.5             # 模式名 (x 轴刻度) 字号
+BOX_XTICK_FONTSIZE = 0.86 * FONT_SIZE   # 模式名 (x 轴刻度) 字号 (11pt 基准下 = 9.5)
 BOX_XTICK_ROTATION = 30              # 模式名旋转角度
 BOX_XTICK_HA = "right"
-BOX_YTICK_FONTSIZE = 9.5
-BOX_TITLE_FONTSIZE = 12.0            # 数据集名 (子图标题) 字号
+BOX_YTICK_FONTSIZE = 0.86 * FONT_SIZE   # (9.5)
+BOX_SHOW_TITLE = False               # 是否画子图标题 (数据集名; 默认不出)
+BOX_TITLE_FONTSIZE = 1.09 * FONT_SIZE   # 数据集名 (子图标题) 字号 (12.0)
 BOX_TITLE_PAD = 8.0
-BOX_YLABEL_FONTSIZE = 11.0
+BOX_YLABEL_FONTSIZE = 1.00 * FONT_SIZE   # (11.0)
 BOX_YLABEL_X = 0.022                 # 整图 y 轴标签位置 (figure 坐标, 过小会被裁切)
 BOX_GRID_PROPS = dict(axis="y", linestyle="--", linewidth=0.7, alpha=0.45)
 BOX_YLIM_PAD_LO = 0.95               # y 下限 = 最小值 x 该系数 (下限为"自动"时生效)
@@ -168,7 +192,7 @@ PCT_MARKS = {                        # 各图叠加的分位刻度 (None = 不�
 PCT_COLOR = "#d62728"
 PCT_LW = 1.5
 PCT_HALF_WIDTH = 0.22                # 刻度线半宽 (箱体位置单位)
-PCT_FONTSIZE = 8.0
+PCT_FONTSIZE = 0.73 * FONT_SIZE      # (11pt 基准下 = 8.0)
 PCT_LABEL_OFFSET_PTS = (3.0, 2.0)    # 文字相对刻度线偏移 (points, 低分位自动取负)
 
 # ---------------- 断轴 (时延上须极长时) ----------------
@@ -511,6 +535,8 @@ def apply_rc():
     matplotlib.rcParams["hatch.linewidth"] = HATCH_LW
     matplotlib.rcParams["figure.dpi"] = FIG_DPI
     matplotlib.rcParams["savefig.dpi"] = FIG_DPI
+    matplotlib.rcParams["pdf.fonttype"] = PDF_FONT_TYPE   # pdf 字体嵌入 (TrueType, 可编辑/可被投稿系统接受)
+    matplotlib.rcParams["ps.fonttype"] = PDF_FONT_TYPE
 
 
 def variant_style(v: Variant) -> dict:
@@ -523,15 +549,23 @@ def variant_style(v: Variant) -> dict:
     return style
 
 
+def legend_handles(variants: list[Variant]) -> list:
+    """图例手柄: 与柱子/箱体同款 (颜色 = 方法族, 条纹 = 量化系数)。"""
+    return [Patch(label=v.label, **variant_style(v)) for v in variants]
+
+
 def ds_title(ds: str) -> str:
     return DATASET_TITLES.get(ds, ds)
 
 
-def save_fig(fig, out_png: Path, show: bool):
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_png, dpi=FIG_DPI, bbox_inches="tight", pad_inches=SAVE_PAD_INCHES,
-                transparent=SAVE_TRANSPARENT)
-    print(f"[已保存] {out_png}")
+def save_fig(fig, out_base: Path, show: bool):
+    """按 FIG_EXTS 逐种格式保存 (out_base = 不含扩展名的路径; pdf 等矢量图不受 dpi 限制)。"""
+    out_base.parent.mkdir(parents=True, exist_ok=True)
+    for ext in FIG_EXTS:
+        out = out_base.with_name(f"{out_base.name}.{ext.lower().lstrip('.')}")
+        fig.savefig(out, dpi=FIG_DPI, bbox_inches="tight", pad_inches=SAVE_PAD_INCHES,
+                    transparent=SAVE_TRANSPARENT)
+        print(f"[已保存] {out}")
     if show or SHOW_AFTER_SAVE:
         try:
             plt.show()
@@ -540,11 +574,29 @@ def save_fig(fig, out_png: Path, show: bool):
     plt.close(fig)
 
 
+def plot_legend(variants: list[Variant], out_base: Path, show: bool):
+    """单独一张图例图 (图例已从主图移出; 柱状图与箱线图共用同一套配色, 故只出一份)。"""
+    if not LEGEND_FIG["enable"] or not variants:
+        return
+    fig = plt.figure(figsize=LEGEND_FIG["figsize"])
+    fig.legend(legend_handles(variants), [v.label for v in variants],
+               loc=LEGEND_FIG["loc"], ncol=min(LEGEND_FIG["ncol"], len(variants)),
+               fontsize=LEGEND_FIG["fontsize"], frameon=LEGEND_FIG["frameon"],
+               columnspacing=LEGEND_FIG["columnspacing"],
+               handlelength=LEGEND_FIG["handlelength"],
+               handleheight=LEGEND_FIG["handleheight"],
+               labelspacing=LEGEND_FIG["labelspacing"], title=LEGEND_FIG["title"])
+    save_fig(fig, out_base, show)
+
+
 # ---------------- 柱状图 ----------------
 
 def plot_bars(mats: dict[str, np.ndarray], variants: list[Variant], datasets: list[str],
-              out_png: Path, ratio_label: str, show: bool):
-    """1x3 柱状图: 压缩吞吐 | reduction率 | 召回率 (x = 数据集分组, 每组 = 各模式)。"""
+              out_base: Path, ratio_label: str, show: bool):
+    """1x3 柱状图: 压缩吞吐 | reduction率 | 召回率 (x = 数据集分组, 每组 = 各模式)。
+
+    子图标题按 BAR_SHOW_TITLE; 图例默认不在图内 (改为单独出图, 见 plot_legend)。
+    """
     n_v, n_d = len(variants), len(datasets)
     slot = BAR_GROUP_WIDTH / n_v
     bar_w = slot * (1.0 - BAR_INNER_GAP_RATIO)
@@ -552,13 +604,10 @@ def plot_bars(mats: dict[str, np.ndarray], variants: list[Variant], datasets: li
     x = np.arange(n_d, dtype=float)
 
     fig, axes = plt.subplots(1, 3, figsize=(BAR_PANEL_SIZE[0] * 3, BAR_PANEL_SIZE[1]))
-    handles = labels = None
     for ax, (key, title, ylab, fmt) in zip(axes, BAR_METRICS):
         mat = mats[key]                                  # [n_v, n_d]
         for i, v in enumerate(variants):
             ax.bar(x + offsets[i], mat[i], width=bar_w, label=v.label, **variant_style(v))
-        if handles is None:                              # 图例取首个子图 (每模式一个样本)
-            handles, labels = ax.get_legend_handles_labels()
         vmax = np.nanmax(mat) if np.any(np.isfinite(mat)) else np.nan
         top = vmax * BAR_YLIM_HEADROOM if np.isfinite(vmax) else BAR_YLIM_MIN
         ax.set_ylim(0, max(top, BAR_YLIM_MIN))
@@ -583,20 +632,22 @@ def plot_bars(mats: dict[str, np.ndarray], variants: list[Variant], datasets: li
                            rotation=BAR_XTICK_ROTATION,
                            ha="center" if BAR_XTICK_ROTATION == 0 else "right")
         ax.set_ylabel(ylab, fontsize=BAR_YLABEL_FONTSIZE)
-        ax.set_title(title, fontsize=BAR_TITLE_FONTSIZE, pad=BAR_TITLE_PAD)
+        if BAR_SHOW_TITLE:
+            ax.set_title(title, fontsize=BAR_TITLE_FONTSIZE, pad=BAR_TITLE_PAD)
         ax.tick_params(axis="y", labelsize=BAR_YTICK_FONTSIZE)
         ax.grid(**BAR_GRID_PROPS)
         ax.set_axisbelow(True)
     if BAR_SUPTITLE:
         fig.suptitle(BAR_SUPTITLE, fontsize=BAR_SUPTITLE_FONTSIZE)
     fig.subplots_adjust(**BAR_MARGINS)
-    if BAR_LEGEND["show"] and handles:
-        fig.legend(handles, labels, loc=BAR_LEGEND["loc"], bbox_to_anchor=BAR_LEGEND["bbox"],
+    if BAR_LEGEND["show"]:
+        fig.legend(legend_handles(variants), [v.label for v in variants],
+                   loc=BAR_LEGEND["loc"], bbox_to_anchor=BAR_LEGEND["bbox"],
                    ncol=min(BAR_LEGEND["ncol"], n_v), fontsize=BAR_LEGEND["fontsize"],
                    frameon=BAR_LEGEND["frameon"], columnspacing=BAR_LEGEND["columnspacing"],
                    handlelength=BAR_LEGEND["handlelength"],
                    handleheight=BAR_LEGEND["handleheight"], title=BAR_LEGEND["title"])
-    save_fig(fig, out_png, show)
+    save_fig(fig, out_base, show)
 
 
 # ---------------- 箱线图 ----------------
@@ -664,10 +715,11 @@ def _panel_break(entries) -> tuple[float, float] | None:
     return brk, top_hi
 
 
-def plot_box_panels(metric: str, panels, variants, ylabel: str, out_png: Path, show: bool):
+def plot_box_panels(metric: str, panels, variants, ylabel: str, out_base: Path, show: bool):
     """1xN 箱线图 (每个数据集一个子图, 子图内各模式并排)。
 
     panels: [(数据集名, [(stats, fliers), ...]), ...] (顺序与 variants 对齐)
+    子图标题 (数据集名) 按 BOX_SHOW_TITLE; 模式名在 x 轴刻度上 (图例另见 plot_legend)。
     """
     ncol = len(panels)
     breaks = [_panel_break(e) for _, e in panels]
@@ -709,7 +761,8 @@ def plot_box_panels(metric: str, panels, variants, ylabel: str, out_png: Path, s
                 ax.grid(**BOX_GRID_PROPS)
                 ax.set_axisbelow(True)
                 ax.tick_params(axis="y", labelsize=BOX_YTICK_FONTSIZE)
-            ax_top.set_title(ds_title(ds), fontsize=BOX_TITLE_FONTSIZE, pad=BOX_TITLE_PAD)
+            if BOX_SHOW_TITLE:
+                ax_top.set_title(ds_title(ds), fontsize=BOX_TITLE_FONTSIZE, pad=BOX_TITLE_PAD)
             label_ax = ax_bot
         else:
             ax = fig.add_subplot(gs[:, j])
@@ -721,14 +774,15 @@ def plot_box_panels(metric: str, panels, variants, ylabel: str, out_png: Path, s
             ax.grid(**BOX_GRID_PROPS)
             ax.set_axisbelow(True)
             ax.tick_params(axis="y", labelsize=BOX_YTICK_FONTSIZE)
-            ax.set_title(ds_title(ds), fontsize=BOX_TITLE_FONTSIZE, pad=BOX_TITLE_PAD)
+            if BOX_SHOW_TITLE:
+                ax.set_title(ds_title(ds), fontsize=BOX_TITLE_FONTSIZE, pad=BOX_TITLE_PAD)
             label_ax = ax
         label_ax.set_xticks(range(1, len(variants) + 1))
         label_ax.set_xticklabels([v.label for v in variants], fontsize=BOX_XTICK_FONTSIZE,
                                  rotation=BOX_XTICK_ROTATION, ha=BOX_XTICK_HA)
     fig.text(BOX_YLABEL_X, 0.5, ylabel, rotation=90, va="center", ha="center",
              fontsize=BOX_YLABEL_FONTSIZE)
-    save_fig(fig, out_png, show)
+    save_fig(fig, out_base, show)
 
 
 # ============================================================================
@@ -791,17 +845,19 @@ def list_style():
     """打印当前生效的主要样式项 (便于对照调试)。"""
     def dump(name, obj):
         print(f"{name}: {obj}")
-    for name in ("FONT_FAMILY", "FONT_SIZE", "HATCH_LW", "FIG_DPI", "SAVE_TRANSPARENT",
+    for name in ("FONT_FAMILY", "FONT_SIZE", "HATCH_LW", "FIG_DPI", "FIG_EXTS",
+                 "PDF_FONT_TYPE", "SAVE_TRANSPARENT",
                  "SAVE_PAD_INCHES", "FAMILY_COLORS", "FAMILY_LABELS", "FAMILY_HATCH",
                  "QUANT_HATCH", "QUANT_LABEL_FMT", "PATCH_ALPHA", "EDGE_COLOR", "EDGE_LW",
                  "VARIANT_STYLE_OVERRIDES", "BAR_PANEL_SIZE", "BAR_MARGINS",
                  "BAR_GROUP_WIDTH", "BAR_INNER_GAP_RATIO", "BAR_VALUE_ROTATION",
                  "BAR_VALUE_FONTSIZE", "BAR_VALUE_SHOW", "BAR_YLIM_HEADROOM", "BAR_LEGEND",
-                 "BAR_XTICK_FONTSIZE", "BAR_TITLE_FONTSIZE", "BAR_GRID_PROPS",
+                 "LEGEND_FIG", "BAR_XTICK_FONTSIZE", "BAR_SHOW_TITLE", "BAR_TITLE_FONTSIZE",
+                 "BAR_GRID_PROPS",
                  "BOX_PANEL_SIZE", "BOX_MARGINS", "BOX_WIDTH", "BOX_SHOWMEANS",
                  "BOX_SHOWFLIERS", "BOX_MEDIAN_PROPS", "BOX_WHISKER_PROPS", "BOX_MEAN_PROPS",
                  "BOX_FLIER_PROPS", "BOX_XTICK_ROTATION", "BOX_XTICK_FONTSIZE",
-                 "BOX_TITLE_FONTSIZE", "BOX_YLABEL_FONTSIZE", "BOX_GRID_PROPS",
+                 "BOX_SHOW_TITLE", "BOX_TITLE_FONTSIZE", "BOX_YLABEL_FONTSIZE", "BOX_GRID_PROPS",
                  "BOX_YLIM_PAD_LO", "BOX_YLIM_PAD_HI", "BOX_YLIM_AUTO_BOTTOM",
                  "BOX_YLIM_FIXED", "PCT_MARKS", "PCT_COLOR", "PCT_LW", "PCT_HALF_WIDTH",
                  "PCT_FONTSIZE", "PCT_LABEL_OFFSET_PTS", "BREAK_ENABLE", "BREAK_MIN_RATIO",
@@ -812,7 +868,7 @@ def list_style():
 
 
 def main():
-    global FIG_DPI
+    global FIG_DPI, FIG_EXTS
     here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(
         description="compress_mode 实验绘图 (dct / pixel[q] / auto[q])",
@@ -820,7 +876,9 @@ def main():
     ap.add_argument("--results", default=str(here),
                     help="实验结果根目录, 内含 compress_results/ restore_results/ iqa_results/"
                          f" (默认: 脚本同级目录 {here})")
-    ap.add_argument("--out", default=str(here / "plot"), help="png 输出目录 (默认: 脚本同级 plot/)")
+    ap.add_argument("--out", default=str(here / "plot"), help="图片输出目录 (默认: 脚本同级 plot/)")
+    ap.add_argument("--format", default="",
+                    help=f"输出格式, 逗号分隔 (默认 {','.join(FIG_EXTS)}; 如 png,pdf / pdf / svg)")
     ap.add_argument("--datasets", default="",
                     help="只画指定数据集 (逗号分隔; 默认全部自动发现)")
     ap.add_argument("--nonbase", action="store_true",
@@ -831,7 +889,7 @@ def main():
                     help="数据集目录覆写, 形如 ds=/path,ds=/path")
     ap.add_argument("--recall-denom", default="",
                     help="召回率分母(派生图真值总数)覆写, 形如 ds=12345,ds=678")
-    ap.add_argument("--dpi", type=int, default=None, help=f"png 分辨率 (默认 {FIG_DPI})")
+    ap.add_argument("--dpi", type=int, default=None, help=f"位图 (png) 分辨率 (默认 {FIG_DPI})")
     ap.add_argument("--show", action="store_true", help="保存后弹窗显示")
     ap.add_argument("--list-style", action="store_true", help="打印当前样式配置后退出")
     args = ap.parse_args()
@@ -842,6 +900,10 @@ def main():
 
     if args.dpi:
         FIG_DPI = args.dpi
+    if args.format:
+        FIG_EXTS = [e.strip().lower().lstrip(".") for e in args.format.split(",") if e.strip()]
+        if not FIG_EXTS:
+            sys.exit("错误: --format 未给出有效格式 (示例: --format png,pdf)")
     latency_scope = "all" if args.latency_include_base else LATENCY_SCOPE
     apply_rc()
 
@@ -869,6 +931,7 @@ def main():
     print(f"[数据集] {len(datasets)} 个: " + " | ".join(ds_title(d) for d in datasets))
     print(f"[口径] reduction = 1 - {ratio_key}; 恢复时延 = "
           f"{'含 base (未压缩图计 0ms)' if latency_scope == 'all' else '不含 base (仅被压缩图)'}")
+    print(f"[输出格式] {', '.join(FIG_EXTS)}")
 
     # ---- 召回率分母 (每个数据集一次, 直接扫盘, 有缓存) ----
     denoms, denom_src = {}, {}
@@ -903,7 +966,10 @@ def main():
             d["recall"] = mats["recall"][i, j]
 
     # ---- 1) 柱状图: 吞吐 / reduction / 召回率 ----
-    plot_bars(mats, variants, datasets, out_dir / "bar_metrics.png", ratio_label, args.show)
+    plot_bars(mats, variants, datasets, out_dir / "bar_metrics", ratio_label, args.show)
+
+    # ---- 1b) 单独图例图 (图例已从主图移出; 柱状图与箱线图共用同一套配色) ----
+    plot_legend(variants, out_dir / LEGEND_FIG["name"], args.show)
 
     # ---- 2) 箱线图: 恢复质量 (iqa 5 数 + 失真散点) ----
     panels_q, methods = [], set()
@@ -924,7 +990,7 @@ def main():
         ylabel = (QUALITY_YLABEL_FMT.format(method=method.upper()) if method in ("psnr",)
                   else QUALITY_YLABEL_NO_UNIT.format(method=method.upper()))
         plot_box_panels("quality", panels_q, variants, ylabel,
-                        out_dir / "box_quality.png", args.show)
+                        out_dir / "box_quality", args.show)
 
     # ---- 3) 箱线图: 恢复时延 (bench 5 数, 尾部极重自动断轴) ----
     panels_l, used_scopes = [], set()
@@ -944,7 +1010,7 @@ def main():
     if panels_l:
         ylabel = LATENCY_YLABEL if (used_scopes == {"all"}) else LATENCY_YLABEL_NONBASE
         plot_box_panels("latency", panels_l, variants, ylabel,
-                        out_dir / "box_latency.png", args.show)
+                        out_dir / "box_latency", args.show)
 
     # ---- 文本校验表 ----
     print_matrix("压缩吞吐 (MB/s) — 行=模式, 列=数据集", mats["throughput"], variants, datasets)
@@ -965,7 +1031,7 @@ def main():
                         + ("含 base" if used_scopes == {"all"} else "不含 base") + ")",
                         lm, variants, datasets)
     print(f"reduction 分子口径: 1 - {ratio_key}; 召回率分子: 报告非Base图片数; "
-          f"图已输出到 {out_dir}")
+          f"图已输出到 {out_dir} (格式: {', '.join(FIG_EXTS)})")
 
 
 if __name__ == "__main__":

@@ -468,7 +468,8 @@ void dct_coeff_destroy(dct_coeff_t *dct)
  * access_virt_barray 逐块复制到 dct_coeff_t。decode 拆分后由
  * dct_decode 阶段调用, 熵解码只在此执行一次。
  */
-int jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out)
+int jpeg_decode_to_dct(const uint8_t *data, size_t data_len,
+                       const char *filepath, dct_coeff_t **dct_out)
 {
     if (!data || data_len == 0 || !dct_out)
         return -1;
@@ -481,16 +482,21 @@ int jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_o
     jpeg_mem_src(&cinfo, data, data_len);
 
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        fprintf(stderr, "[pipe_dct_decode] JPEG 头部解析失败: %s\n",
+                filepath ? filepath : "?");
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
 
     /* 分量数感知: 1=灰度, 3=YCbCr。comp_info/coef_arrays 由 libjpeg 按
      * num_components 分配, 硬编码 3 路访问灰度图会越界读到垃圾指针;
-     * 4 分量 (CMYK/YCCK) 无法按 YCbCr 语义处理, 直接拒绝,
-     * 由 pipe_decode 的失败路径 (dct=NULL) 兜底。 */
+     * 4 分量 (CMYK/YCCK) 无法按 YCbCr 语义处理, 直接拒绝 (对齐主项目
+     * src/pipe_decode.c)。失败经 pipe_decode 的 decode_failed 标记兜底:
+     * 下游 fp/dedup/compress 静默空走, write 回退保留原图。 */
     int ncomp = cinfo.num_components;
     if (ncomp < 1 || ncomp > 3) {
+        fprintf(stderr, "[pipe_dct_decode] 不支持的分量数 %d (仅支持灰度/YCbCr), 跳过: %s\n",
+                ncomp, filepath ? filepath : "?");
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
@@ -509,6 +515,8 @@ int jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_o
 
     dct_coeff_t *dct = dct_coeff_create(blocks_w, blocks_h);
     if (!dct) {
+        fprintf(stderr, "[pipe_dct_decode] DCT 系数缓冲分配失败: %s\n",
+                filepath ? filepath : "?");
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }

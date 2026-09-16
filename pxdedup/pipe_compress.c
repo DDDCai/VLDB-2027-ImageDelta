@@ -156,7 +156,14 @@ static int serialize_cmp(const pipe_item_t *item, uint8_t **out, size_t *out_len
 
 int pipe_compress_process(pipe_item_t *item)
 {
-    if (!item || !item->image) {
+    if (!item)
+        return -1;
+
+    /* 上游 dct_decode 失败: 静默空走 (cmp_data 保持 NULL, write 回退保留原图) */
+    if (item->decode_failed)
+        return 0;
+
+    if (!item->image) {
         fprintf(stderr, "[pipe_compress] 无效条目\n");
         return -1;
     }
