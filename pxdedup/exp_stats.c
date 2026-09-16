@@ -77,10 +77,19 @@ void pxd_stats_finish(void)
 {
     g_pxd_stats.total_elapsed_us = now_us() - g_start_wall_us;
 
+    /* 指纹索引合计: fp_index_{Y,Cb,Cr}.dat 与 cmp/jpg 一样必须落盘 (恢复端
+     * 定位 non-kept 块源数据的唯一依据), 故整体压缩率把它的字节数计入输出 */
+    g_pxd_stats.fp_total_bytes = g_pxd_stats.fp_bytes[0] + g_pxd_stats.fp_bytes[1]
+                                 + g_pxd_stats.fp_bytes[2];
+
     if (!g_result_fp) return;
     FILE *fp = g_result_fp;
     char readable[64];
     format_time_readable(readable, sizeof(readable));
+
+    /* 含索引的输出总大小 (整体压缩率分子) */
+    const uint64_t output_with_index =
+        g_pxd_stats.output_total + g_pxd_stats.fp_total_bytes;
 
     fprintf(fp, "============================================================\n");
     fprintf(fp, "  实验结果报告 (PXDedup)\n");
@@ -132,28 +141,39 @@ void pxd_stats_finish(void)
     fprintf(fp, "保留原 JPEG 数:     %u\n", g_pxd_stats.fallback_images);
     fprintf(fp, "输入总大小:         %.2f MB\n",
             (double)g_pxd_stats.orig_total / (1024.0 * 1024.0));
-    fprintf(fp, "输出总大小:         %.2f MB\n",
+    fprintf(fp, "输出总大小:         %.2f MB (cmp + 保留 jpg)\n",
             (double)g_pxd_stats.output_total / (1024.0 * 1024.0));
+    fprintf(fp, "指纹索引大小:       %.2f MB (fp_index_{Y,Cb,Cr}.dat)\n",
+            (double)g_pxd_stats.fp_total_bytes / (1024.0 * 1024.0));
+    fprintf(fp, "输出总大小(含索引): %.2f MB (cmp + 保留 jpg + 指纹索引)\n",
+            (double)output_with_index / (1024.0 * 1024.0));
     fprintf(fp, "\n");
 
-    /* 压缩率 */
+    /* 压缩率: 指纹索引是恢复端必不可少的一部分, 整体压缩率计入其大小;
+     * 同时给出不含索引的口径, 便于与单纯看 cmp 大小的情况对比 */
     fprintf(fp, "--- 压缩率 ---\n");
     if (g_pxd_stats.orig_total > 0) {
-        fprintf(fp, "整体压缩率:         %.2f%% (输出/输入)\n",
-                100.0 * (double)g_pxd_stats.output_total / (double)g_pxd_stats.orig_total);
+        fprintf(fp, "整体压缩率:         %.2f%% (含指纹索引: (输出+索引)/输入)\n",
+                100.0 * (double)output_with_index / (double)g_pxd_stats.orig_total);
     }
     if (g_pxd_stats.nonbase_orig > 0) {
-        fprintf(fp, "非Base压缩率:       %.2f%% (非base输出/非base原始)\n",
+        fprintf(fp, "非Base压缩率:       %.2f%% (非base输出/非base原始, 不含索引)\n",
                 100.0 * (double)g_pxd_stats.nonbase_output / (double)g_pxd_stats.nonbase_orig);
+    }
+    if (g_pxd_stats.orig_total > 0) {
+        fprintf(fp, "整体压缩率(无索引): %.2f%% (输出/输入)\n",
+                100.0 * (double)g_pxd_stats.output_total / (double)g_pxd_stats.orig_total);
     }
     fprintf(fp, "\n");
 
     /* 指纹索引统计 */
     {
-        uint64_t idx_total = g_pxd_stats.fp_bytes[0] + g_pxd_stats.fp_bytes[1]
-                             + g_pxd_stats.fp_bytes[2];
         uint32_t entries = g_pxd_stats.fp_entries[0] + g_pxd_stats.fp_entries[1]
                            + g_pxd_stats.fp_entries[2];
+        double idx_pct = (g_pxd_stats.output_total > 0)
+                         ? 100.0 * (double)g_pxd_stats.fp_total_bytes
+                           / (double)g_pxd_stats.output_total
+                         : 0.0;
         fprintf(fp, "--- 指纹索引 ---\n");
         fprintf(fp, "Y 条目数:           %u (%.2f MB)\n",
                 g_pxd_stats.fp_entries[0], (double)g_pxd_stats.fp_bytes[0] / (1024.0 * 1024.0));
@@ -161,8 +181,8 @@ void pxd_stats_finish(void)
                 g_pxd_stats.fp_entries[1], (double)g_pxd_stats.fp_bytes[1] / (1024.0 * 1024.0));
         fprintf(fp, "Cr 条目数:          %u (%.2f MB)\n",
                 g_pxd_stats.fp_entries[2], (double)g_pxd_stats.fp_bytes[2] / (1024.0 * 1024.0));
-        fprintf(fp, "索引合计:           %u 条目 (%.2f MB)\n",
-                entries, (double)idx_total / (1024.0 * 1024.0));
+        fprintf(fp, "索引合计:           %u 条目 (%.2f MB, 占数据输出的 %.2f%%)\n",
+                entries, (double)g_pxd_stats.fp_total_bytes / (1024.0 * 1024.0), idx_pct);
         fprintf(fp, "\n");
     }
 

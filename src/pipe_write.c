@@ -10,6 +10,55 @@
 
 static const char *g_output_dir = NULL;
 
+/* ============================================================
+ *  base 图片路径记录 (仅 compass 方法)
+ *
+ *  compass 实验需要 base 图清单 (最终保留原图、未压缩的图)。write 阶段
+ *  是 base 判定的权威位置 (无差量 / 反压缩放弃均在此计入 base_images),
+ *  故在此累计 base 图片绝对路径, 流水线结束时写入
+ *  <输出目录>/base_images.txt (与 compress.log 同级, 每行一个绝对路径)。
+ * ============================================================ */
+static GPtrArray *g_base_paths    = NULL;   /* char* 元素, g_free 释放 */
+static gboolean   g_base_paths_on = FALSE;  /* 仅 compass 方法启用 */
+
+/* 记录一条 base 图片绝对路径 (write 阶段单线程调用, 无需加锁)。
+ * item->filepath 通常已是绝对路径 (pipeline 输入目录为绝对路径),
+ * 仍统一经 g_canonicalize_filename 归一化, 保证落盘恒为绝对路径 */
+static void record_base_path(const pipe_item_t *item)
+{
+    if (!g_base_paths_on || !g_base_paths) return;
+    char *abs = g_canonicalize_filename(item->filepath, NULL);
+    if (!abs) return;
+    g_ptr_array_add(g_base_paths, abs);
+}
+
+/* 流水线结束: base 图片绝对路径清单写入 <输出目录>/base_images.txt */
+static void flush_base_paths(void)
+{
+    const char *odir = g_pipeline_output_dir;
+    if (!g_base_paths || !odir) return;
+
+    char path[MAX_PATH_LEN * 2];
+    int n = snprintf(path, sizeof(path), "%s/base_images.txt", odir);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        fprintf(stderr, "[pipe_write] base 路径记录文件名过长: %s\n", odir);
+        return;
+    }
+
+    ensure_dir_exists(odir);
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "[pipe_write] 无法写入 base 路径记录: %s\n", path);
+        return;
+    }
+    for (guint i = 0; i < g_base_paths->len; i++)
+        fprintf(fp, "%s\n", (const char *)g_ptr_array_index(g_base_paths, i));
+    fclose(fp);
+
+    DPRINTF("[pipe_write] base 图片路径记录: %s (%u 条)\n",
+            path, g_base_paths->len);
+}
+
 /* 释放 item->diff 的所有中间数据 (含 compressed)。
  * write 阶段结束后 diff 中间数据已完成使命, 不再需要。
  * item 之后可能作为 base 缓存在 g_item_table 中, 提前释放可显著
@@ -42,8 +91,27 @@ static void diff_clear_all(pipe_item_t *item)
     item->diff.compressed_len = 0;
 }
 
-int pipe_write_init(void) { return 0; }
-void pipe_write_cleanup(void) { g_output_dir = NULL; }
+int pipe_write_init(void)
+{
+    /* base 图片路径记录: 仅 compass 方法启用 (实验分析用) */
+    const method_desc_t *m = method_get_current();
+    if (m && m->method_id == METHOD_COMPASS) {
+        g_base_paths = g_ptr_array_new_with_free_func(g_free);
+        g_base_paths_on = TRUE;
+    }
+    return 0;
+}
+
+void pipe_write_cleanup(void)
+{
+    if (g_base_paths) {
+        flush_base_paths();
+        g_ptr_array_free(g_base_paths, TRUE);
+        g_base_paths = NULL;
+    }
+    g_base_paths_on = FALSE;
+    g_output_dir = NULL;
+}
 
 /* cmp 头布局: magic(4) + version(2) + method_id(2) + compress_method_id(2)
  * + base_path_len(4, 偏移10, LE) + base_path(偏移14, 变长) + ... */
@@ -157,6 +225,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
             g_exp_stats.output_total += item->orig_jpg_size;  /* base 保持原样 */
             g_exp_stats.base_images++;
             g_exp_stats.total_images++;
+            record_base_path(item);       /* base 绝对路径清单 (仅 compass) */
         }
         DPRINTF("[pipe_write] base 图片, 跳过: %s\n",
                 get_filename_from_path(item->filepath));
@@ -186,6 +255,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
             g_exp_stats.base_images++;
             g_exp_stats.fallback_images++;
             g_exp_stats.total_images++;
+            record_base_path(item);       /* base 绝对路径清单 (仅 compass) */
         }
         diff_clear_all(item);
         return 0;

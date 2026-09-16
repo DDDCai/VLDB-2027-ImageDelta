@@ -214,9 +214,10 @@ x-y 【-q psnr,ssim,alex】
 压缩吞吐-恢复时延箱线图：（恢复时延要增加base的0恢复统计）
 <!-- jxl -->
 <!-- imdedup（如果特征数不是16了就得重测） -->
-pxdedup（先修恢复的潜在bug看todo，再决定恢复是否采样1000）
+<!-- pxdedup（先修恢复的潜在bug看todo，再决定恢复是否采样1000） -->
+pxdedup要算上索引大小
 <!-- mlic（重新选tiny数据集） -->
-compass（新的特征数量）
+<!-- compass（新的特征数量） -->
 compass+jxl（增加先diff判断的方法回避大量iqa）
 compass+mlic（要能够正常统计base的恢复时间，此时不再是0）
 xdelta（子项目）

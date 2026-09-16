@@ -69,7 +69,7 @@ declare -A DATASET_TOTAL_IMGS=(
 #   NUM_FEATURES=16    每张图提取的特征个数
 #   DELTA_QUANT_DIV    选择性差量: 量化系数 (diff 阶段除, restore 阶段乘回),
 #                      每轮由 QUANT_DIVS 逐个替换
-BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=16)
+BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 
 # ==================== 函数定义 ====================
 
@@ -203,20 +203,20 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         # [3/3a] 恢复: bench 法统计时延 (不生成 csv, summary 输出到
         # <数据集>/restore_results/q<量化>.txt)
         echo "[restore/bench] ${ds} (量化: ${qdiv})"
-        # "${EXP_SCRIPTS}/run_restore.sh" -B \
-        #     -d "${COMPRESS_OUT}" \
-        #     -o "${RESTORE_OUT}" \
-        #     -s "${RESTORE_RESULTS}/q${qdiv}.txt"
+        "${EXP_SCRIPTS}/run_restore.sh" -B \
+            -d "${COMPRESS_OUT}" \
+            -o "${RESTORE_OUT}" \
+            -s "${RESTORE_RESULTS}/q${qdiv}.txt"
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
         # 结果落 <数据集>/compass/iqa_results/<方法>/q<量化>.txt
         # (-b 传数据集总图片数, iqa.sh 据此算 base 图数 = 总图片数 - 恢复图片数)
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (量化: ${qdiv})"
-            # "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-            #     -b "${DATASET_TOTAL_IMGS[$ds]}" \
-            #     > "${IQA_RESULTS}/${im}/q${qdiv}.txt" 2>&1
-            # echo "  结果: ${IQA_RESULTS}/${im}/q${qdiv}.txt"
+            "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
+                -b "${DATASET_TOTAL_IMGS[$ds]}" \
+                > "${IQA_RESULTS}/${im}/q${qdiv}.txt" 2>&1
+            echo "  结果: ${IQA_RESULTS}/${im}/q${qdiv}.txt"
         done
     done
 done

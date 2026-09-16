@@ -26,7 +26,9 @@
 #   <数据集>/compress/                  压缩输出 (cmp + fp_index_*.dat, 不按量化分级, 每轮运行前清空重建)
 #   <数据集>/restore/                   bench 恢复输出 (恢复 jpg, 供 iqa, 不按量化分级, 每轮运行前清空重建)
 #   <数据集>/pxdedup/compress_results/q<量化>/  压缩实验日志 (自 exp_results 拷贝)
-#   <数据集>/pxdedup/restore_results/q<量化>.txt  bench 恢复时延箱线图统计 summary (不生成 csv)
+#   <数据集>/pxdedup/restore_results/q<量化>.txt  bench 恢复时延箱线图统计 summary (不生成 csv;
+#                                               含 base / 不含 base 两段, base 图数取自压缩报告的
+#                                               "保留原 JPEG 数", 即仅作 base 的未压缩图, 计 0ms)
 #   <数据集>/pxdedup/iqa_results/<方法>/q<量化>.txt  iqa 评估输出 (每个指定方法各一份)
 #   (results 统计结果之上套一层方法目录 pxdedup/, 与 compass 等其他方法并列,
 #    互不覆盖; 量化 = QUANT_DIVS 数组内容, 默认 2/5/8/11/14/17)
@@ -105,6 +107,32 @@ copy_newest_stats() {
     else
         echo "  警告: 未找到本次运行的 exp_results 统计文件 (${pattern})"
     fi
+}
+
+# 从压缩结果报告 (<COMPRESS_RESULTS>/*+pxdedup.txt, exp_stats 产物) 解析
+# 仅作 base 的未压缩图张数: 优先 "保留原 JPEG 数: N", 兜底 "总图片数: T" -
+# "生成 .cmp 数: M"。取目录内最新一份报告 (即本次运行刚拷贝的那份;
+# pxdedup 的 stdout 只有两行摘要, 报告不落 compress.log, 故不能像
+# run_restore.sh 那样解析日志)。成功回显数字, 失败返回非 0。
+# $1: 压缩结果目录 (<数据集>/pxdedup/compress_results/q<量化>/)
+parse_base_images() {
+    local dir="$1" report n total cmps
+    report="$(ls -t "${dir}"/*+pxdedup.txt 2>/dev/null | head -n 1 || true)"
+    if [ -z "${report}" ]; then
+        return 1
+    fi
+    n="$(sed -n 's/^保留原 JPEG 数:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${report}" | tail -n 1)"
+    if [ -z "${n}" ]; then
+        total="$(sed -n 's/^总图片数:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${report}" | tail -n 1)"
+        cmps="$(sed -n 's/^生成 \.cmp 数:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${report}" | tail -n 1)"
+        if [ -n "${total}" ] && [ -n "${cmps}" ] && [ "${total}" -ge "${cmps}" ]; then
+            n=$((total - cmps))
+        fi
+    fi
+    if [ -z "${n}" ]; then
+        return 1
+    fi
+    printf '%s' "${n}"
 }
 
 # 恢复 pxdedup.h 的量化系数为运行前原值 (经 trap EXIT 调用, 依赖 PXD_QUANT_ORIG)
@@ -254,11 +282,25 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         rm -f "${stats_marker}"
 
         # [3/3a] 恢复: bench 法统计时延 (不生成 csv, summary 输出到
-        # <数据集>/pxdedup/restore_results/q<量化>.txt)
+        # <数据集>/pxdedup/restore_results/q<量化>.txt); -b 传仅作 base 的
+        # 未压缩图张数 (压缩端保留原 JPEG, 恢复时延计 0ms), 使 summary/
+        # 控制台输出 [含 base] 与 [不含 base] (nonbase_ 前缀) 两段统计,
+        # 含 base 段与 recompress 类全量压缩方法口径一致
         echo "[restore/bench] ${ds} (量化: ${qdiv})"
-        "${BENCH_BIN}" -d "${COMPRESS_OUT}" \
-            -o "${RESTORE_OUT}" \
-            -s "${RESTORE_RESULTS}/q${qdiv}.txt"
+        base_imgs=0
+        if base_imgs="$(parse_base_images "${COMPRESS_RESULTS}")"; then
+            echo "  base 图: ${base_imgs} 张 (仅作 base 的未压缩图, 计 0ms)"
+        else
+            base_imgs=0
+            echo "  警告: 未从 ${COMPRESS_RESULTS} 的压缩报告取到 base 图数," \
+                 "按 0 计 (summary 仅统计 cmp)"
+        fi
+        bench_args=(-d "${COMPRESS_OUT}" -o "${RESTORE_OUT}"
+                    -s "${RESTORE_RESULTS}/q${qdiv}.txt")
+        if [ "${base_imgs}" -gt 0 ]; then
+            bench_args+=(-b "${base_imgs}")
+        fi
+        "${BENCH_BIN}" "${bench_args[@]}"
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
         # 结果落 <数据集>/pxdedup/iqa_results/<方法>/q<量化>.txt

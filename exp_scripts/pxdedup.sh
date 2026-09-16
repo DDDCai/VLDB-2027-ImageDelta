@@ -178,34 +178,50 @@ echo "[${STEP}/${TOTAL}] 统计..."
 
 if [ "${DO_COMPRESS}" = true ]; then
     CMP_COUNT=$(find "${OUTPUT_DIR}" -name '*.cmp' 2>/dev/null | wc -l)
-    CMP_BYTES=$(du -sb "${OUTPUT_DIR}" 2>/dev/null | awk '{print $1}')
+    # 数据字节 = cmp + 保留原图 jpg (不含指纹索引与日志)
+    CMP_BYTES=$(find "${OUTPUT_DIR}" \( -name '*.cmp' -o -iname '*.jpg' -o -iname '*.jpeg' \) \
+                     -printf '%s\n' 2>/dev/null | awk '{s += $1} END {print s + 0}')
     CMP_MB=$(awk "BEGIN {printf \"%.2f\", ${CMP_BYTES} / 1048576}")
-    if [ "${INPUT_BYTES}" -gt 0 ]; then
-        RATIO=$(echo "scale=1; ${CMP_BYTES} * 100 / ${INPUT_BYTES}" | bc)
-    else
-        RATIO="N/A"
-    fi
 else
-    CMP_COUNT=0; CMP_BYTES=0; CMP_MB="N/A"; RATIO="N/A"
+    CMP_COUNT=0; CMP_BYTES=0; CMP_MB="N/A"
 fi
 
 RESTORE_COUNT=$(find "${RESTORE_DIR}" -name '*.jpg' 2>/dev/null | wc -l)
 
-# 指纹索引大小
+# 指纹索引大小 (恢复端定位 non-kept 块的唯一依据, 与 cmp/jpg 同为必须落盘的
+# 压缩产物, 故压缩率计入其大小)
 IDX_Y_SZ=$(stat -c%s "${OUTPUT_DIR}/fp_index_Y.dat" 2>/dev/null || echo 0)
 IDX_CB_SZ=$(stat -c%s "${OUTPUT_DIR}/fp_index_Cb.dat" 2>/dev/null || echo 0)
 IDX_CR_SZ=$(stat -c%s "${OUTPUT_DIR}/fp_index_Cr.dat" 2>/dev/null || echo 0)
 IDX_TOTAL=$(( IDX_Y_SZ + IDX_CB_SZ + IDX_CR_SZ ))
 IDX_MB=$(awk "BEGIN {printf \"%.2f\", ${IDX_TOTAL} / 1048576}")
 
-# 去重统计
-if [ -f "${OUTPUT_DIR}/compress.log" ]; then
-    Y_ENTRIES=$(grep '序列化 Y:' "${OUTPUT_DIR}/compress.log" | grep -oP '\d+(?= 条)' || echo "?")
-    CB_ENTRIES=$(grep '序列化 Cb:' "${OUTPUT_DIR}/compress.log" | grep -oP '\d+(?= 条)' || echo "?")
-    CR_ENTRIES=$(grep '序列化 Cr:' "${OUTPUT_DIR}/compress.log" | grep -oP '\d+(?= 条)' || echo "?")
-    TOTAL_ENTRIES=$(( ${Y_ENTRIES:-0} + ${CB_ENTRIES:-0} + ${CR_ENTRIES:-0} ))
+# 总输出 = 数据 (cmp + 保留 jpg) + 指纹索引; 两种口径的压缩率都给出
+OUT_BYTES=$(( CMP_BYTES + IDX_TOTAL ))
+OUT_MB=$(awk "BEGIN {printf \"%.2f\", ${OUT_BYTES} / 1048576}")
+if [ "${DO_COMPRESS}" = true ] && [ "${INPUT_BYTES}" -gt 0 ]; then
+    RATIO=$(echo "scale=2; ${OUT_BYTES} * 100 / ${INPUT_BYTES}" | bc)
+    RATIO_DATA=$(echo "scale=2; ${CMP_BYTES} * 100 / ${INPUT_BYTES}" | bc)
 else
-    Y_ENTRIES="?"; CB_ENTRIES="?"; CR_ENTRIES="?"; TOTAL_ENTRIES=0
+    RATIO="N/A"; RATIO_DATA="N/A"
+fi
+
+# 去重统计: 条目数直接读 .dat 文件头的 4B 小端计数 (不依赖日志 —— 正式构建
+# DEBUG_PRINTF=0, 日志里没有序列化行)
+idx_entry_count() {
+    local n=""
+    if [ -f "$1" ]; then
+        n=$(od -An -tu4 -N4 "$1" 2>/dev/null | awk 'NR==1 {print $1 + 0}')
+    fi
+    printf '%s' "${n:-0}"
+}
+if [ "${DO_COMPRESS}" = true ]; then
+    Y_ENTRIES=$(idx_entry_count "${OUTPUT_DIR}/fp_index_Y.dat")
+    CB_ENTRIES=$(idx_entry_count "${OUTPUT_DIR}/fp_index_Cb.dat")
+    CR_ENTRIES=$(idx_entry_count "${OUTPUT_DIR}/fp_index_Cr.dat")
+    TOTAL_ENTRIES=$(( Y_ENTRIES + CB_ENTRIES + CR_ENTRIES ))
+else
+    Y_ENTRIES=0; CB_ENTRIES=0; CR_ENTRIES=0; TOTAL_ENTRIES=0
 fi
 
 # ---- 输出结果 ----
@@ -216,9 +232,11 @@ echo    "  ├──────────────────────
 if [ "${DO_COMPRESS}" = true ]; then
     printf "  │ 输入图片数:   %-5d  输出 CMP 数:  %-5d                    │\n" "${IMG_COUNT}" "${CMP_COUNT}"
     printf "  │ 输入总大小:   %-8s MB                                     │\n" "${INPUT_MB}"
-    printf "  │ CMP 总大小:   %-8s MB  (整体压缩率: %s%%)                    │\n" "${CMP_MB}" "${RATIO}"
-    [ "${IDX_TOTAL}" -gt 0 ] && printf "  │ 指纹索引:     %-8s MB  (Y:%d Cb:%d Cr:%d 条目)          │\n" \
-        "${IDX_MB}" "${Y_ENTRIES:-0}" "${CB_ENTRIES:-0}" "${CR_ENTRIES:-0}"
+    printf "  │ 数据总大小:   %-8s MB  (不含索引压缩率: %s%%)    │\n" "${CMP_MB}" "${RATIO_DATA}"
+    if [ "${IDX_TOTAL}" -gt 0 ]; then
+        printf "  │ 指纹索引:     %-8s MB  (条目明细见下方)             │\n" "${IDX_MB}"
+    fi
+    printf "  │ 输出总大小:   %-8s MB  (含索引压缩率: %s%%)      │\n" "${OUT_MB}" "${RATIO}"
 fi
 if [ "${DO_RESTORE}" = true ]; then
     printf "  │ 恢复图片数:   %-5d                                       │\n" "${RESTORE_COUNT}"

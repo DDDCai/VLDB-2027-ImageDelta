@@ -180,6 +180,12 @@ static double bench_now_ms(void)
  *  Q1/median/Q3 用线性插值分位数 (与 numpy.percentile /
  *  R quantile type-7 一致); 全部指标按所有样本计算,
  *  不做离群点检测与剔除。
+ *
+ *  口径: 去重类方法只压缩匹配上的图, 仅作 base 的未压缩图 (不产生
+ *  cmp, 恢复时延实为 0); 与全量压缩方法对比需按两种口径各出一份
+ *  统计 —— [含 base] 样本 = cmp + base 0ms 样本 (完整数据集口径),
+ *  [不含 base] 仅 cmp (旧口径)。所有 box 辅助均为 header 内 static
+ *  inline, 各 bench 按需取用 (单口径 / 两段) 不产生未使用告警。
  * ============================================================ */
 typedef struct {
     size_t  count;                       /* 样本数 */
@@ -250,20 +256,58 @@ static int bench_box_compute(const double *v, size_t n, bench_box_t *b)
     return 0;
 }
 
-/* 控制台打印 */
-static void bench_box_print(const bench_box_t *b, int fail, double wall_s)
+/* 控制台打印: tag = 口径名 (含 base / 不含 base; NULL = 不加口径标注),
+ * zero_cnt = 该口径中计 0ms 的 base 样本数 (>0 时样本构成按 cmp + base 展开) */
+static inline void bench_box_print_tag(const char *tag, const bench_box_t *b,
+                                       size_t zero_cnt, int fail, double wall_s)
 {
-    printf("\n[bench] 单图恢复时延 (ms, %zu 样本, 失败 %d, 总耗时 %.1fs):\n",
-           b->count, fail, wall_s);
+    if (tag && zero_cnt > 0)
+        printf("\n[bench] 单图恢复时延 (%s, ms, %zu 样本 = cmp %zu + base %zu,"
+               " 失败 %d, 总耗时 %.1fs):\n",
+               tag, b->count, b->count - zero_cnt, zero_cnt, fail, wall_s);
+    else if (tag)
+        printf("\n[bench] 单图恢复时延 (%s, ms, %zu 样本, 失败 %d, 总耗时 %.1fs):\n",
+               tag, b->count, fail, wall_s);
+    else
+        printf("\n[bench] 单图恢复时延 (ms, %zu 样本, 失败 %d, 总耗时 %.1fs):\n",
+               b->count, fail, wall_s);
     printf("[bench]   均值=%.3f  最小=%.3f  Q1=%.3f  中位=%.3f  Q3=%.3f  最大=%.3f\n",
            b->mean, b->vmin, b->q1, b->median, b->q3, b->vmax);
     printf("[bench]   IQR=%.3f (全部指标按所有样本计算, 不剔除离群点)\n",
            b->iqr);
 }
 
-/* summary 文件: key=value; 时延分位 + 总耗时/总吞吐统计 */
-static int bench_box_save(const char *path, const bench_box_t *b,
-                          int fail, size_t ok_imgs, double wall_s)
+/* 控制台打印 (单口径, 无口径标注) */
+static inline void bench_box_print(const bench_box_t *b, int fail, double wall_s)
+{
+    bench_box_print_tag(NULL, b, 0, fail, wall_s);
+}
+
+/* summary 单段时延统计 (key=value, 键名顺序与旧版一致)。
+ * prefix: 不含 base 段用 "nonbase_" 与含 base 段同名键并存互不覆盖 */
+static inline void bench_box_save_block(FILE *f, const bench_box_t *b,
+                                        const char *prefix,
+                                        int fail, double wall_s)
+{
+    fprintf(f, "%scount=%zu\n", prefix, b->count);
+    fprintf(f, "%sfail=%d\n", prefix, fail);
+    fprintf(f, "%swall_s=%.2f\n", prefix, wall_s);
+    fprintf(f, "%smean=%.6f\n", prefix, b->mean);
+    fprintf(f, "%smin=%.6f\n", prefix, b->vmin);
+    fprintf(f, "%sp1=%.6f\n", prefix, b->p1);
+    fprintf(f, "%sp10=%.6f\n", prefix, b->p10);
+    fprintf(f, "%sq1=%.6f\n", prefix, b->q1);
+    fprintf(f, "%smedian=%.6f\n", prefix, b->median);
+    fprintf(f, "%sq3=%.6f\n", prefix, b->q3);
+    fprintf(f, "%sp90=%.6f\n", prefix, b->p90);
+    fprintf(f, "%sp99=%.6f\n", prefix, b->p99);
+    fprintf(f, "%smax=%.6f\n", prefix, b->vmax);
+    fprintf(f, "%siqr=%.6f\n", prefix, b->iqr);
+}
+
+/* summary 文件 (单口径): 时延分位 + 总耗时/总吞吐统计 (key=value) */
+static inline int bench_box_save(const char *path, const bench_box_t *b,
+                                 int fail, size_t ok_imgs, double wall_s)
 {
     FILE *f = fopen(path, "w");
     if (!f) {
@@ -271,20 +315,7 @@ static int bench_box_save(const char *path, const bench_box_t *b,
         return -1;
     }
     fprintf(f, "# bench_restore 箱线图统计 (单位: ms, 全部按所有样本计算)\n");
-    fprintf(f, "count=%zu\n", b->count);
-    fprintf(f, "fail=%d\n", fail);
-    fprintf(f, "wall_s=%.2f\n", wall_s);
-    fprintf(f, "mean=%.6f\n", b->mean);
-    fprintf(f, "min=%.6f\n", b->vmin);
-    fprintf(f, "p1=%.6f\n", b->p1);
-    fprintf(f, "p10=%.6f\n", b->p10);
-    fprintf(f, "q1=%.6f\n", b->q1);
-    fprintf(f, "median=%.6f\n", b->median);
-    fprintf(f, "q3=%.6f\n", b->q3);
-    fprintf(f, "p90=%.6f\n", b->p90);
-    fprintf(f, "p99=%.6f\n", b->p99);
-    fprintf(f, "max=%.6f\n", b->vmax);
-    fprintf(f, "iqr=%.6f\n", b->iqr);
+    bench_box_save_block(f, b, "", fail, wall_s);
     fprintf(f, "total_time_s=%.2f\n", wall_s);
     fprintf(f, "total_images=%zu\n", ok_imgs);
     fprintf(f, "throughput_imgs_per_s=%.3f\n",
