@@ -121,7 +121,7 @@ run_single() {
 
     # 恢复 (已剥离为独立脚本 run_restore.sh: 默认批量恢复, 加 -B 为
     # bench_restore 时延基准。其他实验亦可直接调用; 取消注释以启用)
-    "${SCRIPT_DIR}/run_restore.sh" -d "${out_dir}" -o "${restore_dir}"
+    # "${SCRIPT_DIR}/run_restore.sh" -d "${out_dir}" -o "${restore_dir}"
 
     echo ""
 }

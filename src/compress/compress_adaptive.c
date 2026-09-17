@@ -175,9 +175,13 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
         }
         size_t y_len = jpeg_data_len;
         size_t header_size = CMP_MAGIC_LEN + 2 + 2 + 2;
+        /* 尾部布局须与 write_cmp_selective_data 实际写入一致:
+         *   kept_bitmap: u32 stored + u32 orig + kbmp_stored
+         *   kept_jpeg / Y残差 / Cb残差 / Cr残差: 各 1 个长度字段 (数据体为 0)
+         * (原式按 5 个 u32 + 8 计数, 比实际多 4 字节 -> cmp 尾部多 4 B 垃圾) */
         size_t total_len = header_size + 4 + base_path_len + 4 + jhead_len + 12 + 4 + 2
-                         + 4 + y_len + 4 + 0 + 4 + 0 + 4 + 4 + 4 + 4 + 4
-                         + 8 + kbmp_stored;
+                         + 4 + y_len + 4 + 0 + 4 + 0
+                         + 8 + kbmp_stored + 4 + 4 + 4 + 4;
         uint8_t *combined = g_malloc(total_len);
         if (!combined) { g_free(bmp_payload); g_free(jpeg_data); return -1; }
         size_t off = 0;

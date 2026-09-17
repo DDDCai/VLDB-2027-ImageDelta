@@ -383,11 +383,17 @@ void exp_stats_finish(void)
             g_exp_stats.sec_commands + g_exp_stats.sec_unique_jpeg;
 
         fprintf(fp, "============================================================\n");
-        fprintf(fp, "  cmp文件各部分空间占比统计 (非base图片数: %d)\n",
-                g_exp_stats.sec_file_count);
+        fprintf(fp, "  cmp文件各部分空间占比统计 (compress 阶段口径)\n");
         fprintf(fp, "============================================================\n");
         double total_mb = (double)sec_total / (1024.0 * 1024.0);
-        fprintf(fp, "  cmp 数据总量: %.2f MB\n", total_mb);
+        double landed_mb = (double)g_exp_stats.nonbase_output / (1024.0 * 1024.0);
+        fprintf(fp, "  统计记录数: %d 张 (compress 阶段产出 cmp 的图片数, 含随后放弃压缩的 %u 张,\n",
+                g_exp_stats.sec_file_count, g_exp_stats.fallback_images);
+        fprintf(fp, "              不等于最终非base图片数 %u)\n", g_exp_stats.nonbase_images);
+        fprintf(fp, "  分项合计:   %.2f MB (仅 compress 阶段各段字节之和; base_path 为改写前长度)\n",
+                total_mb);
+        fprintf(fp, "  实际落盘:   %.2f MB (write 口径: 非base图片 %u 张的 .cmp 字节)\n",
+                landed_mb, g_exp_stats.nonbase_images);
         fprintf(fp, "  %-20s %14s %10s\n", "部分", "大小 (bytes)", "占比");
         fprintf(fp, "  %-20s %14s %10s\n", "--------------------", "--------------", "----------");
 
@@ -414,6 +420,9 @@ void exp_stats_finish(void)
         PRINT_SEC("unique_jpeg", sec_unique_jpeg);
 
         #undef PRINT_SEC
+        fprintf(fp, "  注: 占比相对分项合计; 某段数据体为 0 时该行仅含其长度字段\n");
+        fprintf(fp, "      (如 Cb/Cr 压缩差量、三路 DCT 残差); base_path 为 compress 阶段\n");
+        fprintf(fp, "      记录的 base 原图路径, write 阶段可能改写为 base 的 .cmp 路径\n");
         fprintf(fp, "\n");
     }
 

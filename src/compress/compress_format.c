@@ -184,8 +184,9 @@ void finalize_compress(pipe_item_t *item, uint8_t *combined, size_t total_len,
         CMP_MAGIC_LEN + 2 + 2 + 2 + 4 + 4 + 12 + 6,
         base_path_len, jhead_len,
         4 + y_comp_len, 4 + cb_comp_len, 4 + cr_comp_len,
-        /* kept_bitmap 段含双长度字段 (u32 stored + u32 orig) */
-        (kbmp_len > 0 ? 8 + kbmp_len : 4), 4 + kjpeg_len,
+        /* kept_bitmap 段含双长度字段 (u32 stored + u32 orig);
+         * 载荷为空时两个长度字段仍写入, 口径与写入端一致 (恒 8 + 载荷) */
+        8 + kbmp_len, 4 + kjpeg_len,
         4 + yr_comp_len, 4 + cbr_comp_len, 4 + crr_comp_len,
         0, 0);
 

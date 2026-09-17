@@ -179,6 +179,11 @@ void exp_stats_diff_hist_add(const uint8_t *data, size_t len);
 
 /**
  * exp_stats_section_add - 累加 cmp 各部分大小 (替代原 #if DEBUG_SECTION_SIZE 块)
+ *
+ * 口径: 每段 = 该段实际写入字节数 (含段自身的长度字段; 数据体为空时段
+ * 仍计入其长度字段)。@header 只含固定字段 (magic/version/method/cmid +
+ * 两个长度字段 + 块尺寸 [+ 偏移/flags, 视压缩器格式]), 不含 base_path 与
+ * jpeg_head 本体; 二者分别由 @base_path / @jpeg_head 统计。
  * @header, @base_path, ... : 各部分大小
  */
 void exp_stats_section_add(uint64_t header, uint64_t base_path, uint64_t jpeg_head,

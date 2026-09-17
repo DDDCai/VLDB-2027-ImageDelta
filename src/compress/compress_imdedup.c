@@ -318,9 +318,11 @@ int compress_imdedup_process(pipe_item_t *item)
         memcpy(item->output_path + blen, ".cmp", 5);  /* 含 '\0' */
     }
 
-    /* 累积各部分大小统计 (IMDEDUP) */
+    /* 累积各部分大小统计 (IMDEDUP): header 只计固定字段 (magic/version/method/
+     * cmid + 两个长度字段 + 块尺寸; 本格式无偏移/flags), base_path 与 jpeg_head
+     * 本体由各自的行统计, 避免在 header 行重复累计 */
     exp_stats_section_add(
-        CMP_MAGIC_LEN + 2 + 2 + 2 + 4 + base_path_len + 4 + jhead_len + 12,
+        CMP_MAGIC_LEN + 2 + 2 + 2 + 4 + 4 + 12,
         base_path_len, jhead_len,
         0, 0, 0,  /* y/cb/cr_diff */
         0, 0,     /* kept_bitmap, kept_jpeg */
