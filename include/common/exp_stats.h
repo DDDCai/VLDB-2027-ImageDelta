@@ -97,6 +97,13 @@ typedef struct {
     int      diff_file_count;           /* 已统计的非base图片数 */
     int      diff_dist_enabled;         /* 是否启用差量分布统计 */
 
+    /* (4d) jpeg_head xdelta 差量化 (v8, compress 阶段口径):
+     * 仅统计实际采用差量存储的 cmp (收益不足门槛者回退原样,
+     * 不在此计数)。stored 含 4B 原长字段。 */
+    uint32_t jhead_delta_images;      /* 采用差量 head 的 cmp 数 */
+    uint64_t jhead_delta_raw_bytes;   /* 差量化 head 的原始字节合计 */
+    uint64_t jhead_delta_stored_bytes;/* 差量化 head 的落盘字节合计 */
+
     /* 调试统计: cmp 各部分占比 (DEBUG_SECTION_SIZE) */
     uint64_t sec_header;
     uint64_t sec_base_path;

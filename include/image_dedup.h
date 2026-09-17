@@ -125,7 +125,23 @@ extern compress_mode_t g_compress_mode;
 /* cmp 文件格式常量 */
 #define CMP_MAGIC       "IDED"
 #define CMP_MAGIC_LEN   4
-#define CMP_VERSION     7          /* v7: 新项目格式, 统一 diff_t */
+/* v8: jpeg_head 可按 base head 差量化存储 (jhead_len 字段最高位置 1,
+ *     随后 u32 原始长度 + xdelta 载荷, 见 jhead_delta.h);
+ * v7: 新项目格式, 统一 diff_t */
+#define CMP_VERSION     8
+
+/* jpeg_head 差量化标记: jhead_len 长度字段的最高位。置 1 时该字段低
+ * 31 位为 xdelta 载荷长度, 后跟 u32 原始 head 长度再接载荷本体;
+ * 未置位 (旧文件/无收益回退) 时语义与 v7 完全一致 (原样 head)。 */
+#define CMP_JHEAD_DELTA_FLAG  0x80000000u
+
+/* jpeg_head 差量收益门槛: 存储形态 (4B 原长字段 + xdelta 载荷) 必须
+ * 比 head 原始字节数至少节省 1/N (N = JHEAD_DELTA_MIN_GAIN_DIV),
+ * 否则视为"没有明显变小", 回退原样存储 (无意义压缩保护, 对齐
+ * pipe_xdelta.c 的反压缩思想: 差量不小于原文件即放弃)。 */
+#ifndef JHEAD_DELTA_MIN_GAIN_DIV
+#define JHEAD_DELTA_MIN_GAIN_DIV  8
+#endif
 
 /* cmp flags 位掩码 (bit0 历史上为 PIXEL_LAYOUT_OPTIMIZED, 功能已移除, 不再使用) */
 #define CMP_FLAG_ADAPTIVE_DCT_SUB        0x0002  /* 自适应方法使用了 DCT_SUB 路径 */
@@ -355,6 +371,11 @@ struct pipe_item_s {
     const char *output_dir;
     uint8_t  *jpeg_head;
     size_t    jpeg_head_len;
+    /* jpeg_head 的 xdelta 差量载荷 (diff 阶段以 base head 为源编码, 收益
+     * 达 JHEAD_DELTA_MIN_GAIN_DIV 门槛才保留): compress 阶段写入 cmp,
+     * write 阶段随 diff 中间数据释放。NULL/0 = 无差量, 原样存储。 */
+    uint8_t  *jpeg_head_delta;
+    size_t    jpeg_head_delta_len;
     size_t    orig_jpg_size;
     /* LRU 链节点 (search_item_table.c 的 g_lru 维护): 在 g_item_table
      * 中 ⟺ 非空。store/hold 移到链头 (链头 = 最近访问), 逐出/remove
@@ -619,6 +640,12 @@ typedef struct {
     char     base_path[MAX_PATH_LEN];
     uint8_t *jpeg_head;
     size_t   jpeg_head_len;
+    /* jpeg_head 差量化 (v8): is_delta=1 时 jpeg_head/jpeg_head_len 为
+     * xdelta 载荷 (以 base 的 head 为源), 原始长度见 jpeg_head_orig_len;
+     * 差量在本层恢复入口 (restore_single_ex) 用 base 产物 head 解码并
+     * 原位替换, 下游各恢复函数看到的恒为解码后的原始 head */
+    int      jpeg_head_is_delta;
+    uint32_t jpeg_head_orig_len;
     uint8_t  ncomp;             /* head 分量数 (解析时采集): 1=灰度, 3=YCbCr */
     int      cur_blocks_w[3];
     int      cur_blocks_h[3];

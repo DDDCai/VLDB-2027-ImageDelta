@@ -4,11 +4,24 @@
 #include "compress_common.h"
 
 /**
+ * jhead_stored_size - jpeg_head 段数据体的实际落盘字节数
+ *
+ * 差量化时 = 4B 原长字段 + xdelta 载荷; 否则 = head 原始长度。
+ * 供调用方计算 total_len 与 finalize_compress 统计 (段数据体口径,
+ * 不含段自身的 jhead_len 长度字段——后者已计入 header 固定部分)。
+ */
+uint32_t jhead_stored_size(const pipe_item_t *item)
+{
+    if (item->jpeg_head_delta && item->jpeg_head_delta_len > 0)
+        return (uint32_t)(4 + item->jpeg_head_delta_len);
+    return (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+}
+
+/**
  * write_cmp_header - 写入 cmp 文件头部
  */
 void write_cmp_header(uint8_t *combined, pipe_item_t *item,
-                     uint32_t base_path_len, uint32_t jhead_len,
-                     size_t *offset)
+                     uint32_t base_path_len, size_t *offset)
 {
     const method_desc_t *m = method_get_current();
 
@@ -22,11 +35,30 @@ void write_cmp_header(uint8_t *combined, pipe_item_t *item,
     write_u32_le(combined + *offset, base_path_len);        *offset += 4;
     memcpy(combined + *offset, item->match_filepath, base_path_len); *offset += base_path_len;
 
-    /* JPEG 头部 */
-    write_u32_le(combined + *offset, jhead_len);            *offset += 4;
-    if (jhead_len > 0 && item->jpeg_head) {
-        memcpy(combined + *offset, item->jpeg_head, jhead_len);
-        *offset += jhead_len;
+    /* JPEG 头部: diff 阶段差量化且有收益时, jhead_len 高位置 1 标记,
+     * 后跟 u32 原始 head 长度 + xdelta 载荷 (以 base head 为源); 恢复端
+     * 经 base 产物 head 解码 (见 jhead_delta.h)。否则原样存储。 */
+    if (item->jpeg_head_delta && item->jpeg_head_delta_len > 0) {
+        write_u32_le(combined + *offset,
+                     CMP_JHEAD_DELTA_FLAG | (uint32_t)item->jpeg_head_delta_len);
+        *offset += 4;
+        write_u32_le(combined + *offset, (uint32_t)item->jpeg_head_len);
+        *offset += 4;
+        memcpy(combined + *offset, item->jpeg_head_delta,
+               item->jpeg_head_delta_len);
+        *offset += item->jpeg_head_delta_len;
+
+        /* 统计 (compress 阶段口径, 与 sec_* 系列一致) */
+        g_exp_stats.jhead_delta_images++;
+        g_exp_stats.jhead_delta_raw_bytes    += item->jpeg_head_len;
+        g_exp_stats.jhead_delta_stored_bytes += 4 + item->jpeg_head_delta_len;
+    } else {
+        uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+        write_u32_le(combined + *offset, jhead_len);            *offset += 4;
+        if (jhead_len > 0 && item->jpeg_head) {
+            memcpy(combined + *offset, item->jpeg_head, jhead_len);
+            *offset += jhead_len;
+        }
     }
 
     /* cur 的块结构 */

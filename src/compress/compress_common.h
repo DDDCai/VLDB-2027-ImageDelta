@@ -64,8 +64,10 @@ uint8_t *rle_decode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len);
 uint8_t *encode_kept_bitmap(const pipe_item_t *item, uint32_t *out_len);
 
 /* cmp 文件格式写入函数 (来自 compress_format.c) */
+/* jpeg_head 段数据体落盘大小 (差量化时含 4B 原长字段, 见 jhead_stored_size) */
+uint32_t jhead_stored_size(const pipe_item_t *item);
 void write_cmp_header(uint8_t *combined, pipe_item_t *item,
-                     uint32_t base_path_len, uint32_t jhead_len, size_t *offset);
+                     uint32_t base_path_len, size_t *offset);
 void write_cmp_diff_data(uint8_t *combined,
                         uint8_t *y_comp, size_t y_comp_len,
                         uint8_t *cb_comp, size_t cb_comp_len,

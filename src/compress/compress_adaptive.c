@@ -166,7 +166,7 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
     /* CMP 组装 (完整 JPEG 存 y_comp, kept_bitmap 存超范围块标记) */
     {
         uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
-        uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+        uint32_t jhead_len = jhead_stored_size(item);   /* 差量化时含 4B 原长 */
         uint32_t kbmp_stored = 0;
         uint8_t *bmp_payload = encode_kept_bitmap(item, &kbmp_stored);
         if (!bmp_payload && item->diff.kept_bitmap_len > 0) {
@@ -185,7 +185,7 @@ int compress_adaptive_dct_sub(pipe_item_t *item, const char *filename)
         uint8_t *combined = g_malloc(total_len);
         if (!combined) { g_free(bmp_payload); g_free(jpeg_data); return -1; }
         size_t off = 0;
-        write_cmp_header(combined, item, base_path_len, jhead_len, &off);
+        write_cmp_header(combined, item, base_path_len, &off);
         write_cmp_diff_data(combined, jpeg_data, y_len, NULL, 0, NULL, 0, &off);
         write_cmp_selective_data(combined, item, bmp_payload, kbmp_stored, 0,
                                 NULL, 0, NULL, 0, NULL, 0, &off);
@@ -229,7 +229,7 @@ int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
     }
 
     uint32_t base_path_len = (uint32_t)strlen(item->match_filepath);
-    uint32_t jhead_len = (uint32_t)(item->jpeg_head ? item->jpeg_head_len : 0);
+    uint32_t jhead_len = jhead_stored_size(item);   /* 差量化时含 4B 原长 */
     uint32_t kbmp_stored = 0;
     uint8_t *bmp_payload = encode_kept_bitmap(item, &kbmp_stored);
     if (!bmp_payload && item->diff.kept_bitmap_len > 0) {
@@ -252,7 +252,7 @@ int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
     }
 
     size_t offset = 0;
-    write_cmp_header(combined, item, base_path_len, jhead_len, &offset);
+    write_cmp_header(combined, item, base_path_len, &offset);
     write_cmp_diff_data(combined, y_comp, y_comp_len, cb_comp, cb_comp_len,
                         cr_comp, cr_comp_len, &offset);
     write_cmp_selective_data(combined, item, bmp_payload, kbmp_stored, kjpeg_len,
