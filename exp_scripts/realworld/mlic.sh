@@ -48,6 +48,32 @@ RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
 BENCH_BIN="${PROJECT_ROOT}/bin/bench_restore_recompress"
 EXP_RESULTS_DIR="${PROJECT_ROOT}/exp_results"
 
+# AI 模型 (MLIC++) Python 子进程使用的 GPU: 本机为多用户共享, 各卡占用与可见
+# 卡数会随时变化, 写死卡号不可靠 —— 未显式指定 CUDA_VISIBLE_DEVICES 时自动选择
+# 当前空闲显存最多的卡; 需要固定卡号时自行设置环境变量覆盖 (如 =0 或 =2,3)
+GPU_FREE_HINT=""
+if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    if command -v nvidia-smi > /dev/null 2>&1; then
+        # 取 index 与 memory.free, awk 一趟算出最大空闲卡 (避免管道给 head 触发 SIGPIPE)
+        _gpu_pick="$(nvidia-smi --query-gpu=index,memory.free \
+                        --format=csv,noheader,nounits 2>/dev/null \
+                     | awk -F', *' 'NR == 1 || $2 + 0 > best { best = $2 + 0; idx = $1 }
+                                    END { if (NR > 0) printf "%s %d", idx, best }' || true)"
+        if [ -n "${_gpu_pick}" ]; then
+            _gpu_idx="${_gpu_pick%% *}"
+            _gpu_free="${_gpu_pick##* }"
+            export CUDA_VISIBLE_DEVICES="${_gpu_idx}"
+            GPU_FREE_HINT="${_gpu_free} MiB 空闲"
+            # MLIC++ 1080p 推理峰值约 2 GiB, 留一倍余量
+            if [ "${_gpu_free}" -lt 4096 ]; then
+                echo "警告: 自动选择的 GPU ${_gpu_idx} 仅 ${_gpu_free} MiB 空闲, 可能 OOM" >&2
+            fi
+        fi
+    else
+        echo "警告: 未找到 nvidia-smi, 无法自动选择 GPU" >&2
+    fi
+fi
+
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序, 路径用户可用 -d 挑选)
 ALL_DATASET_NAMES=(seed-data-edit imagepulsev2 mix)
 declare -A DATASET_PATHS=(
@@ -171,6 +197,7 @@ echo "质量等级: ${QUALITIES[*]} (mlic -q)"
 echo "IQA 方法: ${IQA_METHODS[*]}"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
+echo "GPU:      CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<未设置>}${GPU_FREE_HINT:+ (${GPU_FREE_HINT})}"
 
 # ---- 编译: recompress 质量等级为运行时参数, 整个实验只编译一次 ----
 echo ""

@@ -53,6 +53,10 @@ IQA_BIN="${IQA_BIN_DIR}/iqa"
 IQA_BUILD_STAMP="${IQA_BIN_DIR}/.build_flags"
 JPEG_TURBO_DIR="${PROJECT_ROOT}/libjpeg-turbo-1.5.2/install-simd"
 
+# LPIPS 类方法 (alex/vgg/squeeze) 使用的 Python 解释器: 需带 torch/torchvision/lpips,
+# 默认 python3; 可用环境变量 IQA_PYTHON 覆盖 (如 conda 环境中的解释器路径)
+IQA_PYTHON="${IQA_PYTHON:-python3}"
+
 INPUT_DIR=""
 ORIG_DIR=""
 METHOD=""
@@ -384,8 +388,8 @@ case "${METHOD}" in
         fi
         ;;
     alex|vgg|squeeze)
-        if ! command -v python3 &> /dev/null; then
-            echo "错误: 需要 python3"
+        if ! command -v "${IQA_PYTHON}" &> /dev/null; then
+            echo "错误: 需要 Python 解释器 (${IQA_PYTHON}, 可用 IQA_PYTHON 指定)"
             exit 1
         fi
         ;;
@@ -493,10 +497,10 @@ case "${METHOD}" in
         base_arg=()
         [ "${BASE_BYTES}" = 1 ] && base_arg=(--base-bytes)
         if [ "${VERBOSE}" = 1 ]; then
-            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose \
+            "${IQA_PYTHON}" "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose \
                 ${base_arg[@]+"${base_arg[@]}"} | tee "${TMP_OUT}"
         else
-            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose \
+            "${IQA_PYTHON}" "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose \
                 ${base_arg[@]+"${base_arg[@]}"} > "${TMP_OUT}"
             grep -v ' = ' "${TMP_OUT}" || true
         fi

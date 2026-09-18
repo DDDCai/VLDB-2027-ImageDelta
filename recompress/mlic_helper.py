@@ -115,6 +115,10 @@ def make_model(models_dir, quality):
         nk = nk.replace('entropy_bottleneck._factor', 'entropy_bottleneck.factors.')
         sd[nk] = v
     model.load_state_dict(sd)
+    # 有 GPU 则放到 GPU 上推理 (与 pants_helper.py 一致);
+    # 放在 update() 之前, 与 compressai 惯例 (.to(device) -> update()) 相同
+    if torch.cuda.is_available():
+        model = model.cuda()
     model.update()
     model.eval()
     return model
@@ -174,6 +178,10 @@ def compress_core(model, stdout, arr, w, h):
     arr = arr.transpose(2, 0, 1).astype(np.float32) / 255.0
     x = torch.from_numpy(arr).unsqueeze(0)
     x = pad_to_multiple(x, PAD)
+
+    # 输入需与模型同设备 (有 GPU 时模型在 GPU 上)
+    if torch.cuda.is_available():
+        x = x.cuda()
 
     with torch.no_grad():
         out = model.compress(x)
@@ -291,6 +299,8 @@ def main():
         sys.exit(1)
 
     model = make_model(models_dir, quality)
+    sys.stderr.write(f"[mlic_helper] 推理设备: {next(model.parameters()).device}\n")
+    sys.stderr.flush()
     init_shm()
 
     # 就绪信号

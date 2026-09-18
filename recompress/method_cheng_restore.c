@@ -23,7 +23,9 @@
 
 #define CHENG_MAGIC  0x474E4843  /* "CHNG" LE */
 
+#ifndef PYTHON_BIN
 #define PYTHON_BIN      "/usr/local/bin/python3"
+#endif
 #ifndef CHENG_SCRIPT
 #define CHENG_SCRIPT     "pants_helper.py"
 #endif

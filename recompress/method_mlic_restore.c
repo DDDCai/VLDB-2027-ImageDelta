@@ -36,7 +36,9 @@
 #define MLIC_SHM_SIZE       (256 * 1024 * 1024)
 #endif
 
+#ifndef PYTHON_BIN
 #define PYTHON_BIN          "/usr/local/bin/python3"
+#endif
 #ifndef MLIC_SCRIPT
 #define MLIC_SCRIPT          "mlic_helper.py"
 #endif

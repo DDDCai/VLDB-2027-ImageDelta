@@ -6,7 +6,13 @@ PROJECT_ROOT = $(abspath ..)
 
 DEBUG_PRINTF ?= 0
 
+# AI 重压缩 (cheng/mlic) 子进程用的 Python 解释器: 必须带 torch/numpy
+# (本机为 conda sdxl 环境, 系统 python3 无 torch)。
+# 覆盖方式: make -C recompress AI_PYTHON=/path/to/python 或环境变量
+AI_PYTHON ?= /home/dc/miniconda3/envs/sdxl/bin/python
+
 CFLAGS   = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
+           -DPYTHON_BIN=\"$(AI_PYTHON)\" \
            -DCHENG_SCRIPT=\"$(CURDIR)/pants_helper.py\" \
            -DMLIC_SCRIPT=\"$(CURDIR)/mlic_helper.py\" \
            -DMLIC_MODELS_DIR=\"$(CURDIR)/models\" \
