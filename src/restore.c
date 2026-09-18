@@ -36,6 +36,18 @@
  * 推导 base 的相对路径 (输出命名用) */
 static char g_restore_input_dir[MAX_PATH_LEN];
 
+/* bench_abs_delta 统计钩子 (默认 NULL, 常规恢复零开销): 非空时每个
+ * 顶层恢复请求成功后回调一次 (见 restore_single_ex 内调用点), 传参为
+ * 重编码前内存还原像素 (SQ/旋转路径三平面 image_t; DCT_SUB 路径为
+ * NULL, 改传重建 DCT) 与 rel 路径。钩子只读, 不取得所有权。 */
+void (*restore_stats_hook)(const char *rel_path, const image_t *img,
+                           const dct_coeff_t *dct) = NULL;
+
+/* 顶层恢复图 JPEG 编码落盘开关 (默认 1 = 常规恢复语义)。置 0 后顶层
+ * 同中间图一样只产出内存产物 (enc_path = NULL), 跳过 "重编码 + 写盘"
+ * ——bench_abs_delta 的统计口径本就是重编码前像素, 编码落盘纯属开销 */
+int g_restore_write_top = 1;
+
 static int is_cmp_file(const char *name);
 
 /* ============================================================
@@ -342,6 +354,13 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     if (ret == 0) {
         rset_add(rel_path);
 
+        /* 统计钩子 (bench_abs_delta): 仅顶层请求 (depth == 0) 触发一次,
+         * 在产物包装/释放之前回调 —— out_img/out_dct 此刻仍指向有效数据。
+         * out_img = 重编码前内存还原像素 (SQ/旋转路径), 跳过落盘开关下
+         * 它是恢复结果的唯一产出形态 */
+        if (depth == 0 && restore_stats_hook)
+            restore_stats_hook(rel_path, out_img, out_dct);
+
         /* 包装内存产物交付父层 (out_product 为 NULL 时无人消费, 直接释放) */
         if (out_product) {
             restore_product_t *p = calloc(1, sizeof(*p));
@@ -506,7 +525,10 @@ static void restore_run_one(const char *full_path, const char *rel,
                             int *count, int *skipped, int *errors)
 {
     restore_product_t *prod = NULL;   /* 顶层产物无人消费, 立即释放 */
-    int r = restore_single_ex(full_path, rel, output_dir, 0, 1, &prod);
+    /* 顶层编码落盘受 g_restore_write_top 控制 (默认 1 = 常规语义;
+     * bench_abs_delta 置 0 跳过重编码与写盘, 统计止于内存还原像素) */
+    int r = restore_single_ex(full_path, rel, output_dir, 0,
+                              g_restore_write_top, &prod);
     product_free(prod);
     if (r < 0) {
         fprintf(stderr, "[restore] 恢复失败: %s\n", full_path);

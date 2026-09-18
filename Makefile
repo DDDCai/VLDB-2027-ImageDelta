@@ -114,7 +114,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean clangd iqa bench_restore bench_abs_delta bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -136,6 +136,19 @@ bench_restore: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_OBJ) | dirs
 	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
 
 $(OBJ_DIR)/bench_restore.o: $(BENCH_SRC) $(BUILD_FLAGS_STAMP)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 恢复像素绝对差量统计 bench (compass pixel 模式 abs_delta 实验):
+# 同 bench_restore 复用主程序全部对象, 仅替换 main。顶层恢复跳过
+# 重编码与落盘 (g_restore_write_top=0), 统计在重编码前的内存还原
+# 像素上完成 (restore_stats_hook 回调), 免去编码/写盘开销
+BENCH_AD_SRC = bench/bench_abs_delta.c
+BENCH_AD_OBJ = $(OBJ_DIR)/bench_abs_delta.o
+
+bench_abs_delta: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_AD_OBJ) | dirs
+	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
+
+$(OBJ_DIR)/bench_abs_delta.o: $(BENCH_AD_SRC) $(BUILD_FLAGS_STAMP)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # ------------------------------------------------------------

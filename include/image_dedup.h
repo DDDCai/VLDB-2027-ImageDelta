@@ -611,6 +611,18 @@ extern const char *g_pipeline_output_dir;
 
 int restore_run(const char *input_dir, const char *output_dir);
 
+/* bench_abs_delta 统计钩子 (restore.c 定义, 默认 NULL): 非空时每个顶层
+ * 恢复请求成功后回调一次, 传参为重编码前的内存还原像素 (SQ/旋转路径
+ * 三平面 image_t; DCT_SUB 路径为 NULL, 改传重建 DCT) 与 rel 路径。
+ * 钩子只读, 不取得所有权。 */
+extern void (*restore_stats_hook)(const char *rel_path, const image_t *img,
+                                  const dct_coeff_t *dct);
+
+/* 顶层恢复图 JPEG 编码落盘开关 (restore.c 定义, 默认 1 = 常规恢复语义;
+ * bench_abs_delta 置 0: 顶层恢复只产出内存像素供统计, 跳过重编码与
+ * 落盘——统计口径本就是重编码前像素, 编码写盘纯属开销) */
+extern int g_restore_write_top;
+
 /* cmp 数据解析结构 (统一, 供恢复模式使用) */
 typedef struct {
     uint16_t version;
