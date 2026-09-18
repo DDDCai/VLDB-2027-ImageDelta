@@ -420,20 +420,6 @@ void exp_stats_finish(void)
         PRINT_SEC("unique_jpeg", sec_unique_jpeg);
 
         #undef PRINT_SEC
-
-        /* jpeg_head xdelta 差量化效果 (v8): 上表 jpeg_head 行为全部
-         * head 的落盘字节 (差量 + 原样), 此处单列差量化部分的收益 */
-        if (g_exp_stats.jhead_delta_images > 0) {
-            fprintf(fp, "  jpeg_head xdelta差量:  %u 张 (原始 %llu -> 存储 %llu bytes",
-                    g_exp_stats.jhead_delta_images,
-                    (unsigned long long)g_exp_stats.jhead_delta_raw_bytes,
-                    (unsigned long long)g_exp_stats.jhead_delta_stored_bytes);
-            if (g_exp_stats.jhead_delta_raw_bytes > 0)
-                fprintf(fp, ", 节省 %.1f%%", 100.0 * (1.0 -
-                        (double)g_exp_stats.jhead_delta_stored_bytes /
-                        (double)g_exp_stats.jhead_delta_raw_bytes));
-            fprintf(fp, ")\n");
-        }
         fprintf(fp, "  注: 占比相对分项合计; 某段数据体为 0 时该行仅含其长度字段\n");
         fprintf(fp, "      (如 Cb/Cr 压缩差量、三路 DCT 残差); base_path 为 compress 阶段\n");
         fprintf(fp, "      记录的 base 原图路径, write 阶段可能改写为 base 的 .cmp 路径\n");

@@ -30,7 +30,6 @@ void pipe_item_destroy(pipe_item_t *item)
     if (item->image) image_destroy(item->image);
     if (item->dct)   dct_coeff_destroy(item->dct);
     g_free(item->jpeg_head);
-    g_free(item->jpeg_head_delta);
 
     /* 释放线性变换候选集 (select 阶段消费后置 NULL; 未消费时兜底释放) */
     g_free(item->candidates);

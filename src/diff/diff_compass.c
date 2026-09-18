@@ -21,7 +21,6 @@
 #include <stdio.h>
 #include <string.h>
 #include "diff_common.h"
-#include "common/jhead_delta.h"
 
 /* 复用 adaptive 的共享路径 */
 extern int diff_adaptive_dct_sub(pipe_item_t *item, pipe_item_t *base_item,
@@ -153,10 +152,6 @@ int diff_compass_process(pipe_item_t *item)
         } else {
             ret = diff_adaptive_signed_quant(item, base_item, offset_x_px, offset_y_px);
         }
-        /* head 差量化: base head 为源 (旋转/翻转只作用于像素, head 不变),
-         * 门控与收益检查在 jhead_delta_encode 内部, 失败静默回退原样存储 */
-        if (ret == 0)
-            jhead_delta_encode(item, base_item);
         pipe_search_put_item(base_item);
         return ret;
     }
@@ -181,10 +176,6 @@ int diff_compass_process(pipe_item_t *item)
     item->diff.flags |= ((uint16_t)flip << CMP_FLAG_COMPASS_FLIP_SHIFT);
 
     image_destroy(base_t);
-    /* head 差量化: 旋转路径仍以 base 的原 head 为源 (恢复端 base 产物
-     * 的 head 不经旋转变换), 见 jhead_delta.h 的正确性注释 */
-    if (ret == 0)
-        jhead_delta_encode(item, base_item);
     pipe_search_put_item(base_item);
     return ret;
 }

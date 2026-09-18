@@ -1,12 +1,8 @@
 CC = gcc
 # libjpeg-turbo 统一固定使用 SIMD 版 (不受 USE_SIMD 控制, 恒为加速版)
 JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install-simd
-# xdelta3 预编译库 (xdelta/third_party/libxdelta.a): jpeg_head 差量化用
-# (xd3_encode_memory / xd3_decode_memory, 见 src/common/jhead_delta.c);
-# 复用 xdelta 子项目的 third_party 构建产物, 依赖 liblzma
-XDELTA_LIB_DIR = xdelta/third_party
-CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(XDELTA_LIB_DIR) -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
-LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd -L$(XDELTA_LIB_DIR) -lxdelta -llzma $(shell pkg-config --libs glib-2.0)
+CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
+LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0)
 
 PROJECT_ROOT ?= $(shell pwd)
 
@@ -70,7 +66,6 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/common/image_utils.c \
        $(SRC_DIR)/common/utils.c \
        $(SRC_DIR)/common/exp_stats.c \
-       $(SRC_DIR)/common/jhead_delta.c \
        $(SRC_DIR)/common/selective_common.c \
        $(SRC_DIR)/feature/feature_common.c \
        $(SRC_DIR)/feature/feature_window.c \

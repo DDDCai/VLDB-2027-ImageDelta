@@ -20,7 +20,6 @@
 #include <jpeglib.h>
 #include "image_dedup.h"
 #include "common/image_utils.h"
-#include "common/jhead_delta.h"
 #include "restore/restore_common.h"
 #include "restore/restore_methods.h"
 
@@ -242,35 +241,6 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
             cmp_data_free(&cmp);
             return -1;
         }
-    }
-
-    /* v8: jpeg_head 以 base head 为源差量化存储 (CMP_JHEAD_DELTA_FLAG)
-     * 时, 在此解码并原位替换——下游各恢复函数看到的恒为原始 head。
-     * 解码源 base_prod->head 与压缩端 diff 阶段的 base_item->jpeg_head
-     * 逐字节一致 (门控见 jhead_delta.h); 流内 adler32 由解码端自动
-     * 校验, 源不符即报错。 */
-    if (cmp.jpeg_head_is_delta) {
-        uint8_t *head = NULL;
-        if (jhead_xdelta_decode(cmp.jpeg_head, cmp.jpeg_head_len,
-                                 cmp.jpeg_head_orig_len,
-                                 base_prod->head, base_prod->head_len,
-                                 &head) != 0) {
-            fprintf(stderr, "[restore] jpeg_head 差量解码失败: %s (base: %s)\n",
-                    cmp_path, cmp.base_path);
-            product_free(base_prod);
-            cmp_data_free(&cmp);
-            return -1;
-        }
-        g_free(cmp.jpeg_head);
-        cmp.jpeg_head           = head;
-        cmp.jpeg_head_len       = cmp.jpeg_head_orig_len;
-        cmp.jpeg_head_is_delta  = 0;
-        cmp.jpeg_head_orig_len  = 0;
-        cmp.ncomp = (uint8_t)jpeg_get_num_components(cmp.jpeg_head,
-                                                      cmp.jpeg_head_len);
-
-        DPRINTF("[restore] jpeg_head 差量已解码: %s (%u bytes)\n",
-                cmp_path, (unsigned)cmp.jpeg_head_len);
     }
 
     /* 有损 (SQ/旋转) base 产物无 DCT: 由重建像素 FDCT+量化反演。

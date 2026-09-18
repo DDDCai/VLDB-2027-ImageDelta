@@ -77,9 +77,6 @@ static void diff_clear_all(pipe_item_t *item)
     g_free(item->diff.unique_bitmap); item->diff.unique_bitmap = NULL;
     g_free(item->diff.unique_jpeg);   item->diff.unique_jpeg = NULL;
     g_free(item->diff.compressed);    item->diff.compressed = NULL;
-    /* jpeg_head 的 xdelta 差量载荷: diff 中间数据同款生命周期
-     * (compress 已拷入 cmp, write 后即释放) */
-    g_free(item->jpeg_head_delta);    item->jpeg_head_delta = NULL;
     item->diff.y_diff_len = 0;
     item->diff.cb_diff_len = 0;
     item->diff.cr_diff_len = 0;
@@ -92,7 +89,6 @@ static void diff_clear_all(pipe_item_t *item)
     item->diff.unique_bitmap_len = 0;
     item->diff.unique_jpeg_len = 0;
     item->diff.compressed_len = 0;
-    item->jpeg_head_delta_len = 0;
 }
 
 int pipe_write_init(void)

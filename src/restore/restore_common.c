@@ -299,42 +299,20 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
     cmp->base_path[base_path_len] = '\0';
     offset += base_path_len;
 
-    /* JPEG 头部: 最高位为 CMP_JHEAD_DELTA_FLAG 时为 xdelta 差量载荷
-     * (v8): u32 差量长度 (低 31 位) + u32 原始 head 长度 + 载荷。
-     * 此时 jpeg_head/jpeg_head_len 暂存载荷, 差量在 restore_single_ex
-     * 拿到 base 产物 head 后解码; ncomp 等待解码后采集。 */
+    /* JPEG 头部 */
     if (offset + 4 > data_len) return -1;
-    uint32_t jhead_field = read_u32(data + offset);
+    cmp->jpeg_head_len = read_u32(data + offset);
     offset += 4;
 
-    if (jhead_field & CMP_JHEAD_DELTA_FLAG) {
-        cmp->jpeg_head_is_delta = 1;
-        cmp->jpeg_head_len = jhead_field & ~CMP_JHEAD_DELTA_FLAG;
-        if (cmp->jpeg_head_len == 0) return -1;
-
-        if (offset + 4 > data_len) return -1;
-        cmp->jpeg_head_orig_len = read_u32(data + offset);
-        offset += 4;
-        if (cmp->jpeg_head_orig_len == 0) return -1;
-
+    if (cmp->jpeg_head_len > 0) {
         if (offset + cmp->jpeg_head_len > data_len) return -1;
         cmp->jpeg_head = g_malloc(cmp->jpeg_head_len);
         if (!cmp->jpeg_head) return -1;
         memcpy(cmp->jpeg_head, data + offset, cmp->jpeg_head_len);
         offset += cmp->jpeg_head_len;
-    } else {
-        cmp->jpeg_head_len = jhead_field;
-
-        if (cmp->jpeg_head_len > 0) {
-            if (offset + cmp->jpeg_head_len > data_len) return -1;
-            cmp->jpeg_head = g_malloc(cmp->jpeg_head_len);
-            if (!cmp->jpeg_head) return -1;
-            memcpy(cmp->jpeg_head, data + offset, cmp->jpeg_head_len);
-            offset += cmp->jpeg_head_len;
-            /* 分量数在解析时点采集一次 (1=灰度, 3=YCbCr), 下游直接消费 */
-            cmp->ncomp = (uint8_t)jpeg_get_num_components(cmp->jpeg_head,
-                                                           cmp->jpeg_head_len);
-        }
+        /* 分量数在解析时点采集一次 (1=灰度, 3=YCbCr), 下游直接消费 */
+        cmp->ncomp = (uint8_t)jpeg_get_num_components(cmp->jpeg_head,
+                                                       cmp->jpeg_head_len);
     }
 
     /* cur 块结构 (v2) */
