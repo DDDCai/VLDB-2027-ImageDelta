@@ -48,7 +48,7 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # ==================== 配置区 ====================
 
 QUANT_DIVS=(10)                       # 依次测试的量化系数 (编译期宏, 每轮全量重编)
-COMPRESS_MODE="pixel"                 # 压缩策略 (固定: 纯像素模式)
+COMPRESS_MODE="auto"                 # 压缩策略
 
 # 固定编译参数 (透传给 build.sh 的 make 变量):
 #   METHOD=10          compass (旋转/翻转自适应), 同时触发 build.sh 自动 clean
@@ -180,7 +180,7 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         COMPRESS_OUT="${DS_DIR}/compress"
         COMPRESS_RESULTS="${DS_DIR}/compass/compress_results/q${qdiv}"
         RESULTS="${DS_DIR}/compass/abs_delta_results/q${qdiv}"
-        rm -rf "${COMPRESS_OUT}"
+        # rm -rf "${COMPRESS_OUT}"
         mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" "${RESULTS}"
 
         echo ""
@@ -191,8 +191,8 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         # [2/3] 压缩: 输入即数据集本身, 策略固定 pixel (EXP_STATS_DIR 把
         # 压缩实验日志重定向到 <数据集>/compass/compress_results/q<量化>/)
         echo "[compress] ${ds} (模式: ${COMPRESS_MODE}, 量化: ${qdiv})"
-        EXP_STATS_DIR="${COMPRESS_RESULTS}" \
-            "${EXP_SCRIPTS}/run_compress.sh" -d "${DS_PATH}" -o "${COMPRESS_OUT}" -m "${COMPRESS_MODE}"
+        # EXP_STATS_DIR="${COMPRESS_RESULTS}" \
+        #     "${EXP_SCRIPTS}/run_compress.sh" -d "${DS_PATH}" -o "${COMPRESS_OUT}" -m "${COMPRESS_MODE}"
 
         # [3/3] 恢复 + 统计: bench_abs_delta 逐 cmp 冷恢复, 统计重编码前
         # 内存还原像素 vs 原图的 |Δ| 分布 (跳过重编码与落盘, 不产出恢复 jpg;

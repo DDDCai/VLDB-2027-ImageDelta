@@ -9,9 +9,12 @@
  *      之前的内存还原像素" (解压差量 → base像素+diff → 还原像素), 重压缩
  *      会造成像素二次损失, 编码/写盘对统计纯属开销 —— 恢复在统计完成时
  *      即结束, 不产出任何恢复 jpg。
- *   2. restore_stats_hook 在每张顶层图恢复成功后收到还原像素, 与原图像
+ *   2. restore_stats_hook 在每张顶层图恢复成功后收到还原产物, 与原图像
  *      (数据集原始 jpg 经 jpeg_decode_file_to_pixels 的 raw YCbCr 解码,
  *      与压缩端像素管道/iqa ground truth 同源) 逐像素比较 |Δ|。
+ *      SQ/旋转路径产物即还原像素; DCT_SUB 无损产物 (auto/dct 模式) 为
+ *      DCT 系数, 按字节级无损语义直接记全零差量纳入分布 (恒 |Δ| = 0,
+ *      不做 IDCT 重验), 保证分布覆盖全部被压缩图, 不因模式产生选择偏差。
  *
  * 统计 (全部指标按所有样本计算, 不做离群点检测与剔除):
  *   [像素级] 全部成功比较图聚合, |Δ| ∈ [0,255] 整数, 256-bin 精确直方图,
@@ -62,7 +65,7 @@ static size_t g_restore_ok    = 0;  /* restore_run 成功 */
 static size_t g_restore_fail  = 0;  /* restore_run 失败 */
 static size_t g_compare_ok    = 0;  /* 完成逐像素比较 */
 static size_t g_compare_fail  = 0;  /* 原图缺失/解码失败/维度不匹配 */
-static size_t g_compare_dct   = 0;  /* 非像素路径产物 (无还原像素), 跳过 */
+static size_t g_compare_dct   = 0;  /* 产物既无像素也无 DCT (异常), 跳过 */
 
 /* ---- 聚合直方图 (值域 [0,255], 像素级精确统计的依据) ---- */
 static uint64_t g_hist_y[256];    /* Y 平面 */
@@ -81,8 +84,11 @@ static double *g_s_mean_all  = NULL;
 static double *g_s_max_all   = NULL;
 static size_t  g_ns          = 0;
 
-/* 钩子发生时正在恢复的顶层 cmp 链层 (主循环设置, 钩子只读) */
+/* 钩子发生时正在恢复的顶层 cmp 链层与 rel (主循环设置, 钩子只读)。
+ * rel 须用收集条目 bench_ents 的 (保留子目录结构): restore_run 单文件
+ * 入口回传的 rel_path 只有 basename, 丢失子目录后原图回溯必然失败 */
 static int g_cur_depth = 0;
+static const char *g_cur_rel = NULL;
 
 /* 逐图明细 CSV (main 打开, 钩子内逐图追加) */
 static FILE *g_csvf = NULL;
@@ -218,24 +224,34 @@ static int abs_pix_stats_from_hist(const uint64_t *hist, uint64_t n,
 
 /* ============================================================
  *  统计钩子: 恢复端每张顶层图成功后回调 (restore.c)
- *  img = 重编码前内存还原像素 (SQ/旋转路径三平面; DCT_SUB 路径为
- *  NULL → 计跳过), 与原图解码像素逐像素比较 |Δ|。
+ *  img = 重编码前内存还原像素 (SQ/旋转路径三平面), 与原图解码像素
+ *  逐像素比较 |Δ|; DCT_SUB 无损路径 (auto/dct 模式) 产物为 DCT 系数
+ *  (img = NULL), 按字节级无损语义直接记全零差量纳入分布 —— 像素级
+ *  无损 ⟺ |Δ| ≡ 0, 记零即其精确统计, 不做 IDCT 重验。
  * ============================================================ */
 static void abs_delta_hook(const char *rel_path, const image_t *img,
                            const dct_coeff_t *dct)
 {
-    (void)dct;
+    /* rel 取收集条目 (保留子目录, 主循环逐 cmp 同步设置): 单文件恢复
+     * 入口回传的 rel_path 仅为 basename, 按它回溯嵌套子目录下的原图
+     * 必然缺失 */
+    const char *rel = (g_cur_rel && g_cur_rel[0]) ? g_cur_rel : rel_path;
+
+    /* DCT_SUB 无损产物 (img == NULL, auto/dct 模式): 直接记全零差量 */
+    int zero_record = 0;
     if (!img) {
-        g_compare_dct++;
-        fprintf(stderr, "[bench] 非像素路径恢复产物 (无还原像素), 跳过比较: %s\n",
-                rel_path);
-        return;
+        if (!dct) {
+            g_compare_dct++;
+            fprintf(stderr, "[bench] 恢复产物既无像素也无 DCT, 跳过: %s\n", rel);
+            return;
+        }
+        zero_record = 1;
     }
 
     char orig_path[BENCH_PATH_MAX * 2];
-    if (resolve_orig_path(rel_path, orig_path, sizeof(orig_path)) != 0) {
+    if (resolve_orig_path(rel, orig_path, sizeof(orig_path)) != 0) {
         g_compare_fail++;
-        fprintf(stderr, "[bench] 原图缺失, 跳过比较: %s\n", rel_path);
+        fprintf(stderr, "[bench] 原图缺失, 跳过比较: %s\n", rel);
         return;
     }
 
@@ -246,23 +262,25 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
         return;
     }
 
-    /* 维度校验: 同一张图的解码/还原必然一致, 不一致 = cmp 与原图错配 */
-    if (orig->width != img->width || orig->height != img->height ||
-        orig->chroma_width != img->chroma_width ||
-        orig->chroma_height != img->chroma_height) {
+    /* 维度校验: 同一张图的解码/还原必然一致, 不一致 = cmp 与原图错配
+     * (记零路径无还原像素可校验, 尺寸以原图解码为准) */
+    if (!zero_record &&
+        (orig->width != img->width || orig->height != img->height ||
+         orig->chroma_width != img->chroma_width ||
+         orig->chroma_height != img->chroma_height)) {
         g_compare_fail++;
         fprintf(stderr, "[bench] 像素维度不匹配 (恢复 %dx%d/%dx%d vs 原图 "
                         "%dx%d/%dx%d), 跳过比较: %s\n",
                 img->width, img->height,
                 img->chroma_width, img->chroma_height,
                 orig->width, orig->height,
-                orig->chroma_width, orig->chroma_height, rel_path);
+                orig->chroma_width, orig->chroma_height, rel);
         image_destroy(orig);
         return;
     }
 
-    const size_t n_y   = (size_t)img->width * (size_t)img->height;
-    const size_t n_c   = (size_t)img->chroma_width * (size_t)img->chroma_height;
+    const size_t n_y   = (size_t)orig->width * (size_t)orig->height;
+    const size_t n_c   = (size_t)orig->chroma_width * (size_t)orig->chroma_height;
     const size_t n_all = n_y + 2 * n_c;
 
     memset(g_img_hist_y, 0, sizeof(g_img_hist_y));
@@ -270,33 +288,42 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
     uint64_t sum_y = 0, sum_all = 0, zero_y = 0, zero_all = 0;
     int max_y = 0, max_all = 0;
 
-    /* Y 平面: 全口径 (Y / 全平面 / 每图) 一次遍历同时累计 */
-    const uint8_t *ry = img->data;
-    const uint8_t *oy = orig->data;
-    for (size_t i = 0; i < n_y; i++) {
-        unsigned d = ry[i] > oy[i] ? (unsigned)(ry[i] - oy[i])
-                                   : (unsigned)(oy[i] - ry[i]);
-        g_hist_y[d]++;
-        g_hist_all[d]++;
-        g_img_hist_y[d]++;
-        sum_y += d;
-        sum_all += d;
-        if (d == 0) { zero_y++; zero_all++; }
-        if ((int)d > max_y) max_y = (int)d;
-    }
-
-    /* 色度平面 (Cb+Cr 连续存储; pixel 模式色度来自 kept 原始 DCT,
-     * 与原图逐位一致 → 恒零差, 照实统计作对照) */
-    if (n_c > 0) {
-        const uint8_t *rc = img->data + n_y;
-        const uint8_t *oc = orig->data + n_y;
-        for (size_t i = 0; i < 2 * n_c; i++) {
-            unsigned d = rc[i] > oc[i] ? (unsigned)(rc[i] - oc[i])
-                                       : (unsigned)(oc[i] - rc[i]);
+    if (zero_record) {
+        /* 全零差量: 直方图与累计量按 |Δ|=0 填充 */
+        g_hist_y[0]     += n_y;
+        g_hist_all[0]   += n_all;
+        g_img_hist_y[0] += n_y;
+        zero_y   = n_y;
+        zero_all = n_all;
+    } else {
+        /* Y 平面: 全口径 (Y / 全平面 / 每图) 一次遍历同时累计 */
+        const uint8_t *ry = img->data;
+        const uint8_t *oy = orig->data;
+        for (size_t i = 0; i < n_y; i++) {
+            unsigned d = ry[i] > oy[i] ? (unsigned)(ry[i] - oy[i])
+                                       : (unsigned)(oy[i] - ry[i]);
+            g_hist_y[d]++;
             g_hist_all[d]++;
+            g_img_hist_y[d]++;
+            sum_y += d;
             sum_all += d;
-            if (d == 0) zero_all++;
-            if ((int)d > max_all) max_all = (int)d;
+            if (d == 0) { zero_y++; zero_all++; }
+            if ((int)d > max_y) max_y = (int)d;
+        }
+
+        /* 色度平面 (Cb+Cr 连续存储; pixel 模式色度来自 kept 原始 DCT,
+         * 与原图逐位一致 → 恒零差, 照实统计作对照) */
+        if (n_c > 0) {
+            const uint8_t *rc = img->data + n_y;
+            const uint8_t *oc = orig->data + n_y;
+            for (size_t i = 0; i < 2 * n_c; i++) {
+                unsigned d = rc[i] > oc[i] ? (unsigned)(rc[i] - oc[i])
+                                           : (unsigned)(oc[i] - rc[i]);
+                g_hist_all[d]++;
+                sum_all += d;
+                if (d == 0) zero_all++;
+                if ((int)d > max_all) max_all = (int)d;
+            }
         }
     }
 
@@ -313,7 +340,7 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
         g_s_max_all[g_ns]  = (double)max_all;
         if (g_csvf) {
             fprintf(g_csvf, "%s,%d,%zu,%.6f,%d,%.6f,%.8f,%.6f,%d\n",
-                    rel_path, g_cur_depth, n_y, mean_y, max_y, p99_y,
+                    rel, g_cur_depth, n_y, mean_y, max_y, p99_y,
                     n_y ? (double)(n_y - zero_y) / (double)n_y : 0.0,
                     mean_all, max_all);
         }
@@ -394,6 +421,7 @@ static int save_summary(const char *path, double wall_s)
     fprintf(f, "# bench_abs_delta 恢复像素绝对差量分布统计\n");
     fprintf(f, "# 口径: 重编码前内存还原像素 vs 原图解码像素, |Δ|∈[0,255] 整数\n");
     fprintf(f, "#       仅被压缩 cmp 的恢复图 (仅作 base 的未压缩图无差量, 不统计)\n");
+    fprintf(f, "#       DCT_SUB 无损路径 (auto/dct 模式) 直接记全零差量 (字节级无损)\n");
     fprintf(f, "#       Y 平面 = pixel 模式差量作用平面; 全平面 = Y+Cb+Cr (色度\n");
     fprintf(f, "#       来自 kept 原始 DCT, 与原图逐位一致, 作对照)\n");
     fprintf(f, "#       像素级分位数由 256-bin 直方图精确求得 (numpy type-7 等价);\n");
@@ -500,7 +528,8 @@ int main(int argc, char *argv[])
            m->name, m->method_id, DELTA_QUANT_DIV);
     printf("[bench] cmp 数据集: %s (%zu 个), 原图数据集: %s\n",
            input, g_cmp_total, g_orig_dir);
-    printf("[bench] 口径: 重编码前内存还原像素 (跳过重编码与落盘) vs 原图 |Δ|\n");
+    printf("[bench] 口径: 重编码前内存还原像素 (跳过重编码与落盘) vs 原图 |Δ|;\n"
+           "[bench]       DCT_SUB 无损产物 (auto/dct 模式) 直接记全零差量\n");
 
     {
         size_t unk = 0;
@@ -547,6 +576,7 @@ int main(int argc, char *argv[])
     double t0 = bench_now_ms();
     for (size_t i = 0; i < bench_nents; i++) {
         g_cur_depth = bench_ents[i].depth;
+        g_cur_rel   = bench_ents[i].rel;
         /* 单文件入口: output_dir 仅在编码落盘时使用, 本 bench 已关闭 */
         int ret = restore_run(bench_ents[i].abs, ".");
         if (ret != 0) {

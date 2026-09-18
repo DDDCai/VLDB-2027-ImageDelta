@@ -114,7 +114,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore bench_abs_delta bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean clangd iqa bench_restore bench_abs_delta bench_abs_delta_pxdedup bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -212,6 +212,14 @@ BENCH_RC_CFLAGS  = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
 bench_restore_pxdedup: bench/bench_restore_pxdedup.c pxdedup-objs | dirs
 	$(CC) $(BENCH_PXD_CFLAGS) -o $(BIN_DIR)/$@ \
 	      bench/bench_restore_pxdedup.c $(PXD_OBJS) $(LDFLAGS)
+
+# 恢复像素绝对差量统计 bench (PXDedup abs_delta 实验): 同 bench_restore_pxdedup
+# 链接子项目对象, 逐 cmp 冷恢复 (指纹索引常驻), 但顶层跳过重编码与落盘
+# (g_restore_write_top=0), 统计在重编码前的内存还原像素上完成
+# (restore_stats_hook 回调), 免去编码/写盘开销
+bench_abs_delta_pxdedup: bench/bench_abs_delta_pxdedup.c pxdedup-objs | dirs
+	$(CC) $(BENCH_PXD_CFLAGS) -o $(BIN_DIR)/$@ \
+	      bench/bench_abs_delta_pxdedup.c $(PXD_OBJS) $(LDFLAGS)
 
 bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dirs
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \

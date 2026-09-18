@@ -38,8 +38,9 @@ static char g_restore_input_dir[MAX_PATH_LEN];
 
 /* bench_abs_delta 统计钩子 (默认 NULL, 常规恢复零开销): 非空时每个
  * 顶层恢复请求成功后回调一次 (见 restore_single_ex 内调用点), 传参为
- * 重编码前内存还原像素 (SQ/旋转路径三平面 image_t; DCT_SUB 路径为
- * NULL, 改传重建 DCT) 与 rel 路径。钩子只读, 不取得所有权。 */
+ * 重编码前内存还原产物 (SQ/旋转路径三平面 image_t; DCT_SUB 无损路径
+ * 为 NULL, 改传重建 DCT, 统计端按字节级无损语义记全零差量) 与 rel
+ * 路径。钩子只读, 不取得所有权。 */
 void (*restore_stats_hook)(const char *rel_path, const image_t *img,
                            const dct_coeff_t *dct) = NULL;
 
@@ -357,7 +358,8 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
         /* 统计钩子 (bench_abs_delta): 仅顶层请求 (depth == 0) 触发一次,
          * 在产物包装/释放之前回调 —— out_img/out_dct 此刻仍指向有效数据。
          * out_img = 重编码前内存还原像素 (SQ/旋转路径), 跳过落盘开关下
-         * 它是恢复结果的唯一产出形态 */
+         * 它是恢复结果的唯一产出形态; DCT_SUB 路径 out_img 为 NULL,
+         * 统计端按字节级无损语义直接记全零差量 */
         if (depth == 0 && restore_stats_hook)
             restore_stats_hook(rel_path, out_img, out_dct);
 

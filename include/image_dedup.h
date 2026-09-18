@@ -612,9 +612,9 @@ extern const char *g_pipeline_output_dir;
 int restore_run(const char *input_dir, const char *output_dir);
 
 /* bench_abs_delta 统计钩子 (restore.c 定义, 默认 NULL): 非空时每个顶层
- * 恢复请求成功后回调一次, 传参为重编码前的内存还原像素 (SQ/旋转路径
- * 三平面 image_t; DCT_SUB 路径为 NULL, 改传重建 DCT) 与 rel 路径。
- * 钩子只读, 不取得所有权。 */
+ * 恢复请求成功后回调一次, 传参为重编码前的内存还原产物 (SQ/旋转路径
+ * 三平面 image_t; DCT_SUB 无损路径为 NULL, 改传重建 DCT, 统计端按
+ * 字节级无损语义记全零差量) 与 rel 路径。钩子只读, 不取得所有权。 */
 extern void (*restore_stats_hook)(const char *rel_path, const image_t *img,
                                   const dct_coeff_t *dct);
 

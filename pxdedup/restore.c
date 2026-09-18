@@ -24,6 +24,17 @@
 #include <sys/stat.h>
 #include "pxdedup.h"
 
+/* bench_abs_delta_pxdedup 统计钩子 (默认 NULL, 常规恢复零开销): 非空时
+ * 每个 cmp 恢复成功后、重编码输出 JPEG 之前回调一次, 传参为重编码前的
+ * 内存还原像素 (kept_jpeg 整帧解码 + non-kept 源块区域解码回填) 与 rel
+ * 路径。钩子只读, 不取得所有权。 */
+void (*restore_stats_hook)(const char *rel_path, const image_t *img) = NULL;
+
+/* 恢复图 JPEG 编码落盘开关 (默认 1 = 常规恢复语义)。置 0 后恢复在产出
+ * 内存还原像素后即结束, 跳过 "重编码 + 写盘" —— bench_abs_delta_pxdedup
+ * 的统计口径本就是重编码前像素, 编码落盘纯属开销 */
+int g_restore_write_top = 1;
+
 /* 读 2B LE */
 static inline uint16_t read_u16(const uint8_t *p)
 {
@@ -498,6 +509,19 @@ static int restore_single_cmp(const char *cmp_path, const char *input_dir,
 
     if (unfilled > 0)
         DPRINTF("[restore] %s: %d 个 non-kept 块未能填充\n", cmp_path, unfilled);
+
+    /* ---- 统计钩子 (bench_abs_delta_pxdedup) ----
+     * 在重编码之前回调: cur_img 此刻是完整的重编码前内存还原像素
+     * (kept_jpeg 解码 + non-kept 源块回填), 是差量统计的唯一有效形态 */
+    if (restore_stats_hook)
+        restore_stats_hook(cmp_path, cur_img);
+
+    /* ---- 跳过重编码与落盘 (bench 统计口径止于重编码前像素) ---- */
+    if (!g_restore_write_top) {
+        image_destroy(cur_img);
+        parsed_cmp_free(p);
+        return 0;
+    }
 
     /* ---- 重新压缩为 JPG (用 jpeg_head) ----
      * 保留子目录结构: cmp_path 是相对 input_dir 的路径, 去扩展名 + .jpg */
