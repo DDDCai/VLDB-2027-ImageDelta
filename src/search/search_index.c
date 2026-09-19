@@ -561,6 +561,46 @@ void search_write_fallback_publish(pipe_item_t *item)
 }
 
 /**
+ * search_write_try_abandon - write 阶段反压缩放弃的锁内仲裁 (闭环差量)
+ *
+ * 放弃压缩 ⟺ 该图最终形态为原图 (无 cmp), 解码端按 jpg 重建 = 原图。
+ * 闭环差量下, 以它为 base 的子代其差量参考可能是本图的解码端重建
+ * (probe 捕获 base->recon_y) —— 重建 ≠ 原图, 放弃会让子代参考与解码端
+ * 不一致。因此 LOSSY 项的放弃以「无任何子代引用过」为前提:
+ * child_count == 0 (子代 settle 锁内计数, 永不回退, 与放弃判定同锁
+ * 串行化) 才允许放弃; 否则必须写 cmp (state 保持 LOSSY, 重建与码流
+ * 一致)。DCT_SUB/无损项放弃无害 (解码端像素 = 原图), 不门控。
+ *
+ * 权威化 (state → LOSSLESS) 在锁内完成, 与子代 probe 的捕获读互斥;
+ * fallback_publish 的副作用 (层数权威化 + 第 M 层回退补入库) 内部
+ * 自行加锁, 由调用方在本函数返回 TRUE 后执行。
+ *
+ * 返回: TRUE = 允许放弃 (state 已权威化, 调用方执行 fallback_publish
+ * 并释放 recon_y); FALSE = 子代引用存在, 必须写 cmp。
+ */
+gboolean search_write_try_abandon(pipe_item_t *item)
+{
+    if (!item) return FALSE;
+
+    g_mutex_lock(&g_search_mutex);
+
+    if (item->state == ITEM_LOSSY &&
+        search_index_child_count_get(item->filepath) != 0) {
+        /* 有子代捕获过本图重建参考: 放弃会使其差量参考 (重建) 与
+         * 解码端 (jpg 原图) 脱节 → 否决, 强制写 cmp */
+        g_exp_stats.abandon_blocked++;
+        g_mutex_unlock(&g_search_mutex);
+        DPRINTF("[pipe_search] 放弃被否决 (子代引用重建参考, 强制写 cmp): %s\n",
+                item->filepath);
+        return FALSE;
+    }
+
+    item->state = ITEM_LOSSLESS;   /* write 权威化 (锁内, 与 probe 捕获互斥) */
+    g_mutex_unlock(&g_search_mutex);
+    return TRUE;
+}
+
+/**
  * search_write_fix_depth - base 回退为未压缩时权威化自身层数 (§7.7)
  *
  * write 阶段判定 base 未写成 cmp (保留原图 = 第 1 层) → 自身真实层数

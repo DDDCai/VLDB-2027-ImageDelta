@@ -1,8 +1,11 @@
 /**
- * pipe_search.c - Pipe 5: 搜索相似图片 (阶段骨架)
+ * pipe_search.c - Pipe 5+6 合并: 搜索相似图片 + 差量计算 (阶段骨架)
  *
- * 职责: 编排 "特征匹配 → base 选取 → 打回/入库" 的主流程, 以及 search
- * 阶段线程的队列流转与收尾同步。具体实现拆分在 src/search/ 下
+ * 职责: 编排 "特征匹配 → base 选取 → 打回/入库" 的主流程, 并在合并
+ * 线程内串接差量计算 (probe → 锁外 diff → 锁内 commit), 使「表项 ⟺
+ * 已 diff ⟺ 解码端一致重建就绪」成为结构性不变量 (闭环差量的前提:
+ * 子代 probe 捕获的 base 参考恒为解码端一致像素)。队列流转与收尾同步
+ * 沿用原 search 阶段。具体实现拆分在 src/search/ 下
  * (模块地图见 search/search_internal.h):
  *
  *   search_item_table.c : g_item_table / 引用计数 / 内存估算 / LRU 逐出
@@ -26,7 +29,8 @@
  * 内存。
  *
  * 对外 API (pipe_search_get_item / take_held_base / put_item) 供 diff
- * 阶段获取/归还 base item, 实现转调 search_item_table.c。
+ * 路径 (selective_init_check) 获取/归还 base item, 转调
+ * search_item_table.c。
  */
 #include <stdio.h>
 #include <string.h>
@@ -62,7 +66,7 @@ static void settle_item_locked(pipe_item_t *item)
 }
 
 /**
- * settle_matched_locked - 匹配成功的入库路径 (要求持有 g_search_mutex)
+ * settle_matched_locked - 匹配成功的处理 (要求持有 g_search_mutex)
  *
  * 1. 持有 base 引用 (held_base, ref_count 已++, 防止 cur 在 diff 前
  *    被 LRU 逐出; diff 阶段经 take_held_base 消费)
@@ -74,19 +78,24 @@ static void settle_item_locked(pipe_item_t *item)
  * 4. 压缩状态二态预判 (宽松链策略; 按 CLI -m 压缩策略分派: 纯 DCT
  *    模式下无损条件不满足同样视为未匹配直接不压缩, 纯像素模式一律
  *    预判有损)
- * 5. 入库
+ * 5. 分叉: 差量路径只做预备 (base_ref_y 捕获 + child_count++), 不入库
+ *    —— 入库推迟到 diff 完成后的 commit (入库 ⟺ 已 diff ⟺ 重建就绪,
+ *    期间 item 不在索引/表, 不可被匹配/逐出); 其余分支照旧立即入库
+ *
+ * 返回: TRUE = 差量路径 (调用方执行 diff + commit); FALSE = 已入库。
  *
  * votes < VOTES_THRESHOLD 或纯 DCT 模式下无损条件不满足时 (以及角色
  * 交换弃用原 base 时), 弃用的 base 引用经 *dropped_base_out 交还调用方,
  * 必须在锁外释放 (search_item_table_release 内部会加锁, 锁内调用 =
  * 非递归锁自死锁, search 全程持锁)。
  */
-static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
-                                  pipe_item_t **dropped_base_out,
-                                  pipe_item_t **reinjected_out)
+static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepath,
+                                      pipe_item_t **dropped_base_out,
+                                      pipe_item_t **reinjected_out)
 {
     *dropped_base_out = NULL;
     *reinjected_out = NULL;
+    item->base_ref_y = NULL;   /* 差量参考每轮重新捕获 (清流转残留) */
 
     /* base 可用: 立即持有引用 (防止 cur 在 diff 前被 LRU 逐出 base) */
     item->held_base = search_item_table_hold(best_filepath);
@@ -113,7 +122,7 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
             *dropped_base_out = item->held_base;
             item->held_base = NULL;
             settle_item_locked(item);
-            return;
+            return FALSE;
         }
     }
 
@@ -213,7 +222,7 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
             *dropped_base_out = old_base;
             item->held_base = NULL;
             *reinjected_out = old_base;
-            return;
+            return FALSE;
         }
     }
 
@@ -246,7 +255,7 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
         *dropped_base_out = item->held_base;
         item->held_base = NULL;
         settle_item_locked(item);
-        return;
+        return FALSE;
     }
 
     if (g_compress_mode == COMPRESS_MODE_PIXEL)
@@ -256,11 +265,22 @@ static void settle_matched_locked(pipe_item_t *item, const char *best_filepath,
     else
         item->state = ITEM_LOSSY;
 
+    /* 闭环差量参考捕获 (锁内): base 的解码端一致 Y。base 有损且重建就绪
+     * (表项 ⟺ 已 diff ⟺ 重建就绪) → 用重建; 无损链 / 重建缺失 → 原图
+     * (无损项解码端像素 = 原图; 重建缺失为 OOM 级退化)。
+     * 指针有效性: held_base 引用防逐出; 子代计数门控防"放弃时释放重建"。 */
+    if (item->held_base->state == ITEM_LOSSY && item->held_base->recon_y)
+        item->base_ref_y = item->held_base->recon_y;
+    else if (item->held_base->image)
+        item->base_ref_y = item->held_base->image->data;
+
     /* 正常差量路径: base 子代引用计数 +1 (§7.9, 永不回退的保守计数:
-     * 即使后续 write 反压缩放弃也保留——它将作为角色交换的安全门) */
+     * 即使后续 write 反压缩放弃也保留——它将作为角色交换的安全门;
+     * 闭环下同时是 write 放弃仲裁的门控: 有子代捕获过参考的 LOSSY 项
+     * 不得放弃)。不入库——commit 推迟到 diff 完成后。 */
     search_index_child_count_inc(best_filepath);
 
-    settle_item_locked(item);
+    return TRUE;
 }
 
 /* ============================================================
@@ -285,14 +305,25 @@ int pipe_search_init(void)
     return 0;
 }
 
-int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
+/**
+ * pipe_search_probe - 锁内探测 (合并 search+diff 线程的第一步)
+ *
+ * 完成 vote → 分派: 未匹配/否决/交换分支立即入库并返回 SETTLED;
+ * 正常差量分支完成预备 (held_base / trans_* / state / chain_depth /
+ * base_ref_y / child_count++) 并返回 NEED_DIFF (item 不入库, 由调用方
+ * 锁外执行 pipe_diff_process 后锁内 commit); 打回/reload 分支返回
+ * CONSUMED (所有权转移)。
+ */
+search_probe_result_t pipe_search_probe(pipe_item_t *item,
+                                        pipe_item_t **reinjected_out)
 {
-    if (!item) return -1;
+    if (!item) return SEARCH_PROBE_CONSUMED;
     *reinjected_out = NULL;
 
     /* reload 完成的 base: 重新入库并终止流转, 不进入下游 */
     if (item->reload_state == RELOAD_BASE)
-        return search_reload_handle_base(item);
+        return search_reload_handle_base(item) == PIPE_STAGE_CONSUMED
+               ? SEARCH_PROBE_CONSUMED : SEARCH_PROBE_SETTLED;
 
     g_mutex_lock(&g_search_mutex);
 
@@ -314,11 +345,12 @@ int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
         item->match_filepath[0] = '\0';
         item->state = ITEM_LOSSLESS;
         item->chain_depth = 1;             /* 原图: 第 1 层 (§7.7) */
+        item->base_ref_y = NULL;
         DPRINTF("[pipe_search] 当前图: %s → 未找到可靠相似图片 (匹配特征数=%d, 阈值=%d), 作为 base 入库\n",
                item->filepath, best_count, SEARCH_MATCH_THRESHOLD);
         settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
-        return 0;
+        return SEARCH_PROBE_SETTLED;
     }
 
     strncpy(item->match_filepath, best_filepath, MAX_PATH_LEN - 1);
@@ -328,16 +360,15 @@ int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
     search_index_debug_dump_matched(item, best_filepath);
 
     /* ③ base 可用 (在 g_item_table 中): 持有引用 + 变换检测预计算 +
-     * 角色交换判定 + 压缩状态预判 + 入库 */
+     * 角色交换判定 + 压缩状态预判 + (差量路径) 参考捕获 */
     if (search_item_table_find(best_filepath)) {
         pipe_item_t *dropped_base = NULL;
-        pipe_item_t *reinjected = NULL;
-        settle_matched_locked(item, best_filepath, &dropped_base, &reinjected);
+        gboolean need_diff = settle_matched_locked(item, best_filepath,
+                                                   &dropped_base, reinjected_out);
         g_mutex_unlock(&g_search_mutex);
         if (dropped_base)   /* 弃用的 base 引用, 锁外释放 */
             search_item_table_release(dropped_base);
-        *reinjected_out = reinjected;
-        return 0;
+        return need_diff ? SEARCH_PROBE_NEED_DIFF : SEARCH_PROBE_SETTLED;
     }
 
     /* ④ base 曾 reload 失败 (黑名单): 视为未匹配, 按 base 保留 */
@@ -347,9 +378,10 @@ int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
         item->match_filepath[0] = '\0';
         item->state = ITEM_LOSSLESS;
         item->chain_depth = 1;             /* 原图: 第 1 层 (§7.7) */
+        item->base_ref_y = NULL;
         settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
-        return 0;
+        return SEARCH_PROBE_SETTLED;
     }
 
     /* ④' reload 前预判 (常驻特征副本, 零 IO 成本): 可压缩性判定所需的
@@ -386,9 +418,10 @@ int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
             item->match_filepath[0] = '\0';
             item->state = ITEM_LOSSLESS;   /* 原图保留: 无损链 */
             item->chain_depth = 1;         /* 原图: 第 1 层 (§7.7) */
+            item->base_ref_y = NULL;
             settle_item_locked(item);
             g_mutex_unlock(&g_search_mutex);
-            return 0;
+            return SEARCH_PROBE_SETTLED;
         }
     }
 
@@ -408,7 +441,7 @@ int pipe_search_process(pipe_item_t *item, pipe_item_t **reinjected_out)
     DPRINTF("[pipe_search] %s, cur 打回重走流水线: cur=%s (base=%s)\n",
             first ? "base 已被逐出" : "base reload 进行中",
             item->filepath, best_filepath);
-    return PIPE_STAGE_CONSUMED;
+    return SEARCH_PROBE_CONSUMED;
 }
 
 /* ============================================================
@@ -449,11 +482,15 @@ void pipe_search_put_item(pipe_item_t *item)
  * ============================================================ */
 
 /**
- * pipe_search_stage_thread - search 阶段自定义线程
+ * pipe_search_stage_thread - search+diff 合并阶段自定义线程
+ *
+ * 常规 item 流转: 锁内 probe (匹配/预备) → 锁外 pipe_diff_process →
+ * 锁内 commit (publish + store, 入库即就绪)。差量必须在锁外执行
+ * (重活), commit 必须在锁内 (索引/表/副本一致性)。
  *
  * 除常规 item 外还处理:
  *   - RELOAD_DRAIN_MARK: 上游 read 已耗尽正常路径 (标记不向下游传递)
- *   - 转回的 RELOAD_CUR / reload 完成的 RELOAD_BASE (process 内部分流)
+ *   - 转回的 RELOAD_CUR / reload 完成的 RELOAD_BASE (probe 内部分流)
  * 收尾条件: 正常路径耗尽 且 "正在 reload"集合为空 且 无在途打回 cur
  * 且 输入队列已空。满足后向 read 发 END_TOKEN, 向下游发哨兵, 线程退出。
  */
@@ -465,7 +502,7 @@ gpointer pipe_search_stage_thread(gpointer arg)
     pipe_queue_t *in_q  = pl->queues[idx];
     pipe_queue_t *out_q = pl->queues[idx + 1];
 
-    DPRINTF("[pipeline] 阶段 %d (search) 启动\n", idx);
+    DPRINTF("[pipeline] 阶段 %d (search+diff) 启动\n", idx);
 
     gboolean drain_seen = FALSE;
     gboolean settled    = FALSE;
@@ -485,22 +522,52 @@ gpointer pipe_search_stage_thread(gpointer arg)
             DPRINTF("[pipe_search] 正常输入耗尽, 等待未完成的 reload 收敛\n");
         } else {
             pipe_item_t *item = (pipe_item_t *)p;
-            /* per-item 计时: 只统计实际匹配/入库/打回处理, 不含空闲等待,
-             * 与其他阶段的 CPU 耗时可比较 */
+            /* per-item 计时: probe + diff + commit 合并口径 (含空闲等待
+             * 无, 差量为 CPU 重活, 该行占比即 search+diff 总开销) */
             uint64_t t = exp_stats_pipe_start(idx);
             pipe_item_t *rematch = NULL;
-            int ret = pipe_search_process(item, &rematch);
+            int ret = 0;
+            search_probe_result_t pr = pipe_search_probe(item, &rematch);
+
+            if (pr == SEARCH_PROBE_NEED_DIFF) {
+                /* 差量在锁外执行 (重活, 不阻塞其他线程的锁竞争)。
+                 * 期间 item 不在索引/表: 不可被匹配、不可被逐出;
+                 * base 由 held_base 引用保护, 且 probe 已 child_count++
+                 * 门控其放弃路径 (base_ref_y 不会失效)。 */
+                int dret = pipe_diff_process(item);
+                if (dret == 0) {
+                    /* commit (锁内): publish + store (ref_count=2)。
+                     * "入库即就绪"结构性不变量: 表项 ⟺ 已 diff ⟺
+                     * 解码端一致重建就绪, 子代 probe 捕获的参考恒有效。 */
+                    g_mutex_lock(&g_search_mutex);
+                    settle_item_locked(item);
+                    g_mutex_unlock(&g_search_mutex);
+                } else {
+                    ret = dret;
+                }
+            } else if (pr == SEARCH_PROBE_CONSUMED) {
+                ret = PIPE_STAGE_CONSUMED;
+            } else if (pr != SEARCH_PROBE_SETTLED) {
+                ret = -1;
+            }
             exp_stats_pipe_end(idx, t);
 
             if (ret == PIPE_STAGE_CONSUMED) {
                 /* item 所有权已转移 (打回/重载入库终止), 不 push 不释放。
                  * 注意: 转移后 pending 状态可能已清空 (如最后一个 reload
                  * 完成且无等待者), 因此 CONSUMED 同样需要做结束检查。 */
+            } else if (ret != 0) {
+                fprintf(stderr, "[pipeline] 阶段 %d (search+diff) 处理失败: %s\n",
+                        idx, item->filepath);
+                /* 差量失败且未 commit (ref_count==0): 销毁, 不流入下游。
+                 * 不降级入库是有意的——闭环差量下, "已匹配但无 cmp"的
+                 * 表项会让子代把差量算在重建参考上, 而解码端只能按 jpg
+                 * 原图重建 base, 参考不一致 (差量失败图自身已无产出)。 */
+                if (item->ref_count > 0)
+                    pipe_search_put_item(item);
+                else
+                    pipe_item_destroy(item);
             } else {
-                if (ret != 0) {
-                    fprintf(stderr, "[pipeline] 阶段 %d (search) 处理失败: %s\n",
-                            idx, item->filepath);
-                }
                 /* 角色交换 (§7.9) 的重匹配项 (被取代的原 base): 锁外
                  * 发送打回请求——read 优先消费, item 原样透传 (数据完整,
                  * 跳过读取/解码/特征) 回 search 重新投票匹配。与现有
@@ -533,7 +600,7 @@ gpointer pipe_search_stage_thread(gpointer arg)
         pipe_queue_push(out_q, PIPELINE_SENTINEL);
     }
 
-    DPRINTF("[pipeline] 阶段 %d (search) 结束\n", idx);
+    DPRINTF("[pipeline] 阶段 %d (search+diff) 结束\n", idx);
     return NULL;
 }
 

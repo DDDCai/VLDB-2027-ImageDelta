@@ -16,7 +16,8 @@ typedef struct {
     uint32_t    item_count; /* 处理的 item 数 */
 } exp_pipe_timing_t;
 
-#define EXP_PIPE_COUNT  9   /* read/dct_decode/pixel_decode/feature/select/search/diff/compress/write */
+#define EXP_PIPE_COUNT  8   /* read/dct_decode/pixel_decode/feature/select/search+diff/compress/write
+                             * (search 与 diff 合并为单线程, search 行含 diff 耗时) */
 #define EXP_SUBPIPE_COUNT 5 /* feature 图像级流水线子阶段 S1~S5 (线性变换选择已剥离为独立 select pipe) */
 
 /* 实验统计主结构 */
@@ -59,6 +60,16 @@ typedef struct {
      * lossless_images = 无损差量 (DCT_SUB 纯链) 数 */
     uint32_t lossless_images;
     uint32_t lossy_images;
+    uint32_t abandon_blocked;     /* 反压缩被子代引用否决, 强制写 cmp 次数
+                                   * (闭环: 有子代捕获过重建参考的 LOSSY 项
+                                   * 不得放弃, 保证参考与解码端一致) */
+
+    /* (4d) reload 重建统计 (闭环差量: reload 回来的 LOSSY base 以 cmp
+     * 恢复路径取回解码端一致 Y, 替换 jpg 解码的原图) */
+    uint32_t reload_base_count;   /* reload 完成入库的 base 数 */
+    uint32_t reload_recon_count;  /* 其中执行 lossy 重建的次数 */
+    uint64_t reload_recon_us;     /* 重建累计耗时 (微秒) */
+    uint32_t reload_recon_fail;   /* 重建失败次数 (保留原图, 退化为开环参考) */
 
     /* (4c) g_item_table LRU 逐出统计 (search 阶段, §7.2):
      * 高水位触发; 摘除在锁内完成, 大块内存销毁移交后台回收线程锁外完成 */

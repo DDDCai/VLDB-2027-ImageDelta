@@ -46,6 +46,28 @@ typedef struct {
 /* 编码保留区域的 DCT 块为 JPEG 扫描数据 */
 int selective_encode_kept_dct(pipe_item_t *item);
 
+/**
+ * selective_build_recon_y - 编码端回放解码端恢复流程, 生成本图的
+ * "解码端一致" Y 重建 (闭环差量)
+ *
+ * 前提: item->diff 已定稿 (y_diff 量化流 / kept_bitmap / bmp 网格 /
+ * offset, 即 diff_adaptive_signed_quant 的 selective_finalize_output
+ * 之后)。回放序列与恢复端逐函数一致:
+ *   拷贝 q 流 → dequantize_diff_signed → apply_base_plus_diff_signed
+ *   (同一 base 参考 ref_img、同一 offset) → fill_kept_pixels (kept 块
+ *   用 cur 原图 Y —— 依赖既有等式 "kept_jpeg 解码像素 == cur 原图像素",
+ *   由 bench_abs_delta 单层 |Δ| 上界实测背书)。
+ *
+ * kept 像素填充复用 fill_kept_pixels: 位图按拷贝改写 (色度段清零,
+ * 原始 diff.kept_bitmap 不动), 使其色度段循环天然跳过 (buf 色度平面
+ * 为空)。malloc 分配 (与 image.c 同分配器, 供 write 阶段与原图交换),
+ * 调用方 free / 交由 pipe_item_destroy 兜底。
+ *
+ * 返回: w*h 字节重建缓冲; 失败 (OOM/数据缺失) 返回 NULL, 调用方记
+ * 错误告警并继续 (该图退化为原图参考, 不 fail diff)。
+ */
+uint8_t *selective_build_recon_y(const pipe_item_t *item, const image_t *ref_img);
+
 /* ============================================================
  *  恢复阶段共享函数
  * ============================================================ */

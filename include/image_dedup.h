@@ -412,7 +412,28 @@ struct pipe_item_s {
      * write 端据此做统计净额修正 (撤销首次 base 计入, 按最终形态重计),
      * 避免同一张图被重复计数。 */
     uint8_t   swapped_recompress;
+
+    /* 解码端一致 Y 重建 (闭环差量): 仅 LOSSY 差量项 (SIGNED_QUANT 路径)
+     * 非空, diff 阶段以「base 的解码端一致像素」为参考算完差量后, 用恢复
+     * 端同一批函数回放生成。生命周期: write 成功 → 与原图交换 (image->data
+     * 指向重建, 原图释放); write 放弃 → 释放重建保留原图。malloc 分配
+     * (与 image.c 同分配器, 供交换), pipe_item_destroy 兜底释放。 */
+    uint8_t  *recon_y;
+
+    /* diff 参考捕获 (search probe 锁内捕获, diff 阶段只读消费):
+     * base 的解码端一致 Y 平面 (base->recon_y 或 base->image->data)。
+     * 指向 base 的缓冲, 有效性由 held_base 引用 (防逐出) + 子代计数门控
+     * (防放弃时释放重建) 保证, 仅在本 item 的 diff 期间消费。 */
+    const uint8_t *base_ref_y;
 };
+
+/* search 探测结论 (合并 search+diff 线程使用, pipe_search_probe 返回) */
+typedef enum {
+    SEARCH_PROBE_SETTLED   = 0,   /* 已入库 (未匹配/否决/交换等), 无需差量 */
+    SEARCH_PROBE_NEED_DIFF = 2,   /* 差量路径: held_base/base_ref_y/state 已就绪 */
+    SEARCH_PROBE_CONSUMED  = 1    /* 所有权已转移 (打回/reload 终点),
+                                   * 数值与 PIPE_STAGE_CONSUMED 一致 */
+} search_probe_result_t;
 
 /* ============================================================
  *  Reload 打回机制 (base 被 LRU 逐出后, 打回流水线头部重载)
@@ -461,8 +482,8 @@ extern const intptr_t g_reload_end_token_value;
  *
  * 内存说明: CUR 请求中的 cur 指向完整 item (image+DCT, MB 级), 但打回
  * 不复制数据——item 从正向队列挪到本队列, 总量守恒。系统在途 item 总量
- * 受 queues[1] 入口背压 (8 队列 × PIPE_QUEUE_LIMIT + 9 线程 ≈ 2057) 约束,
- * 故本队列中的 item 峰值 ≤ 2057, 与正常流水线满载缓冲同量级, 不会额外
+ * 受 queues[1] 入口背压 (8 队列 × PIPE_QUEUE_LIMIT + 8 线程 ≈ 2056) 约束,
+ * 故本队列中的 item 峰值 ≤ 2056, 与正常流水线满载缓冲同量级, 不会额外
  * 增长。BASE 请求仅含路径 (~530B)。
  *
  * 容量取 4096 > 2057 的作用是防死锁保险: 若 search push 阻塞, 它不再
@@ -551,12 +572,17 @@ int pipe_select_process(pipe_item_t *item);
 int pipe_select_init(void);
 void pipe_select_cleanup(void);
 
-/* Pipe 6: search (自定义线程: 处理 reload 打回, 收尾同步 read) */
+/* Pipe 5+6 合并: search + diff (自定义线程: 处理 reload 打回, 收尾同步
+ * read; 常规项在锁内 probe → 锁外 diff → 锁内 commit, 消除 search/diff
+ * 两个 stage 队列间的开环窗口) */
 gpointer pipe_search_stage_thread(gpointer arg);
 /* rematch_out: 角色交换 (§7.9) 产生的重匹配项 (被取代的原 base, 已置
  * RELOAD_CUR), 所有权交还调用方锁外发送 RELOAD_REQ_CUR 打回流水线
- * 头部——不持 g_search_mutex 做队列操作。无交换时置 NULL。 */
-int pipe_search_process(pipe_item_t *item, pipe_item_t **rematch_out);
+ * 头部——不持 g_search_mutex 做队列操作。无交换时置 NULL。
+ * 返回 search_probe_result_t: SETTLED (已入库) / NEED_DIFF (差量路径
+ * 就绪, 由合并线程执行 pipe_diff_process + 锁内 commit) / CONSUMED。 */
+search_probe_result_t pipe_search_probe(pipe_item_t *item,
+                                        pipe_item_t **reinjected_out);
 int pipe_search_init(void);
 void pipe_search_cleanup(void);
 pipe_item_t *pipe_search_get_item(const char *filepath);
@@ -610,6 +636,16 @@ extern const char *g_pipeline_input_dir;
 extern const char *g_pipeline_output_dir;
 
 int restore_run(const char *input_dir, const char *output_dir);
+
+/* 取单张 cmp 的解码端一致 Y 平面 (闭环差量: reload 重建用)。
+ * 以独立 run 语义恢复 cmp_path (链上 base 递归内存重建, 不落盘任何
+ * jpg), 成功后拷出重建像素的 Y 平面 (w*h 字节, malloc 分配, 调用方
+ * free)。input_dir 用于推导链上 base 的相对路径 (剥离前缀语义同
+ * restore_run 的输入根)。失败返回 -1 (out_y 不写入)。
+ * 仅压缩端合并 search+diff 线程串行调用 (内部改写 restore.c 的 run
+ * 全局, 非线程安全); 恢复模式 (restore_run) 与本函数互斥使用。 */
+int restore_cmp_y_plane(const char *cmp_path, const char *input_dir,
+                        uint8_t **out_y, int *out_w, int *out_h);
 
 /* bench_abs_delta 统计钩子 (restore.c 定义, 默认 NULL): 非空时每个顶层
  * 恢复请求成功后回调一次, 传参为重编码前的内存还原产物 (SQ/旋转路径

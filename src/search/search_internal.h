@@ -115,6 +115,13 @@ gboolean search_index_record_restore(pipe_item_t *item);
  * 预判结果与重查判定恒一致。 */
 const item_feature_record_t *search_index_record_find(const char *filepath);
 
+/* 反压缩放弃的锁内仲裁 (闭环差量, search_index.c 实现): LOSSY 项存在
+ * 子代引用 (child_count != 0) 时否决放弃 (强制写 cmp, 保证子代捕获的
+ * 解码端一致参考有效), 否则锁内权威化 state = LOSSLESS 并返回 TRUE。
+ * 调用方返回 TRUE 后须执行 search_write_fallback_publish (副作用) 并
+ * 释放 item->recon_y。 */
+gboolean search_write_try_abandon(pipe_item_t *item);
+
 /* 调试辅助: 输出与 best_filepath 匹配的特征值 (16 进制) 与窗口位置
  * (要求持锁; DEBUG_PRINTF=0 时为空操作) */
 void     search_index_debug_dump_matched(const pipe_item_t *item,

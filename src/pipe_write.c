@@ -235,18 +235,24 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
 
     /* 反压缩检查: 生成 cmp 后、写入前比较 cmp 与原图大小,
      * 若 cmp 不小于原图则放弃压缩, 不写输出文件 (视为原样保留)。
+     * 放弃仲裁为锁内判定 (search_write_try_abandon): 闭环差量下有子代
+     * 捕获过解码端重建参考的 LOSSY 项不得放弃 (否则子代参考与解码端
+     * 脱节) → 否决时强制写 cmp, 继续走下方写路径。
      * 层数 < M 的图 search 阶段已入索引/表, 放弃压缩不影响其作为
      * base 候选 (层数权威化为 1); 第 M 层图在此回退补入库 (§7.7)。 */
-    if (item->diff.compressed_len >= item->orig_jpg_size) {
+    if (item->diff.compressed_len >= item->orig_jpg_size &&
+        search_write_try_abandon(item)) {
         DPRINTF("[pipe_write] cmp (%zu bytes) >= 原图 (%zu bytes), 放弃压缩: %s\n",
                 item->diff.compressed_len, item->orig_jpg_size,
                 get_filename_from_path(item->filepath));
         /* 统计上视同 base: 保持原样、不产生 cmp 输出, 计入 base 图片数,
          * 不计入非base压缩率 (避免同一张图既算 base 又算非base) */
-        item->state = ITEM_LOSSLESS;       /* write 权威化: 预判有损但实际放弃 = 无损链 */
         /* 差量链层数权威化 (§7.7): 放弃压缩 = 未压缩 = 第 1 层;
          * 原第 M 层者 (search 未入索引) 在此以第 1 层身份补入索引/表 */
         search_write_fallback_publish(item);
+        /* 释放解码端重建, 保留原图 (放弃 ⟹ 解码端 = jpg 解码 = 原图) */
+        free(item->recon_y);
+        item->recon_y = NULL;
         /* 角色交换重注入项 (§7.9) 反压缩放弃 → 最终形态仍是原图,
          * 首次 write 已按 base 计过, 跳过统计防双计 */
         if (!item->swapped_recompress) {
@@ -260,6 +266,7 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         diff_clear_all(item);
         return 0;
     }
+    /* 放弃被否决 (子代引用重建参考): state 保持 LOSSY, 强制写 cmp */
 
     const char *odir = output_dir ? output_dir : g_output_dir;
     if (!odir) {
@@ -336,6 +343,17 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         g_exp_stats.lossy_images++;
     else
         g_exp_stats.lossless_images++;
+
+    /* 闭环内存纪律: 写成功的 LOSSY 项 → 释放原图 Y, image->data 指向
+     * 解码端重建 (稳态每表项只留 1 份 Y, 且表项像素 = 解码端像素)。
+     * 子代捕获规则统一 (LOSSY 且重建存在 → 恒取重建指针), 故任何子代
+     * 都不可能持有"输家" (原图) 缓冲; 若重建生成失败 (recon_y 为 NULL)
+     * 则无从交换, 保持原图 (OOM 级退化, 见 diff_adaptive.c)。 */
+    if (item->recon_y && item->image && item->image->y_only) {
+        free(item->image->data);
+        item->image->data = item->recon_y;
+        item->recon_y = NULL;
+    }
 
     DPRINTF("[pipe_write] 已写入: %s (%zu bytes)\n", out_path, written);
 

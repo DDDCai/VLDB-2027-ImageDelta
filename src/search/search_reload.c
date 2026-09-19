@@ -120,16 +120,97 @@ void search_reload_inflight_dec(void)
 }
 
 /**
+ * reload_rebuild_recon - reload 回来的 LOSSY base 重建解码端一致 Y
+ *
+ * reload 的 base 是全新 jpg 解码 (原图)。闭环差量下, 常驻副本 state 为
+ * LOSSY ⟹ 本图 write 已完成且写成 cmp (放弃时 fallback_publish 已把
+ * 副本权威化为 LOSSLESS; 能被 reload 说明曾被逐出 ⟹ write 已完成) ⟹
+ * 解码端像素 = cmp 恢复产物 ≠ 原图。此处按 pipe_write 的落盘约定定位
+ * cmp, 经 restore_cmp_y_plane (恢复端同代码路径) 取回重建 Y 并**替换**
+ * item->image->data (宽高不变, y_only 语义保持), 使子代捕获的参考与
+ * 未逐出时 (recon_y) 逐位一致。
+ *
+ * 失败 (cmp 缺失/恢复失败/维度不匹配): 保留原图并告警计数——该图
+ * 退化为原图参考 (开环, 子代误差至多叠加本图单层量化误差)。
+ *
+ * 锁外执行 (文件 IO + 递归恢复, 耗时); base 此刻仍 在 pending 集合,
+ * 打回的 cur 会持续等待, 无并发风险。
+ */
+static void reload_rebuild_recon(pipe_item_t *item)
+{
+    if (!item->image || !g_pipeline_output_dir) return;
+
+    /* rel: filepath 剥 g_pipeline_input_dir 前缀 (locate_base_cmp 同款) */
+    char rel[MAX_PATH_LEN];
+    snprintf(rel, sizeof(rel), "%s", item->filepath);
+    if (g_pipeline_input_dir) {
+        size_t ilen = strlen(g_pipeline_input_dir);
+        if (strncmp(item->filepath, g_pipeline_input_dir, ilen) == 0) {
+            const char *p = item->filepath + ilen;
+            while (*p == '/') p++;
+            snprintf(rel, sizeof(rel), "%s", p);
+        }
+    }
+    size_t rlen = strlen(rel);
+    const char *dot = strrchr(rel, '.');
+    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
+        rlen = (size_t)(dot - rel);
+
+    char cmp_path[MAX_PATH_LEN * 2];
+    int n = snprintf(cmp_path, sizeof(cmp_path), "%s/%.*s.cmp",
+                     g_pipeline_output_dir, (int)rlen, rel);
+    if (n < 0 || (size_t)n >= sizeof(cmp_path)) return;
+
+    uint64_t t0 = g_get_monotonic_time();
+    uint8_t *recon = NULL;
+    int rw = 0, rh = 0;
+    int rc = restore_cmp_y_plane(cmp_path, g_pipeline_output_dir,
+                                 &recon, &rw, &rh);
+    g_exp_stats.reload_recon_us += g_get_monotonic_time() - t0;
+    g_exp_stats.reload_recon_count++;
+
+    if (rc != 0 || !recon ||
+        rw != item->image->width || rh != item->image->height) {
+        g_exp_stats.reload_recon_fail++;
+        fprintf(stderr, "[pipe_search] reload 重建失败, 保留原图参考: %s (cmp=%s rc=%d)\n",
+                item->filepath, cmp_path, rc);
+        free(recon);   /* rc==0 但维度不匹配时释放 (malloc 分配) */
+        return;
+    }
+
+    /* 替换 jpg 解码的原图 Y (image_create_y 的 malloc 分配器一致) */
+    free(item->image->data);
+    item->image->data = recon;
+    DPRINTF("[pipe_search] reload 重建完成 (解码端一致 Y): %s\n", item->filepath);
+}
+
+/**
  * search_reload_handle_base - RELOAD_BASE 分支: base reload 完成
  *
  * base 经 read 重读 + decode 解码后回到 search 阶段:
- * 1. 从"正在 reload"集合移除 (等待它的 cur 会自行打回重查并命中)
- * 2. 恢复特征字段 (diff 检测依赖), 重新入 g_item_table
- * 3. 本 item 终止流转 (不进入 diff/compress/write)
+ * 1. LOSSY 副本先行锁外重建 (cmp → 解码端一致 Y, 见 reload_rebuild_recon;
+ *    期间 base 仍在 pending 集合, 打回的 cur 持续等待, 无并发窗口)
+ * 2. 从"正在 reload"集合移除 (等待它的 cur 会自行打回重查并命中)
+ * 3. 恢复特征字段 (diff 检测依赖), 重新入 g_item_table
+ * 4. 本 item 终止流转 (不进入 diff/compress/write)
  */
 int search_reload_handle_base(pipe_item_t *item)
 {
+    /* 重建预判 (锁内读副本 state): LOSSY ⟹ cmp 存在, 需要取回解码端
+     * 一致像素; LOSSLESS/副本缺失 → jpg 解码像素即解码端像素, 免重建 */
+    gboolean need_recon = FALSE;
     g_mutex_lock(&g_search_mutex);
+    const item_feature_record_t *rec =
+        search_index_record_find(item->filepath);
+    need_recon = (rec && rec->state == ITEM_LOSSY);
+    g_mutex_unlock(&g_search_mutex);
+
+    if (need_recon)
+        reload_rebuild_recon(item);   /* 锁外 (文件 IO + 递归恢复) */
+
+    g_mutex_lock(&g_search_mutex);
+
+    g_exp_stats.reload_base_count++;
 
     /* 从"正在 reload"集合移除 */
     g_hash_table_remove(g_pending_reload, item->filepath);

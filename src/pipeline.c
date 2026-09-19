@@ -31,6 +31,11 @@ void pipe_item_destroy(pipe_item_t *item)
     if (item->dct)   dct_coeff_destroy(item->dct);
     g_free(item->jpeg_head);
 
+    /* 解码端一致重建 (闭环差量) 兜底释放: 正常流程中 write 已交换
+     * (成功) 或释放 (放弃), 此处覆盖未走完 write 的销毁路径 */
+    free(item->recon_y);
+    item->recon_y = NULL;
+
     /* 释放线性变换候选集 (select 阶段消费后置 NULL; 未消费时兜底释放) */
     g_free(item->candidates);
 
@@ -227,8 +232,11 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
     g_pipeline_input_dir = input_dir;
 
     /* 注册管道阶段 (decode 拆为 dct_decode + pixel_decode 两 pipe)
-     * read/search 用自定义线程 (reload 打回机制: 双输入队列/统一打回/收尾同步),
-     * process 槽位为 NULL (各自线程函数内部调用带出参的 process 实现) */
+     * read/search+diff 用自定义线程 (reload 打回机制: 双输入队列/统一
+     * 打回/收尾同步), process 槽位为 NULL (各自线程函数内部调用带出参
+     * 的 process 实现)。search 与 diff 合并为单线程 (probe → 锁外 diff
+     * → 锁内 commit): 消除两 stage 队列间的开环窗口, 使「表项 ⟺ 已
+     * diff ⟺ 解码端一致重建就绪」成为结构不变量 (闭环差量) */
     static pipe_stage_t stages[] = {
         { "read",          NULL,                       pipe_read_stage_thread  },
         { "dct_decode",    pipe_decode_dct_process,    NULL },   /* 熵解码 → DCT 系数 */
@@ -236,7 +244,6 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir)
         { "feature",       pipe_feature_process,       NULL },   /* thread_func 按方法设置 ↓ */
         { "select",        pipe_select_process,        NULL },   /* 统一线性变换选择 */
         { "search",        NULL,                       pipe_search_stage_thread },
-        { "diff",          pipe_diff_process,          NULL },
         { "compress",      pipe_compress_process,      NULL },
         { "write",         write_stage_wrapper,        NULL },
     };

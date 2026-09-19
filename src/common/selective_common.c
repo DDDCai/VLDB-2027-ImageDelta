@@ -53,6 +53,74 @@ int selective_encode_kept_dct(pipe_item_t *item)
     return 0;
 }
 
+uint8_t *selective_build_recon_y(const pipe_item_t *item, const image_t *ref_img)
+{
+    if (!item || !item->image || !item->diff.y_diff ||
+        !item->diff.kept_bitmap || !ref_img || !ref_img->data)
+        return NULL;
+
+    const int w = item->image->width;
+    const int h = item->image->height;
+    const size_t y_sz = (size_t)w * h;
+    if (y_sz == 0) return NULL;
+
+    /* 位图拷贝: Y 段照抄, 色度段清零 (原始 diff.kept_bitmap 不动)。
+     * 清零使 fill_kept_pixels 的色度段循环按位测试天然跳过, 本函数
+     * 无需色度平面 (buf.cw/ch = 0)。 */
+    const int bmp_y_cols = item->diff.bmp_cols[0];
+    const int bmp_y_rows = item->diff.bmp_rows[0];
+    size_t bmp_y_len = ((size_t)bmp_y_cols * bmp_y_rows + 7) / 8;
+    if (bmp_y_len > item->diff.kept_bitmap_len)
+        bmp_y_len = item->diff.kept_bitmap_len;
+
+    uint8_t *bmp_copy = g_malloc(item->diff.kept_bitmap_len);
+    if (!bmp_copy) return NULL;
+    memcpy(bmp_copy, item->diff.kept_bitmap, item->diff.kept_bitmap_len);
+    if (item->diff.kept_bitmap_len > bmp_y_len)
+        memset(bmp_copy + bmp_y_len, 0, item->diff.kept_bitmap_len - bmp_y_len);
+
+    /* 差量拷贝 → signed 反量化 + 重心重建 (恢复端同函数, 码流副本不动) */
+    uint8_t *dq = g_malloc(y_sz);
+    if (!dq) { g_free(bmp_copy); return NULL; }
+    memcpy(dq, item->diff.y_diff, y_sz);
+    dequantize_diff_signed(dq, y_sz);
+
+    /* 栈上视图: cmp_data_t (offset + 改写位图) / pixel_diff_t / cur_pixel_buf_t */
+    cmp_data_t cmp_view;
+    memset(&cmp_view, 0, sizeof(cmp_view));
+    cmp_view.offset_x = item->diff.offset_x;
+    cmp_view.offset_y = item->diff.offset_y;
+    cmp_view.kept_bitmap = bmp_copy;
+    cmp_view.kept_bitmap_len = item->diff.kept_bitmap_len;
+
+    pixel_diff_t diff_view;
+    memset(&diff_view, 0, sizeof(diff_view));
+    diff_view.y = dq;
+    diff_view.y_len = y_sz;
+
+    cur_pixel_buf_t buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.w = w; buf.h = h; buf.cw = 0; buf.ch = 0;
+    buf.y = calloc(y_sz, 1);   /* malloc 系分配器 (与 image.c 一致, 供交换) */
+    if (!buf.y) { g_free(dq); g_free(bmp_copy); return NULL; }
+
+    /* base 参考 + 反量化差量 → 重建 (与恢复端 apply 完全同函数) */
+    apply_base_plus_diff_signed(&cmp_view, ref_img, &diff_view, &buf);
+
+    /* kept 块填充: 恢复端同函数 (kept 源 = cur 原图 Y, 位图色度段已清零)。
+     * kept_data_t 视图直接引用 cur 原图 (只读, 无拷贝) */
+    kept_data_t kept_view;
+    memset(&kept_view, 0, sizeof(kept_view));
+    kept_view.w = w; kept_view.h = h;
+    kept_view.cw = 0; kept_view.ch = 0;
+    kept_view.y = (uint8_t *)item->image->data;
+    fill_kept_pixels(&cmp_view, &kept_view, &buf);
+
+    g_free(dq);
+    g_free(bmp_copy);
+    return buf.y;
+}
+
 /* ============================================================
  *  恢复阶段共享函数
  * ============================================================ */

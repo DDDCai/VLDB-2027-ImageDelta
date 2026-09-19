@@ -16,6 +16,7 @@
  */
 #include "diff_common.h"
 #include "common/image_utils.h"
+#include "common/selective_common.h"
 #include <stdint.h>
 
 /* DCT_SUB 差量系数的最大安全绝对值。
@@ -423,6 +424,15 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
                                bmp_cr_cols, bmp_cr_rows,
                                kept_count,
                                y_size);
+
+    /* 9. 编码端闭环: 回放解码端恢复流程生成本图"解码端一致" Y 重建。
+     * 参考即本函数用的 base 视图 (调用方已替换为解码端一致像素)。
+     * 失败不 fail diff (会丢图): 记错误告警, 该图退化为原图参考
+     * (其子代的开环误差至多叠加本图单层量化误差, OOM 级罕见路径)。 */
+    item->recon_y = selective_build_recon_y(item, base_item->image);
+    if (!item->recon_y)
+        fprintf(stderr, "[diff:adaptive] 解码端一致重建生成失败, 本图退化为原图参考: %s\n",
+                item->filepath);
 
     DPRINTF("[diff:adaptive] SIGNED_QUANT路径 (offset=%d,%d) Y:%zu 色度整分量kept kept:%d\n",
            offset_x_px, offset_y_px, y_size, kept_count);

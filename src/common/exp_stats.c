@@ -103,7 +103,7 @@ void exp_stats_init(const char *input_dir, const char *output_dir,
     /* 初始化 pipe 计时 */
     static const char *pipe_names[EXP_PIPE_COUNT] = {
         "read", "dct_decode", "pixel_decode", "feature", "select",
-        "search", "diff", "compress", "write"
+        "search+diff", "compress", "write"
     };
     for (int i = 0; i < EXP_PIPE_COUNT; i++) {
         g_exp_stats.pipe_timing[i].name = pipe_names[i];
@@ -289,6 +289,17 @@ void exp_stats_finish(void)
         fprintf(fp, "放弃压缩图片数:     %u (cmp不小于原图, 按原样保留, 已计入Base数)\n",
                 g_exp_stats.fallback_images);
     }
+    if (g_exp_stats.abandon_blocked > 0) {
+        fprintf(fp, "放弃被否决数:       %u (子代已引用重建参考, 强制写cmp)\n",
+                g_exp_stats.abandon_blocked);
+    }
+    if (g_exp_stats.reload_base_count > 0) {
+        fprintf(fp, "reload重建:         %u/%u 次 lossy (base数 %u, 累计 %.3f 秒, 失败 %u)\n",
+                g_exp_stats.reload_recon_count, g_exp_stats.reload_base_count,
+                g_exp_stats.reload_base_count,
+                g_exp_stats.reload_recon_us / 1e6,
+                g_exp_stats.reload_recon_fail);
+    }
     fprintf(fp, "原始总大小:         %.2f MB\n",
             (double)g_exp_stats.orig_total / (1024.0 * 1024.0));
     fprintf(fp, "非Base原始大小:     %.2f MB\n",
@@ -338,6 +349,10 @@ void exp_stats_finish(void)
     }
     if (g_exp_stats.fallback_images > 0) {
         fprintf(stdout, "放弃压缩:   %u (计入base)\n", g_exp_stats.fallback_images);
+    }
+    if (g_exp_stats.abandon_blocked > 0) {
+        fprintf(stdout, "放弃否决:   %u (子代引用重建, 强制写cmp)\n",
+                g_exp_stats.abandon_blocked);
     }
     fprintf(stdout, "原始总大小: %.2f MB\n", (double)g_exp_stats.orig_total / (1024.0 * 1024.0));
     fprintf(stdout, "输出总大小: %.2f MB\n", (double)g_exp_stats.output_total / (1024.0 * 1024.0));

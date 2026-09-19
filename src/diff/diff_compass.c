@@ -131,6 +131,19 @@ int diff_compass_process(pipe_item_t *item)
         return -1;
     }
 
+    /* 0. 差量参考 (闭环): probe 锁内捕获的 base 解码端一致 Y (base 自己
+     * 的重建, 或 base 无损/重建缺失时的原图)。缺失 (异常路径) 回退
+     * base 原图像素 —— 开环行为, 与重建生成失败时的退化一致。 */
+    const image_t *ref;
+    image_t ref_view;
+    if (item->base_ref_y) {
+        ref_view = *base_item->image;          /* 结构体视图: 宽高/色度字段照抄 */
+        ref_view.data = (uint8_t *)item->base_ref_y;   /* Y 平面替换为参考 */
+        ref = &ref_view;
+    } else {
+        ref = base_item->image;
+    }
+
     /* 1. 变换检测: search 阶段已预计算 (item->trans_*), 此处直接消费。
      * votes 不足的 cur 在 search 已按未匹配处理 (match 清空),
      * 走 selective_init_check 的跳过分支, 不会到达这里。 */
@@ -147,18 +160,21 @@ int diff_compass_process(pipe_item_t *item)
      * → DCT_SUB (字节级无损); LOSSY (非对齐, 或 base 有损 — 宽松链降级)
      * → SIGNED_QUANT。state 与落盘 flags 一一对应, 链纯度可静态判定 */
     if (rot == 0 && flip == 0) {
+        pipe_item_t base_view;
+        memcpy(&base_view, base_item, sizeof(pipe_item_t));
+        base_view.image = (image_t *)ref;      /* 像素差量经视图取参考 */
         if (item->state == ITEM_LOSSLESS) {
-            ret = diff_adaptive_dct_sub(item, base_item, offset_x_px, offset_y_px);
+            ret = diff_adaptive_dct_sub(item, &base_view, offset_x_px, offset_y_px);
         } else {
-            ret = diff_adaptive_signed_quant(item, base_item, offset_x_px, offset_y_px);
+            ret = diff_adaptive_signed_quant(item, &base_view, offset_x_px, offset_y_px);
         }
         pipe_search_put_item(base_item);
         return ret;
     }
 
-    /* 3. 旋转/翻转场景: 变换 base 像素 → base_t, 复用 signed_quant */
+    /* 3. 旋转/翻转场景: 变换参考像素 → base_t, 复用 signed_quant */
     image_t *base_t = NULL;
-    if (compass_transform_image(base_item->image, rot, flip, &base_t) != 0) {
+    if (compass_transform_image(ref, rot, flip, &base_t) != 0) {
         fprintf(stderr, "[diff:compass] base 像素变换失败\n");
         pipe_search_put_item(base_item);
         return -1;

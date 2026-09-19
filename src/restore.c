@@ -393,6 +393,70 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     cmp_data_free(&cmp);
     return ret;
 }
+
+/* ============================================================
+ *  单图解码端一致 Y 提取 (压缩端 reload 重建用, 闭环差量)
+ * ============================================================ */
+
+int restore_cmp_y_plane(const char *cmp_path, const char *input_dir,
+                        uint8_t **out_y, int *out_w, int *out_h)
+{
+    if (!cmp_path || !out_y) return -1;
+
+    /* 保存/恢复 run 全局: 本函数以独立 run 语义执行, 与压缩端流水线
+     * 并存 (仅由合并 search+diff 线程串行调用, 不与 restore_run 并发) */
+    char saved_input_dir[MAX_PATH_LEN];
+    snprintf(saved_input_dir, sizeof(saved_input_dir), "%s", g_restore_input_dir);
+    int saved_write_intermediates = g_write_intermediates;
+    int saved_write_top = g_restore_write_top;
+
+    snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), "%s",
+             input_dir ? input_dir : ".");
+    g_write_intermediates = 0;   /* 链上中间图不落盘, 仅内存产物 */
+    g_restore_write_top = 0;     /* 顶层同样只产出内存产物 */
+
+    rset_init();                 /* 每 run 独立去重集合 (线性链内无重复) */
+
+    /* rel 取 basename: 链上 base 的相对路径推导只依赖
+     * g_restore_input_dir 前缀剥离, rel 仅作 rset 键与 (不落盘的)
+     * 输出路径, basename 足够 */
+    const char *slash = strrchr(cmp_path, '/');
+    const char *rel = slash ? slash + 1 : cmp_path;
+
+    restore_product_t *prod = NULL;
+    int r = restore_single_ex(cmp_path, rel, ".", 0, 0, &prod);
+
+    int ret = -1;
+    if (r == 0 && prod && prod->img) {
+        /* SQ/旋转路径产物为三平面 image_t, Y 平面在前 w*h 字节 */
+        int w = prod->img->width, h = prod->img->height;
+        size_t y_sz = (size_t)w * h;
+        uint8_t *y = malloc(y_sz);   /* 调用方 image->data 同分配器 (可交换) */
+        if (y) {
+            memcpy(y, prod->img->data, y_sz);
+            *out_y = y;
+            if (out_w) *out_w = w;
+            if (out_h) *out_h = h;
+            ret = 0;
+        }
+    } else if (r == 0) {
+        /* DCT_SUB 无损节点无像素产物: 调用方仅在 LOSSY 项上调用,
+         * 此为防御分支 (保持原图参考即可, 无损节点原图=解码端像素) */
+        fprintf(stderr, "[restore] cmp 产物无像素 (DCT_SUB?), 保留原图参考: %s\n",
+                cmp_path);
+    }
+
+    product_free(prod);
+    rset_destroy();
+
+    /* 恢复 run 全局 */
+    snprintf(g_restore_input_dir, sizeof(g_restore_input_dir), "%s", saved_input_dir);
+    g_write_intermediates = saved_write_intermediates;
+    g_restore_write_top = saved_write_top;
+
+    return ret;
+}
+
 /* ============================================================
  *  恢复模式入口
  * ============================================================ */
