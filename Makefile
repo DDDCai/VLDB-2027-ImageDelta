@@ -195,7 +195,8 @@ PXD_OBJS = $(addprefix pxdedup/obj/,$(PXD_SRCS:.c=.o))
 RC_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
           jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c \
           method_cheng.c method_cheng_restore.c method_mlic.c \
-          method_mlic_restore.c method_jpegls.c method_jpegls_restore.c exp_stats.c
+          method_mlic_restore.c method_dlpr.c method_dlpr_restore.c \
+          method_jpegls.c method_jpegls_restore.c exp_stats.c
 RC_OBJS = $(addprefix recompress/obj/,$(RC_SRCS:.c=.o))
 
 XD_SRCS = pipeline.c pipe_read.c pipe_odess.c pipe_select.c fea_index.c \

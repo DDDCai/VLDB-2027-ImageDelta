@@ -16,6 +16,8 @@ CFLAGS   = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
            -DCHENG_SCRIPT=\"$(CURDIR)/pants_helper.py\" \
            -DMLIC_SCRIPT=\"$(CURDIR)/mlic_helper.py\" \
            -DMLIC_MODELS_DIR=\"$(CURDIR)/models\" \
+           -DDLPR_SCRIPT=\"$(CURDIR)/dlpr_helper.py\" \
+           -DDLPR_MODELS_DIR=\"$(CURDIR)/models/DLPR\" \
            -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" \
            -DDEBUG_PRINTF=$(DEBUG_PRINTF) \
            -I. -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0)
@@ -41,7 +43,8 @@ LDFLAGS += -L$(CHARLS_DIR)/lib64 \
 
 SRCS = main.c pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
        jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c method_cheng.c method_cheng_restore.c \
-       method_mlic.c method_mlic_restore.c method_jpegls.c method_jpegls_restore.c exp_stats.c
+       method_mlic.c method_mlic_restore.c method_dlpr.c method_dlpr_restore.c \
+       method_jpegls.c method_jpegls_restore.c exp_stats.c
 OBJS = $(SRCS:%.c=obj/%.o)
 TARGET = bin/recompress
 

@@ -176,6 +176,10 @@ int  jpeg_encode_pixels_with_quality(const uint8_t *y, const uint8_t *cb, const 
 int  jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
                            int crop_w, int crop_h, int quality,
                            uint8_t **out_data, size_t *out_len);
+/* 按源 JPEG 头 (量化表/采样因子/Huffman) 编码 RGB, 恢复端精确重建用 */
+int  jpeg_encode_from_rgb_with_head(const uint8_t *rgb_full, int w, int h,
+                                    const uint8_t *jpeg_head, size_t jpeg_head_len,
+                                    uint8_t **out_data, size_t *out_len);
 /* DCT 域转码 */
 struct jpeg_decompress_struct;   /* 前向声明: 本头文件不包含 jpeglib.h */
 int  jpeg_decode_to_dct(const uint8_t *data, size_t data_len, dct_coeff_t **dct_out);
@@ -206,6 +210,15 @@ void method_mlic_fini(void);
 int method_mlic_restore_process(pipe_item_t *item);
 int method_mlic_restore_init(int quality);
 void method_mlic_restore_fini(void);
+int method_dlpr_process(pipe_item_t *item);
+int method_dlpr_init(int quality);
+void method_dlpr_fini(void);
+int method_dlpr_restore_process(pipe_item_t *item);
+int method_dlpr_restore_init(int quality);
+void method_dlpr_restore_fini(void);
+/* -q → (variant, tau) 映射: q=0 -> (ll, 0) 无损; q>=1 -> (nll, q) 近无损
+ * (tau=q, q>5 按 DLPR 官方实现截断为 5) */
+void method_dlpr_quality_map(int quality, int *variant, int *tau);
 int method_jpegls_init(int quality);
 void method_jpegls_fini(void);
 int method_jpegls_process(pipe_item_t *item);

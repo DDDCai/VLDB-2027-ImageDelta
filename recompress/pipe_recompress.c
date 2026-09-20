@@ -15,6 +15,8 @@ static const recompress_method_t g_methods[] = {
     { "cheng_restore",  0, 0, method_cheng_restore_init,   method_cheng_restore_fini,   method_cheng_restore_process  },
     { "mlic",           1, 0, method_mlic_init,            method_mlic_fini,            method_mlic_process           },
     { "mlic_restore",   0, 0, method_mlic_restore_init,    method_mlic_restore_fini,    method_mlic_restore_process   },
+    { "dlpr",           1, 0, method_dlpr_init,            method_dlpr_fini,            method_dlpr_process           },
+    { "dlpr_restore",   0, 0, method_dlpr_restore_init,    method_dlpr_restore_fini,    method_dlpr_restore_process   },
     { "jpegls",         0, 0, method_jpegls_init,          method_jpegls_fini,          method_jpegls_process         },
     { "jpegls_restore", 0, 0, NULL,                        NULL,                        method_jpegls_restore_process },
 };

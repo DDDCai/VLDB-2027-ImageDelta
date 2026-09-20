@@ -45,10 +45,11 @@
 /* 方法名 → 压缩文件扩展名 */
 static const char *method_ext_of(const char *method)
 {
-    if (strcmp(method, "jxl_restore")        == 0) return ".jxl";
-    if (strcmp(method, "cheng_restore")      == 0) return ".cheng";
-    if (strcmp(method, "mlic_restore")       == 0) return ".mlic";
-    if (strcmp(method, "jpegls_restore")     == 0) return ".jls";
+    if (strcmp(method, "jxl_restore")    == 0) return ".jxl";
+    if (strcmp(method, "cheng_restore")  == 0) return ".cheng";
+    if (strcmp(method, "mlic_restore")   == 0) return ".mlic";
+    if (strcmp(method, "dlpr_restore")   == 0) return ".dlpr";
+    if (strcmp(method, "jpegls_restore") == 0) return ".jls";
     return NULL;
 }
 
@@ -161,7 +162,7 @@ int main(int argc, char *argv[])
             if (quality < 0) quality = 0;
         }
         else {
-            fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore|jpegls_restore>"
+            fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore|dlpr_restore|jpegls_restore>"
                             " -d <数据集目录|单个文件> -o <输出目录>"
                             " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
                             " [-q 质量等级]\n",
@@ -170,7 +171,7 @@ int main(int argc, char *argv[])
         }
     }
     if (!method_name || !input || !out || reps < 1) {
-        fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore|jpegls_restore>"
+        fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore|dlpr_restore|jpegls_restore>"
                         " -d <数据集目录|单个文件> -o <输出目录>"
                         " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
                         " [-q 质量等级]\n",
@@ -181,7 +182,7 @@ int main(int argc, char *argv[])
     const char *ext = method_ext_of(method_name);
     if (!ext) {
         fprintf(stderr, "[bench] 不支持的恢复方法: %s"
-                        " (仅 jxl_restore/cheng_restore/mlic_restore/jpegls_restore)\n",
+                        " (仅 jxl_restore/cheng_restore/mlic_restore/dlpr_restore/jpegls_restore)\n",
                 method_name);
         return 1;
     }

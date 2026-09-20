@@ -374,6 +374,129 @@ int jpeg_encode_from_rgb(const uint8_t *rgb_full, int w_full, int h_full,
 }
 
 /* ============================================================
+ *  RGB → JPEG 编码 (使用源 JPEG 头的量化表/采样因子, 恢复端用)
+ * ============================================================ */
+
+/**
+ * jpeg_encode_from_rgb_with_head - 以源 JPEG 头部参数将 RGB 编码为 JPEG
+ *
+ * 与 jpeg_encode_from_rgb (估计质量 + 默认参数) 不同, 本函数从
+ * jpeg_head (SOI~SOS) 解析出原始量化表 / 采样因子 / Huffman 表 /
+ * restart interval 并复用, 保证: 对恢复出的像素 (与原图解码像素一致)
+ * 做 DCT+量化后得到与原图相同的量化系数, 解码像素逐位一致 (仅受
+ * YCbCr↔RGB 整数转换往返误差影响, 个别系数可能偏移 1)。
+ *
+ * 渐进式源图按 baseline 编码 (系数相同, 解码像素不变, 仅文件布局不同)。
+ * 灰度源图 (num_components=1) 按 RGB 输入转灰度编码 (r=g=b 时精确还原)。
+ */
+int jpeg_encode_from_rgb_with_head(const uint8_t *rgb_full, int w, int h,
+                                   const uint8_t *jpeg_head, size_t jpeg_head_len,
+                                   uint8_t **out_data, size_t *out_len)
+{
+    if (!rgb_full || w <= 0 || h <= 0 || !jpeg_head || jpeg_head_len == 0 ||
+        !out_data || !out_len)
+        return -1;
+
+    /* 构造假 JPEG: jpeg_head + 假扫描 + EOI, 用于读取编码参数 */
+    size_t fake_len = jpeg_head_len + 3;
+    uint8_t *fake_jpeg = g_malloc(fake_len);
+    if (!fake_jpeg) return -1;
+    memcpy(fake_jpeg, jpeg_head, jpeg_head_len);
+    fake_jpeg[jpeg_head_len] = 0x00;
+    fake_jpeg[jpeg_head_len + 1] = 0xFF;
+    fake_jpeg[jpeg_head_len + 2] = 0xD9;
+
+    struct jpeg_decompress_struct dcinfo;
+    struct jpeg_error_mgr djerr;
+    dcinfo.err = jpeg_std_error(&djerr);
+    jpeg_create_decompress(&dcinfo);
+    jpeg_mem_src(&dcinfo, fake_jpeg, fake_len);
+
+    if (jpeg_read_header(&dcinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+    int ncomp = dcinfo.num_components;
+    if (ncomp < 1 || ncomp > 3) {
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+
+    uint8_t *enc_buf = NULL;
+    unsigned long enc_sz = 0;
+    jpeg_mem_dest(&cinfo, &enc_buf, &enc_sz);
+
+    /* RGB 输入 (恢复端像素统一为 RGB); 灰度源走 JCS_GRAYSCALE 输出 */
+    cinfo.input_components = 3;
+    cinfo.in_color_space   = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    if (ncomp == 1) {
+        jpeg_set_colorspace(&cinfo, JCS_GRAYSCALE);
+    } else {
+        jpeg_set_colorspace(&cinfo, JCS_YCbCr);
+    }
+
+    cinfo.image_width  = (JDIMENSION)w;
+    cinfo.image_height = (JDIMENSION)h;
+    cinfo.progressive_mode = FALSE;   /* 渐进源按 baseline 编码 (系数不变) */
+    cinfo.optimize_coding  = FALSE;   /* 使用复制的 Huffman 表 */
+
+    /* 复制源图采样因子 */
+    cinfo.max_h_samp_factor = dcinfo.max_h_samp_factor;
+    cinfo.max_v_samp_factor = dcinfo.max_v_samp_factor;
+    for (int c = 0; c < ncomp; c++) {
+        cinfo.comp_info[c].h_samp_factor = dcinfo.comp_info[c].h_samp_factor;
+        cinfo.comp_info[c].v_samp_factor = dcinfo.comp_info[c].v_samp_factor;
+    }
+
+    /* 复制源图量化表 (关键: 保证量化系数与原图一致)。
+     * 注意: 不复制源 Huffman 表 —— 非规范源图 (自定义/损坏优化表) 的
+     * DHT 会破坏重编码的熵编码, 且 Huffman 表只影响文件大小、不影响
+     * 解码像素, 使用 libjpeg 标准表即可。 */
+    for (int i = 0; i < NUM_QUANT_TBLS; i++) {
+        if (dcinfo.quant_tbl_ptrs[i] && cinfo.quant_tbl_ptrs[i]) {
+            memcpy(cinfo.quant_tbl_ptrs[i], dcinfo.quant_tbl_ptrs[i],
+                   sizeof(JQUANT_TBL));
+            cinfo.quant_tbl_ptrs[i]->sent_table = FALSE;
+        }
+    }
+
+    jpeg_start_compress(&cinfo, TRUE);
+
+    size_t row_stride = (size_t)w * 3;
+    JSAMPROW row_buf = g_malloc(row_stride);
+    if (!row_buf) {
+        jpeg_destroy_compress(&cinfo);
+        jpeg_destroy_decompress(&dcinfo);
+        g_free(fake_jpeg);
+        return -1;
+    }
+
+    while (cinfo.next_scanline < cinfo.image_height) {
+        memcpy(row_buf, rgb_full + cinfo.next_scanline * row_stride, row_stride);
+        jpeg_write_scanlines(&cinfo, &row_buf, 1);
+    }
+
+    g_free(row_buf);
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    jpeg_destroy_decompress(&dcinfo);
+    g_free(fake_jpeg);
+
+    *out_data = enc_buf;
+    *out_len  = (size_t)enc_sz;
+    return 0;
+}
+
+/* ============================================================
  *  JPEG 像素编码 (含 quality 参数)
  * ============================================================ */
 

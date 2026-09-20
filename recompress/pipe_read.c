@@ -29,7 +29,8 @@ static int is_supported_file(const char *name)
             strcasecmp(ext, ".jxl")   == 0 ||
             strcasecmp(ext, ".cheng") == 0 ||
             strcasecmp(ext, ".mlic")  == 0 ||
-            strcasecmp(ext, ".jls")   == 0);
+            strcasecmp(ext, ".jls")   == 0 ||
+            strcasecmp(ext, ".dlpr")  == 0);
 }
 
 /* 目录入栈 (动态扩容) */
