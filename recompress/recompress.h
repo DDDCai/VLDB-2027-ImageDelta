@@ -206,6 +206,10 @@ void method_mlic_fini(void);
 int method_mlic_restore_process(pipe_item_t *item);
 int method_mlic_restore_init(int quality);
 void method_mlic_restore_fini(void);
+int method_jpegls_init(int quality);
+void method_jpegls_fini(void);
+int method_jpegls_process(pipe_item_t *item);
+int method_jpegls_restore_process(pipe_item_t *item);
 
 /* 工具函数 */
 int  ensure_dir_exists(const char *dir_path);

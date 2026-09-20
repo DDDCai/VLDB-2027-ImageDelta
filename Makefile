@@ -167,7 +167,7 @@ PXD_OBJS = $(addprefix pxdedup/obj/,$(PXD_SRCS:.c=.o))
 RC_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
           jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c \
           method_cheng.c method_cheng_restore.c method_mlic.c \
-          method_mlic_restore.c exp_stats.c
+          method_mlic_restore.c method_jpegls.c method_jpegls_restore.c exp_stats.c
 RC_OBJS = $(addprefix recompress/obj/,$(RC_SRCS:.c=.o))
 
 XD_SRCS = pipeline.c pipe_read.c pipe_odess.c pipe_select.c fea_index.c \
@@ -197,8 +197,12 @@ xdelta-objs:
 
 # JPEG XL 本地目录 (recompress 方法族链接需要)
 JXL_DIR = libjxl-0.7.2/install
+# CharLS (JPEG-LS) 本地目录 (recompress 方法族链接需要)
+CHARLS_DIR = charls-2.4.4/install
 RC_LDFLAGS = $(LDFLAGS) -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' \
-             -ljxl -ljxl_threads -lhwy -lpthread
+             -ljxl -ljxl_threads -lhwy \
+             -L$(CHARLS_DIR)/lib64 -Wl,-rpath,'$$ORIGIN/../$(CHARLS_DIR)/lib64' \
+             -lcharls -lpthread
 
 BENCH_PXD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
                    -Iinclude -Ipxdedup -I$(JPEG_TURBO_DIR)/include \
@@ -206,7 +210,7 @@ BENCH_PXD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
 
 BENCH_RC_CFLAGS  = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
                    -Iinclude -Irecompress -I$(JPEG_TURBO_DIR)/include \
-                   -I$(JXL_DIR)/include \
+                   -I$(JXL_DIR)/include -I$(CHARLS_DIR)/include \
                    $(shell pkg-config --cflags glib-2.0)
 
 bench_restore_pxdedup: bench/bench_restore_pxdedup.c pxdedup-objs | dirs

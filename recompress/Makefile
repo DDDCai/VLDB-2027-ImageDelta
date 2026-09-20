@@ -26,9 +26,16 @@ LDFLAGS += -L$(JXL_DIR)/lib \
            -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' \
            -ljxl -ljxl_threads -lhwy
 
+# CharLS (JPEG-LS) 本地目录: ../charls-2.4.4/install
+CHARLS_DIR = ../charls-2.4.4/install
+CFLAGS  += -I$(CHARLS_DIR)/include
+LDFLAGS += -L$(CHARLS_DIR)/lib64 \
+           -Wl,-rpath,'$$ORIGIN/../$(CHARLS_DIR)/lib64' \
+           -lcharls
+
 SRCS = main.c pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
        jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c method_cheng.c method_cheng_restore.c \
-       method_mlic.c method_mlic_restore.c exp_stats.c
+       method_mlic.c method_mlic_restore.c method_jpegls.c method_jpegls_restore.c exp_stats.c
 OBJS = $(SRCS:%.c=obj/%.o)
 TARGET = bin/recompress
 

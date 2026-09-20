@@ -1,7 +1,7 @@
 /**
  * bench_restore_recompress.c - recompress 系列方法单图恢复时延基准测试
  *
- * 支持方法: jxl_restore / cheng_restore / mlic_restore (-m 选择)。
+ * 支持方法: jxl_restore / cheng_restore / mlic_restore / jpegls_restore (-m 选择)。
  *
  * 语义: 逐文件复刻 recompress 流水线 read → recompress → write 的
  *       单图路径, 计时包含压缩文件读取、方法恢复 (cheng/mlic 经
@@ -22,7 +22,7 @@
  *       [-w <预热遍数>] [-q <质量等级>]
  *
  *   扩展名按方法过滤: jxl_restore→.jxl, cheng_restore→.cheng,
- *   mlic_restore→.mlic。
+ *   mlic_restore→.mlic, jpegls_restore→.jls。
  *
  *   -q 质量:    cheng/mlic 恢复加载的模型质量等级, 应与压缩时一致
  *              (默认 6, 与 recompress CLI 一致); 0 = 自动检测,
@@ -45,9 +45,10 @@
 /* 方法名 → 压缩文件扩展名 */
 static const char *method_ext_of(const char *method)
 {
-    if (strcmp(method, "jxl_restore")   == 0) return ".jxl";
-    if (strcmp(method, "cheng_restore") == 0) return ".cheng";
-    if (strcmp(method, "mlic_restore")  == 0) return ".mlic";
+    if (strcmp(method, "jxl_restore")        == 0) return ".jxl";
+    if (strcmp(method, "cheng_restore")      == 0) return ".cheng";
+    if (strcmp(method, "mlic_restore")       == 0) return ".mlic";
+    if (strcmp(method, "jpegls_restore")     == 0) return ".jls";
     return NULL;
 }
 
@@ -160,7 +161,7 @@ int main(int argc, char *argv[])
             if (quality < 0) quality = 0;
         }
         else {
-            fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore>"
+            fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore|jpegls_restore>"
                             " -d <数据集目录|单个文件> -o <输出目录>"
                             " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
                             " [-q 质量等级]\n",
@@ -169,7 +170,7 @@ int main(int argc, char *argv[])
         }
     }
     if (!method_name || !input || !out || reps < 1) {
-        fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore>"
+        fprintf(stderr, "用法: %s -m <jxl_restore|cheng_restore|mlic_restore|jpegls_restore>"
                         " -d <数据集目录|单个文件> -o <输出目录>"
                         " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
                         " [-q 质量等级]\n",
@@ -180,7 +181,7 @@ int main(int argc, char *argv[])
     const char *ext = method_ext_of(method_name);
     if (!ext) {
         fprintf(stderr, "[bench] 不支持的恢复方法: %s"
-                        " (仅 jxl_restore/cheng_restore/mlic_restore)\n",
+                        " (仅 jxl_restore/cheng_restore/mlic_restore/jpegls_restore)\n",
                 method_name);
         return 1;
     }
