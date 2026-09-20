@@ -16,6 +16,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -56,30 +60,80 @@ static int         g_mlic_quality = 6;
 static uint8_t    *g_mlic_shm = NULL; /* C/Python 共享的 RGB 数据区 */
 static int         g_mlic_shm_fd = -1;
 
-/* ---- 原子读写 ---- */
+/* ---- 原子读写 (原始 read/write + poll 超时) ----
+ * 刻意不用 stdio:
+ *   (a) fwrite 只把数据放进 stdio 缓冲, fflush 的返回值一旦被忽略, 请求就
+ *       可能整体丢失 —— 双方各自等对方, 协议永久失步 (长跑中偶发死锁);
+ *   (b) fread 无法设超时, 子进程卡死时调用方会永久阻塞。
+ * 超时值取环境变量 MLIC_IO_TIMEOUT_MS (默认 600000 = 10 分钟, 远大于单图
+ * 推理的极端慢值); 超时/EOF/写错一律视为子进程失效, 调用方 tear down 并在
+ * 下次调用时自动重启子进程。 */
 
-static int read_exact(FILE *fp, void *buf, size_t n)
+static int mlic_io_timeout_ms(void)
 {
-    size_t total = 0;
-    uint8_t *p = (uint8_t *)buf;
-    while (total < n) {
-        size_t nr = fread(p + total, 1, n - total, fp);
-        if (nr == 0) return -1;
-        total += nr;
+    const char *s = getenv("MLIC_IO_TIMEOUT_MS");
+    if (s && *s) {
+        long v = atol(s);
+        if (v > 0) return (int)(v > 3600000 ? 3600000 : v);
     }
-    return 0;
+    return 600000;
+}
+
+static int mlic_proto_debug(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("MLIC_PROTO_DEBUG") ? 1 : 0;
+    return v;
 }
 
 static int write_exact(FILE *fp, const void *buf, size_t n)
 {
-    size_t total = 0;
     const uint8_t *p = (const uint8_t *)buf;
-    while (total < n) {
-        size_t nw = fwrite(p + total, 1, n - total, fp);
-        if (nw == 0) return -1;
-        total += nw;
+    int fd = fileno(fp);
+    int timeout = mlic_io_timeout_ms();
+    size_t put = 0;
+    while (put < n) {
+        struct pollfd pfd;
+        pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout);
+        if (pr == 0) return -1;
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        ssize_t w = write(fd, p + put, n - put);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        if (w == 0) return -1;
+        put += (size_t)w;
     }
     return 0;
+}
+
+static int read_exact(FILE *fp, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    int fd = fileno(fp);
+    int timeout = mlic_io_timeout_ms();
+    size_t got = 0;
+    while (got < n) {
+        struct pollfd pfd;
+        pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout);
+        if (pr == 0) return -1;                       /* 超时: 子进程无响应 */
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        ssize_t r = read(fd, p + got, n - got);
+        if (r == 0) return -1;                        /* EOF: 子进程已退出 */
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* 管道 fd 置 FD_CLOEXEC: 子进程 exec 时不继承无关端点。
+ * 必要性: 同一进程内若另有其他 MLIC 子进程 (如恢复端) 在其后 fork+exec,
+ * 会继承本管道写端; 届时 fini 关闭写端, 本子进程永远读不到 EOF,
+ * waitpid 将永久阻塞 (压缩 bench 同进程内压缩+恢复时必须)。 */
+static void set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
 /* ---- init / fini ---- */
@@ -91,6 +145,9 @@ int method_mlic_init(int quality)
     if (quality < 1) quality = 1;
     if (quality > 6) quality = 6;
     g_mlic_quality = quality;
+
+    /* 子进程可能先退出: 忽略 SIGPIPE, 由 write 的错误码兜底并触发重启 */
+    signal(SIGPIPE, SIG_IGN);
 
     /* ---- 创建共享内存 (fork 前完成, fd 与环境变量由子进程继承) ---- */
     g_mlic_shm_fd = (int)syscall(SYS_memfd_create, "mlic_shm", 0 /* 无 CLOEXEC, exec 后保留 */);
@@ -120,6 +177,11 @@ int method_mlic_init(int quality)
         fprintf(stderr, "[mlic] pipe() 失败\n");
         return -1;
     }
+    /* 子进程只应持有 dup2 后的 0/1 与共享内存 fd, 其余端点带 CLOEXEC */
+    set_cloexec(pipe_to_child[0]);
+    set_cloexec(pipe_to_child[1]);
+    set_cloexec(pipe_from_child[0]);
+    set_cloexec(pipe_from_child[1]);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -175,15 +237,50 @@ int method_mlic_init(int quality)
     return 0;
 }
 
-void method_mlic_fini(void)
+/* 内部: 关闭管道并回收子进程。
+ * force_kill=1 用于协议卡死场景 (子进程可能不会响应 EOF, waitpid 会挂):
+ * 直接 SIGKILL; 正常路径给 2s 宽限后仍以 SIGKILL 兜底, 保证 fini 恒不阻塞。 */
+static void mlic_teardown(int force_kill)
 {
     if (g_mlic_wr) { fclose(g_mlic_wr); g_mlic_wr = NULL; }
     if (g_mlic_rd) { fclose(g_mlic_rd); g_mlic_rd = NULL; }
-    if (g_mlic_pid > 0) { waitpid(g_mlic_pid, NULL, 0); g_mlic_pid = 0; }
+    if (g_mlic_pid > 0) {
+        if (force_kill) {
+            kill(g_mlic_pid, SIGKILL);
+            waitpid(g_mlic_pid, NULL, 0);
+        } else {
+            int done = 0;
+            for (int i = 0; i < 20 && !done; i++) {
+                pid_t r = waitpid(g_mlic_pid, NULL, WNOHANG);
+                if (r == g_mlic_pid || (r < 0 && errno == ECHILD)) done = 1;
+                else usleep(100000);
+            }
+            if (!done) {
+                fprintf(stderr, "[mlic] 子进程未退出, 强制终止 (pid=%d)\n",
+                        (int)g_mlic_pid);
+                kill(g_mlic_pid, SIGKILL);
+                waitpid(g_mlic_pid, NULL, 0);
+            }
+        }
+        g_mlic_pid = 0;
+    }
     if (g_mlic_shm) { munmap(g_mlic_shm, MLIC_SHM_SIZE); g_mlic_shm = NULL; }
     if (g_mlic_shm_fd >= 0) { close(g_mlic_shm_fd); g_mlic_shm_fd = -1; }
     /* 静态初始化的 mutex 无需 destroy; 若 fini 后再次 init, destroy 会导致后续 lock 为 UB */
     printf("[mlic] Python 子进程已终止\n");
+}
+
+void method_mlic_fini(void)
+{
+    mlic_teardown(0);
+}
+
+/* 协议故障 (超时 / EOF / 写失败): 打日志并拆掉子进程, 下次 process 自动重启 */
+static int mlic_abort(const char *path, const char *why)
+{
+    fprintf(stderr, "[mlic] %s: %s (子进程已终止, 下次调用自动重启)\n", why, path);
+    mlic_teardown(1);
+    return -1;
 }
 
 /* ---- process ---- */
@@ -191,6 +288,14 @@ void method_mlic_fini(void)
 int method_mlic_process(pipe_item_t *item)
 {
     if (!item) return -1;
+
+    /* 子进程若已被拆掉 (协议故障后 / 首次调用), 这里自动重启 */
+    if (g_mlic_pid <= 0) {
+        if (method_mlic_init(g_mlic_quality) != 0) {
+            fprintf(stderr, "[mlic] 子进程重启失败: %s\n", item->filepath);
+            return -1;
+        }
+    }
     if (!g_mlic_wr || !g_mlic_rd) {
         fprintf(stderr, "[mlic] 子进程未启动\n");
         return -1;
@@ -222,24 +327,24 @@ int method_mlic_process(pipe_item_t *item)
     uint8_t op = use_shm ? MLIC_OP_COMPRESS_SHM : MLIC_OP_COMPRESS;
     uint32_t w_le = (uint32_t)w;
     uint32_t h_le = (uint32_t)h;
+    if (mlic_proto_debug())
+        fprintf(stderr, "[mlic-proto] 压缩请求 op=0x%02x w=%d h=%d rgb=%zu (%s)\n",
+                op, w, h, rgb_len, use_shm ? "shm" : "pipe");
     if (write_exact(g_mlic_wr, &op, 1) != 0 ||
         write_exact(g_mlic_wr, &w_le, 4) != 0 ||
         write_exact(g_mlic_wr, &h_le, 4) != 0 ||
         (!use_shm && write_exact(g_mlic_wr, item->dec_data, rgb_len) != 0)) {
-        fprintf(stderr, "[mlic] 写入管道失败: %s\n", item->filepath);
         pthread_mutex_unlock(&g_mlic_mutex);
-        return -1;
+        return mlic_abort(item->filepath, "写入压缩请求失败");
     }
-    fflush(g_mlic_wr);
 
     uint8_t status;
     uint16_t orig_w, orig_h;
     if (read_exact(g_mlic_rd, &status, 1) != 0 ||
         read_exact(g_mlic_rd, &orig_w, 2) != 0 ||
         read_exact(g_mlic_rd, &orig_h, 2) != 0) {
-        fprintf(stderr, "[mlic] 读取状态失败: %s\n", item->filepath);
         pthread_mutex_unlock(&g_mlic_mutex);
-        return -1;
+        return mlic_abort(item->filepath, "读取压缩状态失败");
     }
 
     if (status != MLIC_OK_BYTE) {
@@ -251,10 +356,12 @@ int method_mlic_process(pipe_item_t *item)
 
     uint32_t payload_len;
     if (read_exact(g_mlic_rd, &payload_len, 4) != 0) {
-        fprintf(stderr, "[mlic] 读取数据长度失败: %s\n", item->filepath);
         pthread_mutex_unlock(&g_mlic_mutex);
-        return -1;
+        return mlic_abort(item->filepath, "读取压缩长度失败");
     }
+    if (mlic_proto_debug())
+        fprintf(stderr, "[mlic-proto] 压缩响应 status=0x%02x orig=%ux%u payload=%u\n",
+                status, (unsigned)orig_w, (unsigned)orig_h, payload_len);
 
     /* 构造 .mlic 文件: header(17) + payload */
     size_t total = MLIC_HEADER_SIZE + (size_t)payload_len;
@@ -274,10 +381,9 @@ int method_mlic_process(pipe_item_t *item)
     memcpy(mlic_data + 13, &payload_len, 4);
 
     if (read_exact(g_mlic_rd, mlic_data + MLIC_HEADER_SIZE, payload_len) != 0) {
-        fprintf(stderr, "[mlic] 读取 payload 失败: %s\n", item->filepath);
         g_free(mlic_data);
         pthread_mutex_unlock(&g_mlic_mutex);
-        return -1;
+        return mlic_abort(item->filepath, "读取压缩 payload 失败");
     }
 
     pthread_mutex_unlock(&g_mlic_mutex);

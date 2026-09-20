@@ -211,6 +211,13 @@ void method_jpegls_fini(void);
 int method_jpegls_process(pipe_item_t *item);
 int method_jpegls_restore_process(pipe_item_t *item);
 
+/* 可选: 保留 "重编码前" 的全尺寸还原 RGB (默认关闭, 关闭时行为与原先一致)。
+ * 供绝对误差判定实验 (bench_mlic_absq) 读取与 abs_delta 同口径的内存像素:
+ * 返回值指针在下次 restore_process / fini / set_keep_rgb(0) 前有效。 */
+void method_mlic_restore_set_keep_rgb(int on);
+int  method_mlic_restore_get_kept_rgb(const uint8_t **rgb_full,
+                                      int *w_full, int *h_full);
+
 /* 工具函数 */
 int  ensure_dir_exists(const char *dir_path);
 

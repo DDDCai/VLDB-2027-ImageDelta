@@ -123,7 +123,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean iqa bench_restore bench_abs_delta bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_abs_delta_jpeg bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean iqa bench_restore bench_abs_delta bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_abs_delta_jpeg bench_restore_pxdedup bench_restore_recompress bench_mlic_absq bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -273,6 +273,17 @@ bench_abs_delta_jpegls: bench/bench_abs_delta_jpegls.c iqa/iqa_psnr.c \
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
 	      bench/bench_abs_delta_jpegls.c iqa/iqa_psnr.c iqa/iqa_ssim.c \
 	      $(RC_OBJS) $(RC_LDFLAGS)
+
+# ------------------------------------------------------------
+#  mlic 绝对误差上界判定 bench (abs_level 实验):
+#  逐 jpg: MLIC 压缩 → 解压出重编码前还原 RGB → 与原图逐像素比较 |Δ|,
+#  判定 max|Δ| <= Q: 接受写 .mlic, 否则放弃本次压缩 (保留原 jpg)。
+#  与 bench_restore_recompress 同样链接 recompress 对象 (方法/JPEG 工具
+#  直接复用, 与恢复端同源), 仅以 bench 源替换子项目 main.c。
+# ------------------------------------------------------------
+bench_mlic_absq: bench/bench_mlic_absq.c recompress-objs | dirs
+	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
+	      bench/bench_mlic_absq.c $(RC_OBJS) $(RC_LDFLAGS)
 
 # ------------------------------------------------------------
 #  xdelta (传统文件级差量压缩基线): 单图恢复时延 bench
