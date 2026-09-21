@@ -141,6 +141,108 @@ static int restore_one(const bench_ent_t *e, const recompress_method_t *method,
     return 0;
 }
 
+/* ============================================================
+ *  回退透传: compress 端反压缩回退保留的原 JPEG (.jpg, 与 .dlpr 混布)
+ *  直接复制到输出目录, 不进入时延样本; 供 iqa 覆盖完整数据集
+ *  (回退图 = 原图, iqa 计 100 dB 封顶满分)
+ * ============================================================ */
+typedef struct {
+    char abs[BENCH_PATH_MAX];
+    char rel[BENCH_PATH_MAX];
+} pt_ent_t;
+
+static pt_ent_t *pt_ents = NULL;
+static size_t    pt_n = 0, pt_cap = 0;
+
+static int pt_push(const char *abs, const char *rel)
+{
+    if (pt_n == pt_cap) {
+        size_t ncap = pt_cap ? pt_cap * 2 : 4096;
+        pt_ent_t *ne = realloc(pt_ents, ncap * sizeof(pt_ent_t));
+        if (!ne) return -1;
+        pt_ents = ne;
+        pt_cap = ncap;
+    }
+    if (snprintf(pt_ents[pt_n].abs, sizeof(pt_ents[pt_n].abs), "%s", abs) >=
+            (int)sizeof(pt_ents[pt_n].abs) ||
+        snprintf(pt_ents[pt_n].rel, sizeof(pt_ents[pt_n].rel), "%s", rel) >=
+            (int)sizeof(pt_ents[pt_n].rel)) {
+        fprintf(stderr, "[bench] 路径过长, 跳过透传: %s\n", abs);
+        return 0;
+    }
+    pt_n++;
+    return 0;
+}
+
+static void pt_collect(const char *dir, const char *rel_prefix)
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        char full[BENCH_PATH_MAX], rel[BENCH_PATH_MAX];
+        snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
+        snprintf(rel, sizeof(rel), "%s%s%s",
+                 rel_prefix, rel_prefix[0] ? "/" : "", e->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            pt_collect(full, rel);
+            continue;
+        }
+        if (S_ISREG(st.st_mode) && bench_is_ext(e->d_name, ".jpg"))
+            pt_push(full, rel);
+    }
+    closedir(d);
+}
+
+/* 防御: 同名 (去扩展名) .dlpr 已收集时跳过透传 (正常情况下二者互斥) */
+static int pt_has_dlpr_sibling(const char *jpg_rel)
+{
+    static char dlpr_rel[BENCH_PATH_MAX];
+    snprintf(dlpr_rel, sizeof(dlpr_rel), "%s", jpg_rel);
+    char *dot = strrchr(dlpr_rel, '.');
+    if (!dot) return 0;
+    snprintf(dot, sizeof(dlpr_rel) - (size_t)(dot - dlpr_rel), ".dlpr");
+    for (size_t i = 0; i < bench_nents; i++)
+        if (strcmp(bench_ents[i].rel, dlpr_rel) == 0) return 1;
+    return 0;
+}
+
+static int pt_copy_one(const pt_ent_t *e, const char *out)
+{
+    char out_path[BENCH_PATH_MAX * 2];
+    snprintf(out_path, sizeof(out_path), "%s/%s", out, e->rel);
+    char dir[BENCH_PATH_MAX * 2];
+    snprintf(dir, sizeof(dir), "%s", out_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        ensure_dir_exists(dir);
+    }
+    FILE *src = fopen(e->abs, "rb");
+    if (!src) {
+        fprintf(stderr, "[bench] 透传打开失败: %s\n", e->abs);
+        return -1;
+    }
+    FILE *dst = fopen(out_path, "wb");
+    if (!dst) {
+        fclose(src);
+        fprintf(stderr, "[bench] 透传创建失败: %s\n", out_path);
+        return -1;
+    }
+    char buf[1 << 16];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0)
+        fwrite(buf, 1, n, dst);
+    fclose(src);
+    fclose(dst);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     setup_omp_threads();
@@ -216,7 +318,21 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[bench] 输入既非文件也非目录: %s\n", input);
         return 1;
     }
-    if (bench_nents == 0) {
+    /* 回退透传收集 (仅目录输入): 反压缩回退保留的原 JPEG 与 .dlpr 混布 */
+    size_t pt_total = 0;
+    if (S_ISDIR(st.st_mode)) {
+        pt_collect(input, "");
+        for (size_t i = 0; i < pt_n; ) {
+            if (pt_has_dlpr_sibling(pt_ents[i].rel)) {
+                pt_ents[i] = pt_ents[pt_n - 1];
+                pt_n--;
+            } else {
+                i++;
+            }
+        }
+        pt_total = pt_n;
+    }
+    if (bench_nents == 0 && pt_total == 0) {
         fprintf(stderr, "[bench] 未找到 %s 文件: %s\n", ext, input);
         free(bench_ents);
         return 1;
@@ -254,34 +370,38 @@ int main(int argc, char *argv[])
         fprintf(csvf, "cmp,rep,ms\n");
     }
 
-    double *samples = malloc(bench_nents * (size_t)reps * sizeof(double));
-    if (!samples) {
-        fprintf(stderr, "[bench] 样本缓冲分配失败\n");
-        if (csvf) fclose(csvf);
-        if (method->fini) method->fini();
-        free(bench_ents);
-        return 1;
-    }
     size_t ns = 0;
     int fail = 0;
-    double t0 = bench_now_ms();
+    double wall_s = 0.0;
+    double *samples = NULL;
 
-    for (size_t i = 0; i < bench_nents; i++) {
-        for (int r = 1; r <= reps; r++) {
-            double a = bench_now_ms();
-            int ret = restore_one(&bench_ents[i], method, out);
-            double b = bench_now_ms();
-            if (ret != 0) {
-                fail++;
-                continue;
-            }
-            samples[ns++] = b - a;
-            if (csvf)
-                fprintf(csvf, "%s,%d,%.3f\n", bench_ents[i].rel, r, b - a);
+    if (bench_nents > 0) {
+        samples = malloc(bench_nents * (size_t)reps * sizeof(double));
+        if (!samples) {
+            fprintf(stderr, "[bench] 样本缓冲分配失败\n");
+            if (csvf) fclose(csvf);
+            if (method->fini) method->fini();
+            free(bench_ents);
+            return 1;
         }
+        double t0 = bench_now_ms();
+        for (size_t i = 0; i < bench_nents; i++) {
+            for (int r = 1; r <= reps; r++) {
+                double a = bench_now_ms();
+                int ret = restore_one(&bench_ents[i], method, out);
+                double b = bench_now_ms();
+                if (ret != 0) {
+                    fail++;
+                    continue;
+                }
+                samples[ns++] = b - a;
+                if (csvf)
+                    fprintf(csvf, "%s,%d,%.3f\n", bench_ents[i].rel, r, b - a);
+            }
+        }
+        wall_s = (bench_now_ms() - t0) / 1e3;
+        printf("\n");
     }
-    double wall_s = (bench_now_ms() - t0) / 1e3;
-    printf("\n");
 
     if (method->fini) method->fini();
 
@@ -290,18 +410,44 @@ int main(int argc, char *argv[])
         printf("[bench] 逐样本明细: %s\n", csv);
     }
 
-    bench_box_t box;
-    if (bench_box_compute(samples, ns, &box) != 0) {
-        fprintf(stderr, "[bench] 统计失败 (无有效样本)\n");
-        free(samples);
-        free(bench_ents);
-        return 1;
+    /* 回退透传 (不计时延): 原样复制 compress 端反压缩回退保留的原 JPEG,
+     * 使输出覆盖完整数据集 (回退图 = 原图, iqa 计 100 dB 封顶满分) */
+    if (pt_total > 0) {
+        int pt_fail = 0;
+        for (size_t i = 0; i < pt_n; i++)
+            if (pt_copy_one(&pt_ents[i], out) != 0)
+                pt_fail++;
+        printf("[bench] 回退透传: %zu 个原 JPEG 已复制到输出 (不计时延样本)\n",
+               pt_total - (size_t)pt_fail);
+        if (pt_fail > 0)
+            printf("[bench] 警告: %d 个透传失败\n", pt_fail);
     }
-    if (sum && bench_box_save(sum, &box, fail, ns, wall_s) == 0)
-        printf("[bench] 箱线图统计: %s\n", sum);
-    bench_box_print(&box, fail, wall_s);
 
-    bench_box_free(&box);
+    if (bench_nents > 0) {
+        bench_box_t box;
+        if (bench_box_compute(samples, ns, &box) != 0) {
+            fprintf(stderr, "[bench] 统计失败 (无有效样本)\n");
+            free(samples);
+            free(bench_ents);
+            free(pt_ents);
+            return 1;
+        }
+        if (sum && bench_box_save(sum, &box, fail, ns, wall_s) == 0)
+            printf("[bench] 箱线图统计: %s\n", sum);
+        bench_box_print(&box, fail, wall_s);
+        bench_box_free(&box);
+    } else if (sum) {
+        /* 全部回退透传: 无时延样本, summary 仅记录透传信息 */
+        FILE *f = fopen(sum, "w");
+        if (f) {
+            fprintf(f, "# bench_restore 箱线图统计 (无 %s 样本: 全部反压缩回退透传)\n", ext);
+            fprintf(f, "count=0\nfail=0\npassthrough=%zu\n", pt_total);
+            fclose(f);
+            printf("[bench] 箱线图统计 (无时延样本): %s\n", sum);
+        }
+    }
+
+    free(pt_ents);
     free(samples);
     free(bench_ents);
     return fail > 0 ? 1 : 0;

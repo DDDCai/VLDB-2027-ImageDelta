@@ -291,6 +291,21 @@ int method_dlpr_restore_process(pipe_item_t *item)
     uint32_t magic;
     memcpy(&magic, data, 4);
     if (magic != DLPR_MAGIC) {
+        /* 回退透传: compress 端反压缩回退保留的原 JPEG (SOI 魔数, 非
+         * .dlpr 码流), 原样透传到输出 (cmp_data 独立拷贝, 与 raw_data
+         * 各自释放; 输出 <原名>.jpg, 回退图 = 原图, 无重建损失) */
+        if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+            DPRINTF("[dlpr_restore] 回退透传原 JPEG: %s (%zu bytes)\n",
+                    item->filepath, size);
+            item->cmp_data = g_memdup(item->raw_data, item->raw_size);
+            if (!item->cmp_data) {
+                fprintf(stderr, "[dlpr_restore] 透传拷贝失败: %s\n", item->filepath);
+                return -1;
+            }
+            item->cmp_len = item->raw_size;
+            set_output_path_ext(item, ".jpg");
+            return 0;
+        }
         fprintf(stderr, "[dlpr_restore] 无效 magic: 0x%08x\n", magic);
         return -1;
     }

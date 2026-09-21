@@ -18,6 +18,8 @@
  *   [magic:"DLPR":4][variant:1][tau:1][reserved:2][jpeg_q:1][w:2][h:2][payload_len:4][payload][jpeg_head]
  *   header 共 17 字节; payload 为 dlpr_helper.py 的不透明码流 (含 tau);
  *   jpeg_head (SOI~SOS) 可选, 供恢复端按原图量化表/采样因子精确重编码
+ * 反压缩回退: 压缩产物不小于原 JPEG 时保留原 JPEG (输出 .jpg, 统计计
+ *   入 fallback_images; 恢复端按 JPEG 魔数识别并透传, 不产生时延样本)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -419,6 +421,20 @@ int method_dlpr_process(pipe_item_t *item)
     }
 
     pthread_mutex_unlock(&g_dlpr_mutex);
+
+    /* 反压缩回退: .dlpr 不小于原 JPEG 时放弃压缩结果, 保留原 JPEG
+     * (cmp_data 置空 → pipe_write 复制原文件、计 fallback_images、
+     *  output_total 记原大小; 与 naive/jxl 的"未减小则回退"口径一致)。
+     * 恢复端对应: method_dlpr_restore 对 JPEG 魔数输入直接透传 */
+    if (total >= item->orig_size) {
+        DPRINTF("[dlpr] %s: 反压缩 (%zu bytes >= 原图 %zu bytes), 回退保留原 JPEG\n",
+                item->filepath, total, item->orig_size);
+        g_free(dlpr_data);
+        item->cmp_data = NULL;
+        item->cmp_len  = 0;
+        set_output_path_ext(item, ".jpg");
+        return 0;
+    }
 
     item->cmp_data = dlpr_data;
     item->cmp_len  = total;

@@ -125,18 +125,30 @@ make_quiet() {
 }
 
 # 拷贝本次运行新写入的 exp_results 统计文件到结果目录
-#   $1 文件名 glob (如 '*+dlpr.txt')  $2 目标目录  $3 运行前创建的 marker 文件
+#   $1 文件名 glob  $2 目标目录  $3 运行前创建的 marker 文件
+#   $4 数据集路径   $5 质量等级
+# 选择: 并行多个实验实例共享 exp_results, 文件名时间戳最新的未必是自己
+# 的 (别的实例刚创建、报告还没写完的空文件也会中选) —— 在 mtime 晚于
+# marker 的候选里按文件名从新到旧, 取第一份 "报告完整 (含实验结束行)
+# 且 输入路径/质量等级 与本轮一致" 的统计
 copy_newest_stats() {
-    local pattern="$1" dest_dir="$2" marker="$3" newest
+    local pattern="$1" dest_dir="$2" marker="$3" ds_path="$4" qual="$5" f newest=""
     if [ ! -d "${EXP_RESULTS_DIR}" ]; then
         echo "  警告: 未找到 exp_results 目录 (${EXP_RESULTS_DIR})"
         return 0
     fi
-    newest="$(find "${EXP_RESULTS_DIR}" -maxdepth 1 -name "${pattern}" -newer "${marker}" 2>/dev/null | sort | tail -1)"
+    while IFS= read -r f; do
+        if grep -q "实验结束" "${f}" 2>/dev/null \
+                && grep -Fq "${ds_path}" "${f}" 2>/dev/null \
+                && grep -Eq "^质量等级: +${qual} *$" "${f}" 2>/dev/null; then
+            newest="${f}"
+            break
+        fi
+    done < <(find "${EXP_RESULTS_DIR}" -maxdepth 1 -name "${pattern}" -newer "${marker}" 2>/dev/null | sort -r)
     if [ -n "${newest}" ]; then
         cp "${newest}" "${dest_dir}/"
     else
-        echo "  警告: 未找到本次运行的 exp_results 统计文件 (${pattern})"
+        echo "  警告: 未找到本次运行的 exp_results 统计文件 (${pattern}, 数据集=${ds_path}, q=${qual})"
     fi
 }
 
@@ -264,7 +276,8 @@ for qual in "${QUALITIES[@]}"; do
             rm -f "${stats_marker}"
             exit 1
         fi
-        copy_newest_stats '*+dlpr.txt' "${COMPRESS_RESULTS}" "${stats_marker}"
+        copy_newest_stats '*+dlpr.txt' "${COMPRESS_RESULTS}" "${stats_marker}" \
+            "${DS_PATH}" "${qual}"
         rm -f "${stats_marker}"
 
         # [3/3a] 恢复: bench 法统计时延 (-q 与压缩一致, 模型加载不进样本;
