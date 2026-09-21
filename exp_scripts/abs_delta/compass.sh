@@ -47,7 +47,7 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(10)                       # 依次测试的量化系数 (编译期宏, 每轮全量重编)
+QUANT_DIVS=(5 20)                       # 依次测试的量化系数 (编译期宏, 每轮全量重编)
 COMPRESS_MODE="auto"                 # 压缩策略
 
 # 固定编译参数 (透传给 build.sh 的 make 变量):

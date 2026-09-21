@@ -114,7 +114,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore bench_abs_delta bench_abs_delta_pxdedup bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean clangd iqa bench_restore bench_abs_delta bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -228,6 +228,15 @@ bench_abs_delta_pxdedup: bench/bench_abs_delta_pxdedup.c pxdedup-objs | dirs
 bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dirs
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
 	      bench/bench_restore_recompress.c $(RC_OBJS) $(RC_LDFLAGS)
+
+# 恢复像素绝对差量统计 bench (JPEG-LS abs_delta 实验): 同 bench_restore_recompress
+# 链接子项目对象, 逐 .jls 三平面 JPEG-LS 解码, 跳过原 JPEG head 重编码
+# 与落盘, 在解码还原像素上统计与原图 raw YCbCr 解码像素的 |Δ| 分布
+# (重编码会造成像素二次损失, 统计绝不能在重编码后的图上做); 回退文件
+# (保留原 JPEG 字节) 恢复与原图逐位一致, 按全零差量纳入分布
+bench_abs_delta_jpegls: bench/bench_abs_delta_jpegls.c recompress-objs | dirs
+	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
+	      bench/bench_abs_delta_jpegls.c $(RC_OBJS) $(RC_LDFLAGS)
 
 # ------------------------------------------------------------
 #  xdelta (传统文件级差量压缩基线): 单图恢复时延 bench
