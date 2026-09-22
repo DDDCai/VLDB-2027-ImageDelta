@@ -92,7 +92,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # 依次测试的质量等级 (数组): 0=DLPR_ll 无损, 1-5=DLPR_nll (tau=q)
 #   iqa 模式 (-q 给方法名) 逐档测试本数组; 统计模式 (-q 给数字) 的默认值
-QUALITIES=(2 1)
+QUALITIES=(5 4 3 2 1)
 FORCE_COMPRESS=0                      # 1 = 强制重跑压缩 (-f, 清空 <数据集>/compress)
 
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
@@ -108,15 +108,6 @@ declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/tiny_datasets/mix"
     [seed-data-edit]="${HOME}/data/tiny_datasets/seed-data-edit"
     [imagepulsev2]="${HOME}/data/tiny_datasets/imagepulsev2"
-)
-
-# iqa "含 base" 口径用的数据集总图片数 (传给 iqa.sh 的 -b): iqa.sh 按
-# base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
-# 未登记的数据集不传 -b, iqa 默认不含 base 统计
-declare -A DATASET_TOTAL_IMGS=(
-    [seed-data-edit]=1015
-    [imagepulsev2]=1000
-    [mix]=1000
 )
 
 # 统计脚本的 Python: 与 recompress 恢复端保持同一个解释器 (默认读 Makefile 的
@@ -489,15 +480,13 @@ for qual in "${QUALITIES[@]}"; do
             -s "${RESTORE_RESULTS}/q${qual}.txt"
 
         # ---- [3/3c] iqa: 恢复输出 vs 原始数据集, 每个方法各跑一次;
-        # -b 传数据集总图片数, iqa.sh 据此算 base 图数 (未登记不传) ----
-        iqa_b=()
-        if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
-            iqa_b=(-b "${DATASET_TOTAL_IMGS[$ds]}")
-        fi
+        # -c 传 per_image.csv (abs_delta 统计登记的 .dlpr 清单, 与本轮压缩
+        # 同源): dlpr 恢复输出含回退保留的原 JPEG (恢复图片数 = 总图片数),
+        # iqa.sh 据此把回退图从 "不带 base" 口径剔除、按无损计入 "含 base" ----
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (质量: ${qual})"
             "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                ${iqa_b[@]+"${iqa_b[@]}"} > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
+                -c "${RESULTS}/per_image.csv" > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
             echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.txt"
         done
     done

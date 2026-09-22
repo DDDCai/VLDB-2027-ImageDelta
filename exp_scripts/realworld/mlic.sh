@@ -82,12 +82,6 @@ declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/tiny_datasets/mix"
 )
 
-# iqa "含 base" 口径: mlic 为 recompress 系方法, 压缩端回退的产物保留原
-# JPEG 字节, 恢复目录因此含全部图片, 无法用 总图片数-恢复图片数 反推 base
-# (恒得 0), 故 iqa.sh 用 -B 按逐位一致识别 base —— 恢复图与原图逐位一致 =
-# 压缩端回退未真正压缩的图, 打分跳过 base, base 按无损计入含 base 口径
-# (本脚本用 tiny_datasets, 非完整数据集)
-
 # ==================== 函数定义 ====================
 
 # 转绝对路径 (相对路径在本脚本先展开)
@@ -262,16 +256,21 @@ for qual in "${QUALITIES[@]}"; do
             -s "${RESTORE_RESULTS}/q${qual}.txt"
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
-        # 结果落 <数据集>/mlic/iqa_results/<方法>/q<质量>.txt;
-        # -B 让 iqa 把恢复图与原图逐位一致的 (压缩端回退保留原 JPEG
-        # 字节、未真正压缩的) 图记为 base: 打分跳过 base 解码, base
-        # 按无损计入 "含 base" 口径
+        # 结果落 <数据集>/mlic/iqa_results/<方法>/q<质量>.txt
+        # -c 传真正压缩图清单 (compress 输出的 .mlic 相对路径): mlic 压缩
+        # 产物不小于原图时回退保留的原 JPEG 会被 bench 透传进恢复输出,
+        # iqa.sh 据此把回退图从 "不带 base" 口径剔除、按无损计入 "含 base"
+        # (无回退时清单 = 全部恢复图, 与旧的 -b 推算结果一致)
+        comp_list="$(mktemp)"
+        find "${COMPRESS_OUT}" -type f -name '*.mlic' -printf '%P\n' \
+            | LC_ALL=C sort > "${comp_list}"
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (质量: ${qual})"
             "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                -B > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
+                -c "${comp_list}" > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
             echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.txt"
         done
+        rm -f "${comp_list}"
     done
 done
 

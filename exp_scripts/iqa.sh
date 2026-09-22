@@ -36,6 +36,15 @@
 #         跳过 base 解码, base 按无损计入口径二。适用于恢复目录含全部图片
 #         的实验 (此时 总图片数-恢复图片数 恒为 0, -b 路线失效);
 #         -b 与 -B 同时给出时 -B 优先; diff 方法忽略两者
+#     -c <清单文件>: 显式给出 "真正被压缩" 的图片清单。dlpr/mlic 等方法压缩
+#       产物不小于原图时会回退保留原 JPEG, 恢复输出因此混入未压缩图 —— 此时
+#       恢复图片数恒等于总图片数, -b 的 "总数 - 恢复数" 推算恒得 base 0, 两套
+#       口径都会被回退图 (= 原图, 满分) 拉高。清单接受 abs_delta 的
+#       per_image.csv (取 rel 列) 或每行一个压缩产物 rel 的纯文本, 后缀统一
+#       折算为恢复输出的 .jpg。给出时:
+#         真正压缩图数 = 清单行数; base 图数 = 恢复图片数 - 真正压缩图数;
+#         口径一只统计清单内图片 (不带 base), 汇总区另补一行
+#         "均值 (仅真正压缩图, 不带 base 口径)"; 与 -b 同时给出时以 -c 为准
 # 脚本末尾额外输出本次运行的总耗时 (墙钟时间)
 #
 
@@ -63,6 +72,10 @@ METHOD=""
 METHODS=()                  # -m 逗号分隔展开; psnr/ssim 一次解码同时计算
 TOTAL_IMGS=""               # -b: 数据集总图片数 (空 = 不给, 不计 base)
 BASE_BYTES=0                # -B: 恢复图与原图逐位一致即 base (压缩端回退未压缩)
+COMP_CSV=""                 # -c: 真正压缩图清单 (per_image.csv / rel 文本)
+TMP_RELS=""                 # -c 解析出的 rel 列表 (临时文件)
+TMP_COMPLIST=""             # -c 的 grep -F 锚定模式 (临时文件)
+TMP_SRC=""                  # -c 时过滤后的逐文件分值行 (临时文件)
 VERBOSE=0
 SCORES_FILE=""              # -S: 复用已有逐文件分值 (跳过解码, 仅供 psnr/ssim)
 SUMMARY_TPL=""              # -Q: 汇总输出路径模板 (%s = 方法名)
@@ -70,7 +83,7 @@ DUMP_SCORES=""              # -D: 仅跑 C 打分并写逐图分值 (分片并�
 BUILD_ONLY=0                # -K: 只编译 C 打分工具后退出
 
 usage() {
-    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method>[,<method>...] [-b <总图片数> | -B] [-v] [-Q <模板>]"
+    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method>[,<method>...] [-b <总图片数> | -B | -c <压缩清单>] [-v] [-Q <模板>]"
     echo ""
     echo "选项:"
     echo "  -i <目录>    待评估图片目录 (例如 restore 输出目录)"
@@ -90,6 +103,11 @@ usage() {
     echo "                方法跳过 base 解码, base 按无损计入 \"含 base\" 口径;"
     echo "                适用于恢复目录含全部图片的实验 (此时 -b 反推恒得 0);"
     echo "                与 -b 同时给出时 -B 优先; diff 忽略"
+    echo "  -c <清单文件> 真正被压缩的图片清单: abs_delta 的 per_image.csv 或每行"
+    echo "                一个压缩产物 rel 的文本 (后缀折算为 .jpg)。dlpr/mlic 等"
+    echo "                回退流程的恢复输出混有未压缩图, 恢复图片数 = 总图片数,"
+    echo "                -b 推算失效; 给出时 base 图数 = 恢复图片数 - 清单行数,"
+    echo "                口径一仅统计清单内图片 (优先于 -b)"
     echo "  -v           详细输出 (每个文件的 IQA 值)"
     echo "  -h           帮助"
     echo ""
@@ -110,12 +128,13 @@ usage() {
     exit 0
 }
 
-while getopts "i:o:m:b:BvQ:S:D:Kh" opt; do
+while getopts "i:o:m:b:c:BvQ:S:D:Kh" opt; do
     case $opt in
         i) INPUT_DIR="$OPTARG" ;;
         o) ORIG_DIR="$OPTARG" ;;
         m) METHOD="$OPTARG" ;;
         b) TOTAL_IMGS="$OPTARG" ;;
+        c) COMP_CSV="$OPTARG" ;;
         B) BASE_BYTES=1 ;;
         v) VERBOSE=1 ;;
         Q) SUMMARY_TPL="$OPTARG" ;;
@@ -143,6 +162,9 @@ _abs_path() {
 }
 INPUT_DIR="$(_abs_path "${INPUT_DIR}")"
 ORIG_DIR="$(_abs_path "${ORIG_DIR}")"
+if [ -n "${COMP_CSV}" ]; then
+    COMP_CSV="$(_abs_path "${COMP_CSV}")"
+fi
 
 # 参考图路径解析 (后缀回退): 恢复输出统一写成 .jpg, 而原图可能是
 # .jpeg/.JPG 等后缀 (见 pxdedup/restore.c: 去扩展名 + .jpg), 只按同名
@@ -340,6 +362,7 @@ if [ ${#METHODS[@]} -gt 1 ]; then
         _args=(-i "${INPUT_DIR}" -o "${ORIG_DIR}" -m "${_m}")
         [ -n "${TOTAL_IMGS}" ] && _args+=(-b "${TOTAL_IMGS}")
         [ "${BASE_BYTES}" = 1 ] && _args+=(-B)
+        [ -n "${COMP_CSV}" ] && _args+=(-c "${COMP_CSV}")
         [ "${VERBOSE}" = 1 ] && _args+=(-v)
         _is_c=0
         for _x in "${C_METHODS[@]}"; do
@@ -380,6 +403,31 @@ if [ ${#METHODS[@]} -gt 1 ]; then
     exit 0
 fi
 
+# ---- -c 压缩图清单解析: 逐行折算为恢复输出 rel (压缩产物后缀 -> .jpg) ----
+# 接受 per_image.csv (首行 "rel,..." 表头, 取 rel 列) 或每行一个 rel 的纯文本
+if [ -n "${COMP_CSV}" ]; then
+    if [ ! -f "${COMP_CSV}" ]; then
+        echo "错误: 压缩图清单不存在: ${COMP_CSV}"
+        exit 1
+    fi
+    TMP_RELS="$(mktemp)"
+    TMP_COMPLIST="$(mktemp)"
+    if head -n 1 "${COMP_CSV}" | grep -q '^rel[,.]'; then
+        tail -n +2 "${COMP_CSV}"
+    else
+        cat "${COMP_CSV}"
+    fi | cut -d, -f1 | sed -e 's/\r$//' -e 's/[[:space:]]*$//' \
+        -e '/^$/d' -e 's|\.[^./]*$|.jpg|' | LC_ALL=C sort -u > "${TMP_RELS}"
+    COMP_N="$(wc -l < "${TMP_RELS}")"
+    if [ "${COMP_N}" -eq 0 ]; then
+        echo "错误: 压缩图清单为空: ${COMP_CSV}"
+        exit 1
+    fi
+    # grep -F 锚定模式 (行首两空格 + rel + 两空格): 逐文件行格式为
+    # "  <rel><补位空格>  <方法> = <值>", 锚定后 rel 互为前缀也不会误匹配
+    sed -e 's|^|  |' -e 's|$|  |' "${TMP_RELS}" > "${TMP_COMPLIST}"
+fi
+
 # ---- 单方法: 编译/依赖检查 ----
 case "${METHOD}" in
     psnr|ssim)
@@ -418,6 +466,18 @@ case "${METHOD}" in
         if [ "${BASE_BYTES}" = 1 ]; then
             # -B: base 张数由打分工具逐位比对得出 (执行后回填), -b 弃用
             BASE_SRC=""
+        elif [ -n "${COMP_CSV}" ]; then
+            # -c 显式清单: base = 恢复图片数 - 真正压缩图数 (回退流程的恢复
+            # 输出含未压缩图, 恢复图片数 = 总图片数, "总数 - 恢复数" 恒得 0)
+            if [ "${COMP_N}" -gt "${IMG_COUNT}" ]; then
+                echo "错误: 清单压缩图数 ${COMP_N} 超过恢复图片数 ${IMG_COUNT}: ${COMP_CSV}"
+                exit 1
+            fi
+            if [ -n "${TOTAL_IMGS}" ]; then
+                echo "警告: -b 与 -c 同时给出, 按 -c 清单计算 base, -b 忽略" >&2
+            fi
+            BASE_N=$((IMG_COUNT - COMP_N))
+            BASE_SRC="恢复图片数 ${IMG_COUNT} - 真正压缩图数 ${COMP_N} (-c 清单) = ${BASE_N}"
         elif [ -z "${TOTAL_IMGS}" ]; then
             BASE_SRC="未指定总图片数 (-b), 按 base 0 张计"
         else
@@ -446,6 +506,9 @@ echo "  方法:        ${METHOD}"
 echo "  input 目录:  ${INPUT_DIR}"
 echo "  original 目录: ${ORIG_DIR}"
 echo "  文件数量:    ${IMG_COUNT}"
+if [ -n "${COMP_CSV}" ]; then
+    echo "  真正压缩图:  ${COMP_N} (-c ${COMP_CSV}; 其余 ${BASE_N} 张为回退未压缩图)"
+fi
 if [ "${BASE_BYTES}" = 1 ]; then
     echo "  base 识别:   恢复图与原图逐位一致即 base (-B: 压缩端回退保留原"
     echo "               JPEG 字节、未真正压缩的图, 打分跳过 base 解码, 按无损"
@@ -466,7 +529,7 @@ fi
 # 逐文件分值捕获到临时文件, 供箱线图数据统计
 TMP_OUT="$(mktemp)"
 TMP_SORTED="$(mktemp)"
-trap 'rm -f "${TMP_OUT}" "${TMP_SORTED}"' EXIT
+trap 'rm -f "${TMP_OUT}" "${TMP_SORTED}" ${TMP_RELS:+"${TMP_RELS}"} ${TMP_COMPLIST:+"${TMP_COMPLIST}"} ${TMP_SRC:+"${TMP_SRC}"}' EXIT
 
 if [ -n "${SCORES_FILE}" ]; then
     # -S: 复用父进程一次解码得到的“逐图分值 + 汇总块”, 仅做统计, 不再解码
@@ -574,23 +637,48 @@ case "${METHOD}" in
     *)                DISTORT_MODE="" ;;
 esac
 
+# 口径一 (箱线图第一节) 标题: -c 时点明 "仅真正压缩图 (不带 base)"
+BOX1_TITLE="箱线图数据 (失真区域按固定阈值划分, 非离群点算法)"
+if [ -n "${COMP_CSV}" ]; then
+    BOX1_TITLE="箱线图数据 (不带 base 口径: 仅真正压缩图)"
+fi
+
 if [ -n "${DISTORT_MODE}" ]; then
     # 从逐文件行 "  <file>  <method> = <value>[ unit]" 提取分值并升序排序
+    # -c 时仅保留清单内 (真正压缩) 图的行: 口径一 = 不带 base
+    if [ -n "${COMP_CSV}" ]; then
+        TMP_SRC="$(mktemp)"
+        LC_ALL=C grep -F -f "${TMP_COMPLIST}" "${TMP_OUT}" > "${TMP_SRC}"
+    else
+        TMP_SRC="${TMP_OUT}"
+    fi
     # psnr: > 100 dB 的值封顶为 100 (与完全相同样本 mse=0 时返回 100 一致)
     if [ "${METHOD}" = "psnr" ]; then
-        LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_OUT}" \
+        LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_SRC}" \
             | awk '{ v = $1 + 0; if (v > 100) v = 100; printf "%.17g\n", v }' \
             | LC_ALL=C sort -g > "${TMP_SORTED}"
     else
-        LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_OUT}" \
+        LC_ALL=C sed -n 's/^.* = \(-\{0,1\}[0-9][0-9.eE+-]*\).*$/\1/p' "${TMP_SRC}" \
             | LC_ALL=C sort -g > "${TMP_SORTED}"
+    fi
+    # 一致性核验: 清单内每张图都应产出分值 (原图缺失/解码失败会被二进制跳过)
+    if [ -n "${COMP_CSV}" ] && [ "$(wc -l < "${TMP_SORTED}")" -ne "${COMP_N}" ]; then
+        echo "警告: 清单压缩图 ${COMP_N} 张, 实际得分 $(wc -l < "${TMP_SORTED}") 张 (清单与恢复输出可能不同轮?)" >&2
     fi
 
     if [ -s "${TMP_SORTED}" ]; then
+        # -c: 补一行不带 base 的总体均值 (清单内全部图片, 含失真样本)
+        if [ -n "${COMP_CSV}" ]; then
+            awk -v unit="${DISTORT_UNIT}" \
+                '{ s += $1; n++ }
+                 END { if (n > 0)
+                     printf "  均值 (仅真正压缩图 %d 张, 不带 base 口径): %.4f%s\n", n, s / n, unit }' \
+                "${TMP_SORTED}"
+        fi
         awk -v method="${METHOD}" -v mode="${DISTORT_MODE}" \
             -v thr="${DISTORT_THR}" -v unit="${DISTORT_UNIT}" \
             -v cap="${PSNR_CAP}" -v nb="${BASE_N}" -v bv="${BASE_VAL}" \
-            -v bsrc="${BASE_SRC}" '
+            -v bsrc="${BASE_SRC}" -v ctitle="${BOX1_TITLE}" '
         # 当前口径 (pass) 的取值/样本数/求和: pass=1 仅被压缩 cmp 恢复图,
         # pass=2 另计 base 图 (无损常量 bv)
         function gval(i) { return (pass == 2 && nb > 0) ? m[i] : a[i] }
@@ -652,7 +740,7 @@ if [ -n "${DISTORT_MODE}" ]; then
             pass = 1
             print ""
             print "============================================================"
-            print "  箱线图数据 (失真区域按固定阈值划分, 非离群点算法)"
+            print "  " ctitle
             print "============================================================"
             if (cap != "")
                 printf "  注: %s > %s 的样本按 %s 计入统计\n", method, cap, cap

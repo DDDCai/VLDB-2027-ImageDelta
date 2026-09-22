@@ -91,16 +91,6 @@ declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/tiny_datasets/mix"
 )
 
-# iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
-# iqa.sh 按 base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
-# 未登记的数据集不传 -b, iqa 默认不含 base 统计 (两节箱线图数据相同)。
-# 注意: 本脚本用 tiny_datasets (非完整数据集), 张数为对应 tiny 目录的原图数
-declare -A DATASET_TOTAL_IMGS=(
-    [seed-data-edit]=1015
-    [imagepulsev2]=1000
-    [mix]=1000
-)
-
 # ==================== 函数定义 ====================
 
 # 转绝对路径 (相对路径在本脚本先展开)
@@ -290,18 +280,19 @@ for qual in "${QUALITIES[@]}"; do
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
         # 结果落 <数据集>/dlpr/iqa_results/<方法>/q<质量>.txt
-        # -b 传数据集总图片数, iqa.sh 据此算 base 图数 (总图片数 - 恢复图片数);
-        # 未登记总图片数的数据集不传 (iqa 默认不含 base 统计)
-        iqa_b=()
-        if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
-            iqa_b=(-b "${DATASET_TOTAL_IMGS[$ds]}")
-        fi
+        # -c 传真正压缩图清单 (compress 输出的 .dlpr 相对路径): dlpr 反压缩
+        # 回退保留的原 JPEG 会被 bench 透传进恢复输出 (恢复图片数 = 总图片数),
+        # iqa.sh 据此把回退图从 "不带 base" 口径剔除、按无损计入 "含 base"
+        comp_list="$(mktemp)"
+        find "${COMPRESS_OUT}" -type f -name '*.dlpr' -printf '%P\n' \
+            | LC_ALL=C sort > "${comp_list}"
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (质量: ${qual})"
             "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                ${iqa_b[@]+"${iqa_b[@]}"} > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
+                -c "${comp_list}" > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
             echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.txt"
         done
+        rm -f "${comp_list}"
     done
 done
 
