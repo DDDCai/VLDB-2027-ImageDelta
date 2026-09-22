@@ -82,7 +82,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-NEAR_LOSSLESS=(9)             # 依次测试的 JPEG-LS NEAR 参数
+NEAR_LOSSLESS=(1 2)             # 依次测试的 JPEG-LS NEAR 参数
                               # (0 = 无损, >0 = 近无损容差, 运行时参数)
 
 IQA_METHOD=""                         # -q iqa 方法原始输入 (可选, 逗号分隔)

@@ -139,9 +139,11 @@ $(OBJ_DIR)/bench_restore.o: $(BENCH_SRC) $(BUILD_FLAGS_STAMP)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # 恢复像素绝对差量统计 bench (compass pixel 模式 abs_delta 实验):
-# 同 bench_restore 复用主程序全部对象, 仅替换 main。顶层恢复跳过
+# 同 bench_restore 复用主程序全部对象, 仅替换 main。默认顶层恢复跳过
 # 重编码与落盘 (g_restore_write_top=0), 统计在重编码前的内存还原
-# 像素上完成 (restore_stats_hook 回调), 免去编码/写盘开销
+# 像素上完成 (restore_stats_hook 回调), 免去编码/写盘开销; 指定 -o 时
+# 改为常规恢复语义 (顶层重编码落盘恢复 jpg 供 iqa), -r 同次输出恢复
+# 时延统计 (口径与 bench_restore 一致)
 BENCH_AD_SRC = bench/bench_abs_delta.c
 BENCH_AD_OBJ = $(OBJ_DIR)/bench_abs_delta.o
 

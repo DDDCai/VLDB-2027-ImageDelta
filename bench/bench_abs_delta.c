@@ -5,10 +5,13 @@
  *       链上中间 base 走内存产物直传不落盘, rset 每 run 独立重建, 调用间
  *       无跨图去重)。与 bench_restore 的两点不同:
  *
- *   1. 跳过重编码与落盘 (g_restore_write_top = 0): 统计口径是 "重编码
+ *   1. 默认跳过重编码与落盘 (g_restore_write_top = 0): 统计口径是 "重编码
  *      之前的内存还原像素" (解压差量 → base像素+diff → 还原像素), 重压缩
  *      会造成像素二次损失, 编码/写盘对统计纯属开销 —— 恢复在统计完成时
- *      即结束, 不产出任何恢复 jpg。
+ *      即结束, 不产出任何恢复 jpg。指定 -o 时改为常规恢复语义 (顶层按
+ *      cmp 头部的 jpeg_head 重编码落盘, 供 iqa), |Δ| 统计口径不变 (始终
+ *      取重编码之前像素): 同一次恢复同时产出 |Δ| 统计 + 恢复 jpg + 时延,
+ *      免去单独再跑一遍恢复 bench。
  *   2. restore_stats_hook 在每张顶层图恢复成功后收到还原产物, 与原图像
  *      (数据集原始 jpg 经 jpeg_decode_file_to_pixels 的 raw YCbCr 解码,
  *      与压缩端像素管道/iqa ground truth 同源) 逐像素比较 |Δ|。
@@ -30,18 +33,31 @@
  *   口径: 仅被压缩 cmp 的恢复像素; 仅作 base 的未压缩图无差量 (差量恒 0),
  *   不进入分布 (cmp 数量由压缩统计的 "总图片数 ... base: N" 侧写)。
  *
+ * 恢复时延 (-o 模式): 逐图样本 = 单次 restore_run 的墙钟 (cmp 读取/解析、
+ *   base 链内存重建、重编码与落盘) 扣除统计钩子耗时 —— 原图解码与 |Δ|
+ *   比较不在时延口径内, 与 bench_restore / bench_restore_recompress 一致。
+ *
  * 输出:
- *   -s summary: key=value 箱线图统计 (计数 / Y / 全平面 / 按图三组)
+ *   -s summary: key=value 箱线图统计 (计数 / Y / 全平面 / 按图三组;
+ *               -o 模式下另附 restore_dir)
  *   -c csv:     逐图明细 "rel,depth,pixels,mean_y,max_y,p99_y,
  *               nonzero_ratio_y,mean_all,max_all" (depth = 差量链层数,
  *               口径同 bench_restore §7.7, 未知为 -1)
  *   -g csv:     直方图 "abs_diff,count_y,count_all" (0..255 全行, 供画
  *               分布图; 两口径聚合全部成功比较图)
+ *   -o 目录:    -o 指定时落盘恢复 jpg (<out>/<rel>.jpg, 保留子目录结构),
+ *               与 |Δ| 统计共用同一次恢复 (供 iqa)
+ *   -r summary: -o 模式下的恢复时延箱线图统计 (bench_box_save 同格式,
+ *               与 bench_restore / bench_restore_recompress 可直接比较)
  *
  * 用法:
  *   bin/bench_abs_delta -d <cmp数据集目录|单个.cmp> -i <原图数据集目录> \
+ *       [-o <恢复jpg输出目录> [-r <时延summary>]] \
  *       [-s <summary>] [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]
  *
+ *   -o 恢复输出: 指定后恢复按常规语义重编码落盘恢复 jpg (供 iqa);
+ *                不指定则跳过重编码与落盘 (纯 |Δ| 分布实验, 更快)
+ *   -r 时延统计: 恢复时延 (ms) 箱线图统计, 须配 -o (时延在落盘模式下计时)
  *   -w 预热: 把 cmp 目录与原图目录全部文件读入 page cache (统计吞吐
  *            口径含原图解码, 两边都预热才剔得净冷盘噪声; 默认 0 不预热)
  */
@@ -57,7 +73,8 @@
 #include "bench_common.h"
 
 /* ---- 全局配置 (main 解析) ---- */
-static char g_orig_dir[BENCH_PATH_MAX];   /* -i 原图数据集根目录 */
+static char g_orig_dir[BENCH_PATH_MAX];        /* -i 原图数据集根目录 */
+static char g_restore_dir[BENCH_PATH_MAX * 2]; /* -o 恢复 jpg 输出目录 (空 = 不落盘) */
 
 /* ---- 计数 ---- */
 static size_t g_cmp_total     = 0;  /* 收集到的 cmp 数 */
@@ -83,6 +100,20 @@ static double *g_s_p99_y     = NULL;
 static double *g_s_mean_all  = NULL;
 static double *g_s_max_all   = NULL;
 static size_t  g_ns          = 0;
+
+/* ---- 恢复时延样本 (-o 落盘模式登记, 口径见文件头) ---- */
+static double *g_restore_ms  = NULL;   /* 逐图样本 (main 按 cmp 总数分配) */
+static size_t  g_ns_r        = 0;      /* 已登记样本数 */
+static double  g_restore_sum = 0.0;    /* 样本总和 (ms, 供 throughput) */
+static double  g_hook_ms     = 0.0;    /* 当前图钩子耗时 (原图解码+比较, 计时扣除) */
+
+static void add_restore_sample(double ms)
+{
+    if (!g_restore_ms || g_ns_r >= g_cmp_total)
+        return;
+    g_restore_ms[g_ns_r++] = ms;
+    g_restore_sum += ms;
+}
 
 /* 钩子发生时正在恢复的顶层 cmp 链层与 rel (主循环设置, 钩子只读)。
  * rel 须用收集条目 bench_ents 的 (保留子目录结构): restore_run 单文件
@@ -223,14 +254,52 @@ static int abs_pix_stats_from_hist(const uint64_t *hist, uint64_t n,
 }
 
 /* ============================================================
+ *  恢复 jpg 输出目录 (-o 模式)
+ *  rel 含子目录 (如 "sub/x.cmp") 时输出目录取 <out>/sub (自动创建),
+ *  顶层文件取 out 本身 —— restore_run 单文件入口按 basename 落盘,
+ *  借此把输出布局对齐为与压缩输入一致的相对结构, 供 iqa 逐图对应
+ * ============================================================ */
+static int restore_entry_out_dir(const char *out, const char *rel,
+                                 char *buf, size_t cap)
+{
+    const char *slash = strrchr(rel, '/');
+    if (!slash) {
+        snprintf(buf, cap, "%s", out);
+        return 0;
+    }
+    int n = snprintf(buf, cap, "%s/%.*s", out, (int)(slash - rel), rel);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    ensure_dir_exists(buf);
+    return 0;
+}
+
+/* ============================================================
  *  统计钩子: 恢复端每张顶层图成功后回调 (restore.c)
  *  img = 重编码前内存还原像素 (SQ/旋转路径三平面), 与原图解码像素
  *  逐像素比较 |Δ|; DCT_SUB 无损路径 (auto/dct 模式) 产物为 DCT 系数
  *  (img = NULL), 按字节级无损语义直接记全零差量纳入分布 —— 像素级
  *  无损 ⟺ |Δ| ≡ 0, 记零即其精确统计, 不做 IDCT 重验。
+ *  外层包装负责计时: 钩子内的原图解码与比较属于统计开销, 不计入
+ *  恢复时延 (主循环按 g_hook_ms 从样本中扣除)
  * ============================================================ */
+static void abs_delta_hook_body(const char *rel_path, const image_t *img,
+                                const dct_coeff_t *dct);
+
 static void abs_delta_hook(const char *rel_path, const image_t *img,
                            const dct_coeff_t *dct)
+{
+    /* 未开启时延统计 (-o) 时零开销直通 */
+    if (!g_restore_ms) {
+        abs_delta_hook_body(rel_path, img, dct);
+        return;
+    }
+    double t0 = bench_now_ms();
+    abs_delta_hook_body(rel_path, img, dct);
+    g_hook_ms += bench_now_ms() - t0;
+}
+
+static void abs_delta_hook_body(const char *rel_path, const image_t *img,
+                                const dct_coeff_t *dct)
 {
     /* rel 取收集条目 (保留子目录, 主循环逐 cmp 同步设置): 单文件恢复
      * 入口回传的 rel_path 仅为 basename, 按它回溯嵌套子目录下的原图
@@ -434,6 +503,12 @@ static int save_summary(const char *path, double wall_s)
     fprintf(f, "compare_ok=%zu\n", g_compare_ok);
     fprintf(f, "compare_fail=%zu\n", g_compare_fail);
     fprintf(f, "compare_skip_dct_path=%zu\n", g_compare_dct);
+    if (g_restore_dir[0]) {
+        fprintf(f, "# 恢复 jpg 落盘 (同一次恢复的重编码产物, 供 iqa; |Δ| 统计\n");
+        fprintf(f, "# 取重编码之前像素, 不受落盘影响)\n");
+        fprintf(f, "restore_dir=%s\n", g_restore_dir);
+        fprintf(f, "restore_latency_images=%zu\n", g_ns_r);
+    }
     fprintf(f, "wall_s=%.2f\n", wall_s);
     fprintf(f, "# [像素级 | Y 平面] (全部成功比较图聚合)\n");
     if (have_y)   save_pix_block(f, "y_", &sy);
@@ -466,9 +541,11 @@ static void print_pix_line(const char *tag, const abs_pix_stats_t *s)
 static void usage(void)
 {
     printf("用法: bin/bench_abs_delta -d <cmp目录|单个.cmp> -i <原图数据集目录>\n"
-           "          [-s <summary>] [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]\n"
-           "  恢复逐 cmp 执行 (跳过重编码与落盘), 在重编码前内存还原像素上\n"
-           "  统计与原图的 |Δ| 分布 (像素级直方图 + 按图箱线图)\n");
+           "          [-o <恢复jpg输出目录> [-r <时延summary>]] [-s <summary>]\n"
+           "          [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]\n"
+           "  恢复逐 cmp 执行, 在重编码前内存还原像素上统计与原图的 |Δ| 分布\n"
+           "  (像素级直方图 + 按图箱线图); 默认跳过重编码与落盘, -o 指定时\n"
+           "  按常规语义重编码落盘恢复 jpg (供 iqa), -r 输出恢复时延统计\n");
     exit(0);
 }
 
@@ -477,12 +554,15 @@ int main(int argc, char *argv[])
     setup_omp_threads();
 
     const char *input = NULL, *orig = NULL;
+    const char *restore_out = NULL, *restore_sum = NULL;
     const char *sum = NULL, *csv = NULL, *hist = NULL;
     int warm = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) input = argv[++i];
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) orig = argv[++i];
+        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) restore_out = argv[++i];
+        else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) restore_sum = argv[++i];
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) sum = argv[++i];
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) csv = argv[++i];
         else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) hist = argv[++i];
@@ -500,6 +580,17 @@ int main(int argc, char *argv[])
     if (snprintf(g_orig_dir, sizeof(g_orig_dir), "%s", orig) >= (int)sizeof(g_orig_dir) ||
         stat(g_orig_dir, &st_orig) != 0 || !S_ISDIR(st_orig.st_mode)) {
         fprintf(stderr, "[bench] 原图目录不可访问: %s\n", orig);
+        return 1;
+    }
+    if (restore_out &&
+        (snprintf(g_restore_dir, sizeof(g_restore_dir), "%s", restore_out) >=
+             (int)sizeof(g_restore_dir) ||
+         ensure_dir_exists(g_restore_dir) != 0)) {
+        fprintf(stderr, "[bench] 恢复输出目录不可用: %s\n", restore_out);
+        return 1;
+    }
+    if (restore_sum && !g_restore_dir[0]) {
+        fprintf(stderr, "[bench] -r 需要 -o (恢复时延在落盘模式下计时)\n");
         return 1;
     }
 
@@ -528,8 +619,13 @@ int main(int argc, char *argv[])
            m->name, m->method_id, DELTA_QUANT_DIV);
     printf("[bench] cmp 数据集: %s (%zu 个), 原图数据集: %s\n",
            input, g_cmp_total, g_orig_dir);
-    printf("[bench] 口径: 重编码前内存还原像素 (跳过重编码与落盘) vs 原图 |Δ|;\n"
-           "[bench]       DCT_SUB 无损产物 (auto/dct 模式) 直接记全零差量\n");
+    printf("[bench] 口径: 重编码前内存还原像素 vs 原图 |Δ|; DCT_SUB 无损产物\n"
+           "[bench]       (auto/dct 模式) 直接记全零差量\n");
+    if (g_restore_dir[0])
+        printf("[bench] 恢复 jpg 落盘: %s (同一次恢复重编码, 供 iqa;\n"
+               "[bench]       |Δ| 统计取重编码前像素, 不受落盘影响)\n", g_restore_dir);
+    else
+        printf("[bench] 跳过重编码与落盘 (未指定 -o, 纯 |Δ| 分布实验)\n");
 
     {
         size_t unk = 0;
@@ -556,6 +652,13 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[bench] 样本缓冲分配失败\n");
         return 1;
     }
+    if (g_restore_dir[0]) {
+        g_restore_ms = malloc(g_cmp_total * sizeof(double));
+        if (!g_restore_ms) {
+            fprintf(stderr, "[bench] 时延样本缓冲分配失败\n");
+            return 1;
+        }
+    }
 
     FILE *csvf = NULL;
     if (csv) {
@@ -569,21 +672,46 @@ int main(int argc, char *argv[])
     }
     g_csvf = csvf;   /* 钩子内写出用 (全局, 见文件头部声明) */
 
-    /* ---- 注册钩子 + 关闭顶层重编码落盘, 逐 cmp 冷恢复 ---- */
+    /* ---- 注册钩子 + 顶层落盘开关, 逐 cmp 冷恢复 ----
+     * 未指定 -o: 顶层跳过重编码与落盘 (统计口径本就是重编码前像素,
+     * 编码/写盘纯属开销); 指定 -o: 常规恢复语义, 落盘恢复 jpg 供 iqa */
     restore_stats_hook = abs_delta_hook;
-    g_restore_write_top = 0;
+    g_restore_write_top = g_restore_dir[0] ? 1 : 0;
 
     double t0 = bench_now_ms();
+    char entry_out[BENCH_PATH_MAX * 2];
     for (size_t i = 0; i < bench_nents; i++) {
         g_cur_depth = bench_ents[i].depth;
         g_cur_rel   = bench_ents[i].rel;
-        /* 单文件入口: output_dir 仅在编码落盘时使用, 本 bench 已关闭 */
-        int ret = restore_run(bench_ents[i].abs, ".");
+
+        /* 单文件入口: output_dir 仅在编码落盘 (-o) 时使用; 恢复输出保持
+         * 与压缩输入一致的相对子目录结构 (<out>/<rel 父目录>/) */
+        const char *out_dir = ".";
+        if (g_restore_dir[0]) {
+            if (restore_entry_out_dir(g_restore_dir, bench_ents[i].rel,
+                                      entry_out, sizeof(entry_out)) != 0) {
+                g_restore_fail++;
+                fprintf(stderr, "[bench] 恢复输出路径过长, 跳过: %s\n",
+                        bench_ents[i].abs);
+                continue;
+            }
+            out_dir = entry_out;
+        }
+
+        g_hook_ms = 0.0;
+        double a = bench_now_ms();
+        int ret = restore_run(bench_ents[i].abs, out_dir);
+        double b = bench_now_ms();
         if (ret != 0) {
             g_restore_fail++;
             fprintf(stderr, "[bench] 恢复失败: %s\n", bench_ents[i].abs);
         } else {
             g_restore_ok++;
+            /* 恢复时延样本 = 本次 restore_run 墙钟 - 钩子耗时 (原图解码与
+             * |Δ| 比较属统计开销, 不计入时延; 钩子在 restore_run 内触发,
+             * 不会扣出负值) */
+            if (g_restore_ms)
+                add_restore_sample((b - a) - g_hook_ms);
         }
     }
     double wall_s = (bench_now_ms() - t0) / 1e3;
@@ -633,6 +761,23 @@ int main(int argc, char *argv[])
                "Q1=%.4f 中位=%.4f Q3=%.4f 最大=%.4f\n",
                b.count, b.mean, b.vmin, b.q1, b.median, b.q3, b.vmax);
         bench_box_free(&b);
+    }
+
+    /* ---- 恢复时延 (-o 落盘模式): 口径与 bench_restore / bench_restore_
+     * recompress 一致 (含 cmp 读取与落盘, 不含原图解码与 |Δ| 比较) ---- */
+    if (g_restore_ms && g_ns_r > 0) {
+        bench_box_t rbox;
+        if (bench_box_compute(g_restore_ms, g_ns_r, &rbox) == 0) {
+            bench_box_print(&rbox, (int)g_restore_fail, g_restore_sum / 1e3);
+            if (restore_sum) {
+                if (bench_box_save(restore_sum, &rbox, (int)g_restore_fail,
+                                   g_ns_r, g_restore_sum / 1e3) == 0)
+                    printf("[bench] 恢复时延统计: %s\n", restore_sum);
+                else
+                    rc = 1;
+            }
+            bench_box_free(&rbox);
+        }
     }
 
     if (sum) {
