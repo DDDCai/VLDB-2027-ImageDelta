@@ -1,8 +1,12 @@
 /**
  * iqa/main.c - 图像质量评估工具入口
  *
- * 用法: iqa <orig_dir> <restore_dir> <method>
+ * 用法: iqa <orig_dir> <restore_dir> <method> [--base-bytes]
  *   method: psnr | ssim
+ *   --base-bytes: 恢复图与原图逐位一致的文件记为 base (压缩端回退保留
+ *       原 JPEG 字节、未真正压缩的图), 跳过解码与打分, 仅计数输出
+ *       (iqa.sh 据此把 base 按无损计入 "含 base" 口径的箱线图统计;
+ *        均值/质量分段等汇总只覆盖非 base 图)
  *
  * 遍历 restore_dir 下所有 .jpg, 与 orig_dir 下同名文件比较,
  * 输出每个文件的 IQA 值和总体均值。
@@ -190,6 +194,37 @@ static int resolve_orig_path(const char *orig_dir, const char *rel,
 }
 
 /* ============================================================
+ *  逐字节比较两个文件 (先比大小, 相同再分块比较内容)
+ *  用于 --base-bytes: 恢复图与原图逐位一致 => 压缩端回退保留原
+ *  JPEG 字节, 该图未真正压缩, 记为 base
+ * ============================================================ */
+static int file_bytes_equal(const char *a, const char *b)
+{
+    struct stat sa, sb;
+    if (stat(a, &sa) != 0 || !S_ISREG(sa.st_mode)) return 0;
+    if (stat(b, &sb) != 0 || !S_ISREG(sb.st_mode)) return 0;
+    if (sa.st_size != sb.st_size) return 0;
+
+    FILE *fa = fopen(a, "rb");
+    if (!fa) return 0;
+    FILE *fb = fopen(b, "rb");
+    if (!fb) { fclose(fa); return 0; }
+
+    /* 主循环单线程遍历, 静态缓冲避免反复分配 */
+    static uint8_t ba[1 << 20], bb[1 << 20];
+    size_t na, nb;
+    int equal = 1;
+    do {
+        na = fread(ba, 1, sizeof(ba), fa);
+        nb = fread(bb, 1, sizeof(bb), fb);
+        if (na != nb || memcmp(ba, bb, na) != 0) { equal = 0; break; }
+    } while (na > 0);
+    fclose(fa);
+    fclose(fb);
+    return equal;
+}
+
+/* ============================================================
  *  目录栈递归遍历辅助 (仿 pipe_read / restore)
  * ============================================================ */
 #define IQA_STACK_INIT_CAP   1024
@@ -260,9 +295,11 @@ int main(int argc, char **argv)
     /* 统一设置 OpenMP 线程数 (编译期宏 COMPASS_NTHREADS, 见 omp_threads.h) */
     setup_omp_threads();
 
-    if (argc != 4) {
-        fprintf(stderr, "用法: %s <original_dir> <restore_dir> <method>\n", argv[0]);
+    if (argc != 4 && !(argc == 5 && strcmp(argv[4], "--base-bytes") == 0)) {
+        fprintf(stderr, "用法: %s <original_dir> <restore_dir> <method> [--base-bytes]\n", argv[0]);
         fprintf(stderr, "  method: psnr | ssim\n");
+        fprintf(stderr, "  --base-bytes: 恢复图与原图逐位一致的文件记为 base (压缩端\n");
+        fprintf(stderr, "      回退保留原 JPEG 字节、未真正压缩的图), 跳过打分仅计数\n");
         fprintf(stderr, "  LPIPS: python3 iqa/lpips_torch.py <a> <b> [alex|vgg|squeeze]\n");
         return 1;
     }
@@ -270,6 +307,7 @@ int main(int argc, char **argv)
     const char *orig_dir    = argv[1];
     const char *restore_dir = argv[2];
     const char *method_name = argv[3];
+    const int   base_mode   = (argc == 5);   /* --base-bytes */
 
     /* 查找方法 */
     iqa_func_t iqa_func = NULL;
@@ -318,6 +356,7 @@ int main(int argc, char **argv)
         double   sum_np       = 0.0;   /* 非完全一致样本累计 */
         int      np_cnt       = 0;     /* 非完全一致样本数 */
         int      count        = 0;
+        int      base_cnt     = 0;     /* --base-bytes: 与原图逐位一致 (未压缩) 的文件数 */
         int      bad          = 0;   /* 低于 mid_threshold 的较差文件数 */
         int      mid_cnt      = 0;   /* 位于 [mid_threshold, threshold) 的中等文件数 */
         int      good_cnt     = 0;   /* 达到 threshold 的达标文件数 */
@@ -355,12 +394,22 @@ int main(int argc, char **argv)
                 /* 参考图按相同子目录路径在 orig_dir 下查找
                  * (后缀回退: 原图可能是 .jpeg/.JPG, 见 resolve_orig_path) */
                 char orig_path[2048];
+                int have_orig = resolve_orig_path(orig_dir, rel,
+                                                  orig_path, sizeof(orig_path)) == 0;
+
+                /* --base-bytes: 恢复图与原图逐位一致 => 压缩端回退保留
+                 * 原 JPEG 字节 (未真正压缩), 记为 base: 跳过解码与打分,
+                 * 仅计数; iqa.sh 据此按无损计入 "含 base" 口径 */
+                if (base_mode && have_orig && file_bytes_equal(full_path, orig_path)) {
+                    base_cnt++;
+                    continue;
+                }
 
                 int wo, ho, wr, hr;
                 uint8_t *po = NULL, *pr = NULL;
                 size_t no, nr;
 
-                if (resolve_orig_path(orig_dir, rel, orig_path, sizeof(orig_path)) != 0 ||
+                if (!have_orig ||
                     read_jpeg_gray(orig_path, &wo, &ho, &po, &no) != 0) {
                     fprintf(stderr, "[iqa] 跳过 (原始图缺失或解码失败): %s\n", rel);
                     continue;
@@ -407,8 +456,12 @@ int main(int argc, char **argv)
 
         dir_cleanup();
 
+        printf("\n");
+        if (base_mode)
+            printf("  base 图 (与原图逐位一致, 记为 base): %d 张\n", base_cnt);
         if (count > 0) {
-            printf("\n  均值 (全部 %d 文件): %.4f%s\n", count, sum / count, unit);
+            printf("  均值 (全部 %d%s 文件): %.4f%s\n", count,
+                   base_mode ? " 非base" : "", sum / count, unit);
             if (np_cnt > 0)
                 printf("  均值 (排除 %d 张完全一致, %d 文件): %.4f%s\n",
                        perfect_cnt, np_cnt, sum_np / np_cnt, unit);

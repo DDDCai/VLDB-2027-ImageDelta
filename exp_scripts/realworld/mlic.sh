@@ -56,15 +56,11 @@ declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/tiny_datasets/mix"
 )
 
-# iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
-# iqa.sh 按 base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
-# 未登记的数据集不传 -b, iqa 默认不含 base 统计 (两节箱线图数据相同)。
-# 注意: 本脚本用 tiny_datasets (非完整数据集), 张数为对应 tiny 目录的原图数
-declare -A DATASET_TOTAL_IMGS=(
-    [seed-data-edit]=1015
-    [imagepulsev2]=1000
-    [mix]=1000
-)
+# iqa "含 base" 口径: mlic 为 recompress 系方法, 压缩端回退的产物保留原
+# JPEG 字节, 恢复目录因此含全部图片, 无法用 总图片数-恢复图片数 反推 base
+# (恒得 0), 故 iqa.sh 用 -B 按逐位一致识别 base —— 恢复图与原图逐位一致 =
+# 压缩端回退未真正压缩的图, 打分跳过 base, base 按无损计入含 base 口径
+# (本脚本用 tiny_datasets, 非完整数据集)
 
 # ==================== 函数定义 ====================
 
@@ -239,17 +235,14 @@ for qual in "${QUALITIES[@]}"; do
             -s "${RESTORE_RESULTS}/q${qual}.txt"
 
         # [3/3b] iqa: 恢复输出 vs 原始数据集, 每个指定方法各跑一次,
-        # 结果落 <数据集>/mlic/iqa_results/<方法>/q<质量>.txt
-        # -b 传数据集总图片数, iqa.sh 据此算 base 图数 (总图片数 - 恢复图片数);
-        # 未登记总图片数的数据集不传 (iqa 默认不含 base 统计)
-        iqa_b=()
-        if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
-            iqa_b=(-b "${DATASET_TOTAL_IMGS[$ds]}")
-        fi
+        # 结果落 <数据集>/mlic/iqa_results/<方法>/q<质量>.txt;
+        # -B 让 iqa 把恢复图与原图逐位一致的 (压缩端回退保留原 JPEG
+        # 字节、未真正压缩的) 图记为 base: 打分跳过 base 解码, base
+        # 按无损计入 "含 base" 口径
         for im in "${IQA_METHODS[@]}"; do
             echo "[iqa/${im}] ${ds} (质量: ${qual})"
             "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                ${iqa_b[@]+"${iqa_b[@]}"} > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
+                -B > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
             echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.txt"
         done
     done

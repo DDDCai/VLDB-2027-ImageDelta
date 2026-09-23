@@ -22,9 +22,10 @@
 #     纳入分布 (张数见 summary 的 fallback_count)
 #   - iqa 可选 (-q <iqa方法>[,<iqa方法>], 语义与 realworld/jls.sh 相同):
 #     指定后 bench_abs_delta_jpegls 以 -o 额外落盘恢复 jpg 并以 -r 输出
-#     恢复时延统计 (口径与 bench_restore_recompress 一致, 原图解码与
-#     |Δ| 比较不计时) —— 同一次解码同时产出 |Δ| 统计 + 恢复 jpg + 时延,
-#     不再单独跑恢复 bench; 不指定则纯 |Δ| 分布实验, 不落盘恢复 jpg
+#     恢复时延统计 (含 base / 不含 base 两段口径) —— 同一次解码同时产出
+#     |Δ| 统计 + 恢复 jpg + 时延, 不再单独跑恢复 bench; 恢复 jpg 仅落
+#     盘被压缩 (JPLS) 图, 回退文件 (内容即原 JPEG 字节, 恢复 = 直接使用
+#     原文件) 不落盘透传; 不指定则纯 |Δ| 分布实验, 不落盘恢复 jpg
 #
 # NEAR 在配置区 NEAR_LOSSLESS 数组中逐个给出 (如 9 4 19), 每个 NEAR 对
 # 所有数据集重压 + 重统计; 其中 NEAR=9 与 compass pixel 模式
@@ -50,12 +51,13 @@
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
 #   <数据集>/jls/compress/                  压缩输出 (.jls, 逐 NEAR 轮清空重建)
 #   <数据集>/jls/restore/                   bench 落盘的恢复 jpg (仅 -q 时;
-#                                           同一次解码的重编码产物, 供 iqa,
-#                                           逐 NEAR 轮清空重建)
+#                                           同一次解码的重编码产物, 供 iqa;
+#                                           仅被压缩 JPLS 图 —— 回退文件不
+#                                           落盘, 逐 NEAR 轮清空重建)
 #   <数据集>/jls/compress_results/near<near>/   压缩实验日志 (自 exp_results 拷贝)
 #   <数据集>/jls/restore_results/near<near>/summary.txt  bench 恢复时延统计
-#                                           (仅 -q; 口径与 bench_restore_
-#                                           recompress 一致)
+#                                           (仅 -q; 含 base / 不含 base 两段,
+#                                           口径与 bench_restore_pxdedup 一致)
 #   <数据集>/jls/iqa_results/near<near>/<方法>/summary.txt  iqa 评估输出 (仅 -q)
 #   <数据集>/jls/abs_delta_results/near<near>/
 #     summary.txt     |Δ| 分布统计: 计数 + 像素级 (Y 平面 / 全平面) 分位数
@@ -82,7 +84,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-NEAR_LOSSLESS=(1 2)             # 依次测试的 JPEG-LS NEAR 参数
+NEAR_LOSSLESS=(1 2 3 4 5 9)             # 依次测试的 JPEG-LS NEAR 参数
                               # (0 = 无损, >0 = 近无损容差, 运行时参数)
 
 IQA_METHOD=""                         # -q iqa 方法原始输入 (可选, 逗号分隔)
@@ -105,15 +107,13 @@ declare -A DATASET_PATHS=(
     [tb]="${HOME}/data/imdedup_plus/tb"
 )
 
-# iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
-# iqa.sh 按 base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
-# 未登记的数据集不传 -b, iqa 默认不含 base 统计 (两节箱线图数据相同)
-declare -A DATASET_TOTAL_IMGS=(
-    [tb]=317812
-    [seed-data-edit]=204408
-    [imagepulsev2]=226118
-    [mix]=285133
-)
+# iqa "含 base" 口径: bench 的恢复目录只含被压缩 (JPLS) 图 —— 回退文件
+# (压缩端未减小/灰度/解码失败, 保留原 JPEG 字节、未真正压缩) 不落盘
+# (恢复 = 直接使用原文件, 透传写盘是纯拷贝, 白白耗时) —— base 图数可由
+# 总图片数 - 恢复图片数 反推, iqa.sh 用 -b 给出总图片数即可, base 按无损
+# 计入 "含 base" 口径 (恢复目录打分本身即 "不含 base" 口径, 原 -B 逐位
+# 一致识别路线不再需要); bench -r 的恢复时延统计同口径分 [含 base]
+# (实测 + 回退 0ms) / [不含 base] (仅实测) 两段
 
 # ==================== 函数定义 ====================
 
@@ -159,8 +159,10 @@ usage() {
     echo "选项:"
     echo "  -q <方法>     IQA 方法 psnr|ssim|alex|vgg|squeeze|diff (可选),"
     echo "                逗号分隔可多个; 指定后每个 (NEAR, 数据集) 组合的"
-    echo "                bench 以 -o 额外落盘恢复 jpg (同一次解码) 并以 -r"
-    echo "                输出恢复时延统计, 随后每个方法各跑一次 iqa"
+    echo "                bench 以 -o 额外落盘恢复 jpg (同一次解码, 仅被压缩"
+    echo "                图, 回退文件不落盘) 并以 -r 输出恢复时延统计 (含"
+    echo "                base / 不含 base 两段), 随后每个方法各跑一次 iqa"
+    echo "                (-b 数据集总图片数反推 base, base 按无损计入)"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: ${DEFAULT_DATASETS[*]}),"
     echo "                all = 全部, 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
@@ -173,7 +175,8 @@ usage() {
     echo "      >0 = 近无损容差, 运行时参数无需重编), 逐 NEAR 对每个数据集执行"
     echo "      compress -> bench_abs_delta_jpegls (重编码前解码还原像素 vs 原图"
     echo "      的 |Δ| 分布统计; 指定 -q 时同一次解码额外落盘恢复 jpg 供"
-    echo "      iqa, 不再单独跑恢复 bench); 结果输出到 EXP_DIR 下该数据集"
+    echo "      iqa (仅被压缩图, 回退文件不落盘), 不再单独跑恢复 bench);"
+    echo "      结果输出到 EXP_DIR 下该数据集"
     echo "      专门目录 <数据集>/jls/, 内部按 near<n> 分级"
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录), 各数据集专门目录建在其下"
@@ -316,10 +319,11 @@ for near in "${NEAR_LOSSLESS[@]}"; do
 
         # [restore/abs_delta] bench_abs_delta_jpegls 逐 .jls 冷解码, 统计
         # 重编码前解码还原像素 vs 原图的 |Δ| 分布; 指定 -q 时以 -o 让
-        # bench 用同一次解码重编码落盘恢复 jpg (供 iqa)、以 -r 输出恢复
-        # 时延统计 (口径与 bench_restore_recompress 一致, 免去单独的
-        # 恢复 bench —— |Δ| 统计口径仍取重编码之前解码像素, 不受落盘
-        # 影响); 解码/落盘失败以非 0 退出, set -e 直接终止流水线
+        # bench 用同一次解码重编码落盘恢复 jpg (仅被压缩 JPLS 图, 回退
+        # 文件不落盘, 供 iqa)、以 -r 输出恢复时延统计 (含 base / 不含
+        # base 两段口径, 免去单独的恢复 bench —— |Δ| 统计口径仍取重编
+        # 码之前解码像素, 不受落盘影响); 解码/落盘失败以非 0 退出,
+        # set -e 直接终止流水线
         echo "[restore/abs_delta] ${ds} (NEAR: ${near})"
         bench_or=()
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
@@ -336,19 +340,16 @@ for near in "${NEAR_LOSSLESS[@]}"; do
             -g "${RESULTS}/hist.csv")
         echo "  结果: ${RESULTS}/summary.txt, per_image.csv, hist.csv"
 
-        # [iqa] 仅 -q 指定时执行: 恢复 jpg (bench 落盘) vs 原始数据集,
-        # 每个指定方法各跑一次; -b 传数据集总图片数, iqa.sh 据此算
-        # base 图数 (总图片数 - 恢复图片数), 未登记总图片数的数据集
-        # 不传 (iqa 默认不含 base 统计)
+        # [iqa] 仅 -q 指定时执行: 恢复 jpg (bench 落盘, 仅被压缩 JPLS 图)
+        # vs 原始数据集, 每个指定方法各跑一次; -b 数据集总图片数: base
+        # 图数 = 总图片数 - 恢复图片数 (回退文件不在恢复目录), base 按
+        # 无损计入 "含 base" 口径, 恢复目录打分本身即 "不含 base" 口径
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-            iqa_b=()
-            if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
-                iqa_b=(-b "${DATASET_TOTAL_IMGS[$ds]}")
-            fi
+            N_TOTAL_IMGS="$(find "${DS_PATH}" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)"
             for im in "${IQA_METHODS[@]}"; do
                 echo "[iqa/${im}] ${ds} (NEAR: ${near})"
                 "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                    ${iqa_b[@]+"${iqa_b[@]}"} > "${IQA_RESULTS}/${im}/summary.txt" 2>&1
+                    -b "${N_TOTAL_IMGS}" > "${IQA_RESULTS}/${im}/summary.txt" 2>&1
                 echo "  结果: ${IQA_RESULTS}/${im}/summary.txt"
             done
         fi

@@ -25,9 +25,16 @@
 #   口径一 (原有): 仅被压缩 (非base) 图, 即 cmp 恢复出的图
 #   口径二 (追加): 另计 base 图 (仅作 base 的未压缩图, 无差量、不产生 cmp,
 #     完全无损) — 按无损分值计入: psnr=100 dB, ssim=1, lpips=0。
-#     base 图不产生 cmp、恢复阶段也不输出, 故需显式给出总图片数 -b 才能算出:
-#       base 图数 = 总图片数 - 恢复图片数 (input 目录的 jpg/jpeg 数 = 非base 数)
-#     未给 -b 时按 base 0 张计, 两节箱线图数据完全相同 (仅为保持输出格式)
+#     base 图数两种来源:
+#       -b 总图片数: base 图不产生 cmp、恢复阶段也不输出, 按下式反推:
+#           base 图数 = 总图片数 - 恢复图片数 (input 目录的 jpg/jpeg 数 = 非base 数)
+#         适用于恢复目录只含被压缩图的实验 (主项目 dedup 系方法);
+#         未给 -b 时按 base 0 张计, 两节箱线图数据完全相同 (仅为保持输出格式)
+#       -B (逐位一致识别): 恢复图与原图逐位一致的文件即 base (压缩端回退
+#         保留原 JPEG 字节、未真正压缩的图, 如 recompress 系方法), 打分时
+#         跳过 base 解码, base 按无损计入口径二。适用于恢复目录含全部图片
+#         的实验 (此时 总图片数-恢复图片数 恒为 0, -b 路线失效);
+#         -b 与 -B 同时给出时 -B 优先; diff 方法忽略两者
 # 脚本末尾额外输出本次运行的总耗时 (墙钟时间)
 #
 
@@ -48,10 +55,11 @@ INPUT_DIR=""
 ORIG_DIR=""
 METHOD=""
 TOTAL_IMGS=""               # -b: 数据集总图片数 (空 = 不给, 不计 base)
+BASE_BYTES=0                # -B: 恢复图与原图逐位一致即 base (压缩端回退未压缩)
 VERBOSE=0
 
 usage() {
-    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method> [-b <总图片数>] [-v]"
+    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method> [-b <总图片数> | -B] [-v]"
     echo ""
     echo "选项:"
     echo "  -i <目录>    待评估图片目录 (例如 restore 输出目录)"
@@ -61,7 +69,13 @@ usage() {
     echo "                base 图数 = 总图片数 - 恢复图片数 (input 目录的 jpg/jpeg"
     echo "                数, 即非 base 图数), base 图按无损计入 (psnr=100 dB,"
     echo "                ssim=1, lpips=0); 不给则不含 base (两节统计完全相同,"
-    echo "                仅为保持输出格式); -b 只影响打分方法, diff 忽略"
+    echo "                仅为保持输出格式); 适用于恢复目录只含被压缩图的实验;"
+    echo "                -b 只影响打分方法, diff 忽略"
+    echo "  -B           恢复图与原图逐位一致的文件记为 base (压缩端回退保留原"
+    echo "                JPEG 字节、未真正压缩的图, 如 recompress 系方法), 打分"
+    echo "                方法跳过 base 解码, base 按无损计入 \"含 base\" 口径;"
+    echo "                适用于恢复目录含全部图片的实验 (此时 -b 反推恒得 0);"
+    echo "                与 -b 同时给出时 -B 优先; diff 忽略"
     echo "  -v           详细输出 (每个文件的 IQA 值)"
     echo "  -h           帮助"
     echo ""
@@ -70,7 +84,7 @@ usage() {
     echo "  psnr 统计封顶: >100 dB 的值按 100 dB 计入"
     echo "  失真值明细: 输出全部失真样本分值 (升序, 供作图标记)"
     echo "  非失真样本: 最大值/最小值/1%分位/10%分位/25%分位/中位值/75%分位/90%分位/99%分位/平均值"
-    echo "  口径一: 仅被压缩 (非base) 图 (原有); 口径二: 另计 base 图 (需 -b 总图片数, 按无损计)"
+    echo "  口径一: 仅被压缩 (非base) 图 (原有); 口径二: 另计 base 图 (-b 总图片数反推或 -B 逐位一致识别, 按无损计)"
     echo ""
     echo "示例:"
     echo "  $0 -i test/restore/exp1 -o test/input -m psnr"
@@ -78,15 +92,17 @@ usage() {
     echo "  $0 -i test/restore/exp1 -o test/input -m alex"
     echo "  $0 -i test/restore/exp1 -o test/input -m diff"
     echo "  $0 -i test/restore/exp1 -o test/input -m psnr -b 204408"
+    echo "  $0 -i test/restore/exp1 -o test/input -m psnr -B"
     exit 0
 }
 
-while getopts "i:o:m:b:vh" opt; do
+while getopts "i:o:m:b:Bvh" opt; do
     case $opt in
         i) INPUT_DIR="$OPTARG" ;;
         o) ORIG_DIR="$OPTARG" ;;
         m) METHOD="$OPTARG" ;;
         b) TOTAL_IMGS="$OPTARG" ;;
+        B) BASE_BYTES=1 ;;
         v) VERBOSE=1 ;;
         h) usage ;;
         *) usage ;;
@@ -211,7 +227,10 @@ BASE_N=0
 BASE_SRC=""
 case "${METHOD}" in
     psnr|ssim|alex|vgg|squeeze)
-        if [ -z "${TOTAL_IMGS}" ]; then
+        if [ "${BASE_BYTES}" = 1 ]; then
+            # -B: base 张数由打分工具逐位比对得出 (执行后回填), -b 弃用
+            BASE_SRC=""
+        elif [ -z "${TOTAL_IMGS}" ]; then
             BASE_SRC="未指定总图片数 (-b), 按 base 0 张计"
         else
             case "${TOTAL_IMGS}" in
@@ -239,7 +258,11 @@ echo "  方法:        ${METHOD}"
 echo "  input 目录:  ${INPUT_DIR}"
 echo "  original 目录: ${ORIG_DIR}"
 echo "  文件数量:    ${IMG_COUNT}"
-if [ -n "${BASE_SRC}" ]; then
+if [ "${BASE_BYTES}" = 1 ]; then
+    echo "  base 识别:   恢复图与原图逐位一致即 base (-B: 压缩端回退保留原"
+    echo "               JPEG 字节、未真正压缩的图, 打分跳过 base 解码, 按无损"
+    echo "               计入含 base 口径; 张数执行后统计)"
+elif [ -n "${BASE_SRC}" ]; then
     echo "  base 图数:   ${BASE_N} (仅作 base 的未压缩图, 按无损计入含 base 口径;"
     echo "               来源: ${BASE_SRC})"
 fi
@@ -259,24 +282,35 @@ trap 'rm -f "${TMP_OUT}" "${TMP_SORTED}"' EXIT
 
 case "${METHOD}" in
     psnr|ssim)
+        base_arg=()
+        [ "${BASE_BYTES}" = 1 ] && base_arg=(--base-bytes)
         if [ "${VERBOSE}" = 1 ]; then
-            "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" | tee "${TMP_OUT}"
+            "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" \
+                ${base_arg[@]+"${base_arg[@]}"} | tee "${TMP_OUT}"
         else
             # 逐文件分值写入临时文件供统计, 界面仅显示汇总
-            "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" > "${TMP_OUT}"
+            "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" \
+                ${base_arg[@]+"${base_arg[@]}"} > "${TMP_OUT}"
             grep -v ' = ' "${TMP_OUT}" || true
         fi
         ;;
     alex|vgg|squeeze)
         # 始终输出逐文件分值 (--verbose) 供统计; 非 verbose 时过滤显示
+        base_arg=()
+        [ "${BASE_BYTES}" = 1 ] && base_arg=(--base-bytes)
         if [ "${VERBOSE}" = 1 ]; then
-            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose | tee "${TMP_OUT}"
+            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose \
+                ${base_arg[@]+"${base_arg[@]}"} | tee "${TMP_OUT}"
         else
-            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose > "${TMP_OUT}"
+            python3 "${IQA_SRC_DIR}/lpips_torch.py" "${ORIG_DIR}" "${INPUT_DIR}" "${METHOD}" --verbose \
+                ${base_arg[@]+"${base_arg[@]}"} > "${TMP_OUT}"
             grep -v ' = ' "${TMP_OUT}" || true
         fi
         ;;
     diff)
+        if [ "${BASE_BYTES}" = 1 ]; then
+            echo "  注: -B 对 diff 忽略 (diff 的逐位比对自身已区分: 相同 = 回退未压缩)"
+        fi
         total=0
         same=0
         diff_count=0
@@ -311,6 +345,20 @@ case "${METHOD}" in
         echo "  汇总: ${total} 文件, ${same} 相同, ${diff_count} 不同, ${missing} 跳过"
         ;;
 esac
+
+# ---- -B: 从工具输出提取 base 张数 (恢复图与原图逐位一致, 执行后回填) ----
+if [ "${BASE_BYTES}" = 1 ]; then
+    case "${METHOD}" in
+        psnr|ssim|alex|vgg|squeeze)
+            BASE_N="$(LC_ALL=C sed -n 's/^  base 图 (与原图逐位一致, 记为 base): \([0-9]\{1,\}\) 张$/\1/p' "${TMP_OUT}" | head -1)"
+            BASE_N="${BASE_N:-0}"
+            BASE_SRC="恢复图与原图逐位一致 (-B): ${BASE_N} 张 (压缩端回退保留原 JPEG 字节)"
+            echo ""
+            echo "  base 图数:   ${BASE_N} (未真正压缩, 打分时跳过, 按无损计入含 base 口径)"
+            echo "               来源: ${BASE_SRC}"
+            ;;
+    esac
+fi
 
 # ---- 箱线图数据统计 ----
 # 失真区域按固定阈值划分 (非离群点算法):

@@ -108,7 +108,8 @@ static size_t  g_ns          = 0;
 /* 逐图明细 CSV (main 打开, 逐图追加) */
 static FILE *g_csvf = NULL;
 
-/* ---- 恢复时延样本 (-o 落盘模式登记, 口径见文件头 -r 说明) ---- */
+/* ---- 恢复时延样本 (-o 落盘模式登记, 仅 JPLS 被压缩图的实测值, 口径
+ *      见文件头 -r 说明; 回退文件不实测, 按 0ms 样本计入 [含 base]) ---- */
 static double *g_restore_ms  = NULL;   /* 逐图样本 (main 按 jls 总数分配) */
 static size_t  g_ns_r        = 0;      /* 已登记样本数 */
 static double  g_restore_sum = 0.0;    /* 样本总和 (ms, 供 throughput) */
@@ -439,12 +440,14 @@ static int process_one(const bench_ent_t *e)
 
     if (magic != JPEGLS_MAGIC) {
         /* ---- 回退文件: 内容为原 JPEG 字节 (压缩端未减小/灰度/解码失败),
-         *     恢复与原图逐位一致 → 按全零差量纳入分布 ---- */
-        double t_dec = g_restore_dir[0] ? bench_now_ms() : 0.0;  /* 段 1 止 */
+         *     恢复与原图逐位一致 → 按全零差量纳入分布。恢复即原文件本身,
+         *     不落盘透传 (纯拷贝无意义, 徒增实验时间; restore 目录只含
+         *     被压缩图, 供 iqa 以 总图片数-恢复图片数 区分 base); 恢复
+         *     时延不计实测, 按 0ms 样本计入 [含 base] 口径 (同
+         *     bench_restore_pxdedup 的 base: 保留原 JPEG, 时延实为 0) ---- */
         g_fallback++;
 
-        /* 原图解码 (计时外) + 全零差量记录; 原图缺失/解码失败只影响
-         * 比较, 不影响恢复落盘 (恢复语义独立于比较) */
+        /* 原图解码 (计时外) + 全零差量记录 */
         char orig_path[BENCH_PATH_MAX * 2];
         image_t *orig = NULL;
         if (resolve_orig_path(rel, orig_path, sizeof(orig_path)) != 0) {
@@ -462,20 +465,6 @@ static int process_one(const bench_ent_t *e)
             }
             free(orig_raw);
         }
-
-        /* -o 落盘: 回退文件内容即原 JPEG 字节, 原样透传为恢复 jpg
-         * (计时段 2 = 落盘) */
-        double t_wr = g_restore_dir[0] ? bench_now_ms() : 0.0;   /* 段 2 起 */
-        if (g_restore_dir[0]) {
-            char out_path[BENCH_PATH_MAX * 2];
-            if (restore_out_path(rel, out_path, sizeof(out_path)) != 0 ||
-                write_whole_file(out_path, data, size) != 0) {
-                g_write_fail++;
-                fprintf(stderr, "[bench] 恢复 jpg 落盘失败 (回退透传): %s\n", rel);
-            }
-        }
-        if (g_restore_dir[0])
-            add_restore_sample((t_dec - t0) + (bench_now_ms() - t_wr));
 
         if (orig) image_destroy(orig);
         free(data);
@@ -700,8 +689,9 @@ static int save_summary(const char *path, double wall_s)
     fprintf(f, "compare_ok=%zu\n", g_compare_ok);
     fprintf(f, "compare_fail=%zu\n", g_compare_fail);
     if (g_restore_dir[0]) {
-        fprintf(f, "# 恢复 jpg 落盘 (同一次解码重编码, 供 iqa; |Δ| 统计取\n");
-        fprintf(f, "# 重编码之前解码像素, 不受落盘影响)\n");
+        fprintf(f, "# 恢复 jpg 落盘 (同一次解码重编码, 供 iqa, 仅被压缩图;\n");
+        fprintf(f, "# |Δ| 统计取重编码之前解码像素, 不受落盘影响; 回退文件\n");
+        fprintf(f, "# 不落盘 —— 内容即原 JPEG 字节, 恢复 = 直接使用原文件)\n");
         fprintf(f, "restore_dir=%s\n", g_restore_dir);
         fprintf(f, "write_fail=%zu\n", g_write_fail);
     }
@@ -726,6 +716,40 @@ static int save_summary(const char *path, double wall_s)
     return (have_y && have_all) ? 0 : -1;
 }
 
+/* 恢复时延 summary: 含 base / 不含 base 两段 key=value (格式与
+ * bench_restore_pxdedup 一致)。首段 [含 base] 键名与旧版单口径一致,
+ * 尾段 [不含 base] 键名加 nonbase_ 前缀; total_* 与 throughput 为实测
+ * 汇总 (仅 JPLS 被压缩图), 两段相同, 只写一次。
+ * 键名中的 total_* 系列与 throughput_* 为实测汇总 (不含回退 0ms) */
+static int restore_summary_save(const char *path,
+                                const bench_box_t *b_with,     /* 可 NULL */
+                                const bench_box_t *b_without,  /* 可 NULL */
+                                int fail, size_t ok_imgs, double wall_s)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[bench] summary 打开失败: %s\n", path);
+        return -1;
+    }
+    fprintf(f, "# bench_abs_delta_jpegls 恢复时延统计 (单位: ms, 全部按所有样本计算)\n");
+    if (b_with) {
+        fprintf(f, "# [含 base] 时延分位含回退文件 (保留原 JPEG 字节, 恢复 = 直接\n");
+        fprintf(f, "# 使用原文件, 各计 0ms 样本, 张数见 fallback_count)\n");
+        bench_box_save_block(f, b_with, "", fail, wall_s);
+        fprintf(f, "fallback_count=%zu\n", g_fallback);
+    }
+    fprintf(f, "total_time_s=%.2f\n", wall_s);
+    fprintf(f, "total_images=%zu\n", ok_imgs);
+    fprintf(f, "throughput_imgs_per_s=%.3f\n",
+            wall_s > 0.0 ? (double)ok_imgs / wall_s : 0.0);
+    if (b_without) {
+        fprintf(f, "# [不含 base] 仅 JPLS 被压缩图的单图恢复时延 (键名加 nonbase_ 前缀)\n");
+        bench_box_save_block(f, b_without, "nonbase_", fail, wall_s);
+    }
+    fclose(f);
+    return 0;
+}
+
 static void print_pix_line(const char *tag, const abs_pix_stats_t *s)
 {
     printf("[bench] |Δ| (%s): 像素=%llu 均值=%.4f 最小=%.0f Q1=%.2f 中位=%.2f "
@@ -742,8 +766,9 @@ static void usage(void)
            "  逐 .jls 三平面 JPEG-LS 解码, 在重编码之前解码还原像素上统计与\n"
            "  原图的 |Δ| 分布 (像素级直方图 + 按图箱线图); 回退文件按全零差量\n"
            "  纳入分布; -o 指定时用同一次解码额外落盘恢复 jpg (重编码产物,\n"
-           "  与端到端恢复一致, 供 iqa) 并按 bench_restore_recompress 口径\n"
-           "  计时, -r 输出同格式恢复时延 summary\n");
+           "  与端到端恢复一致, 供 iqa; 仅被压缩图, 回退文件不落盘) 并按\n"
+           "  bench_restore_recompress 口径计时, -r 输出含 base / 不含 base\n"
+           "  两段恢复时延 summary (格式同 bench_restore_pxdedup)\n");
     exit(0);
 }
 
@@ -814,8 +839,8 @@ int main(int argc, char *argv[])
     printf("[bench] 口径: 三平面解码还原像素 (重编码之前) vs 原图 |Δ|;\n"
            "[bench]       回退文件 (保留原 JPEG 字节) 按全零差量纳入分布\n");
     if (g_restore_dir[0])
-        printf("[bench] 恢复 jpg 落盘: %s (同一次解码重编码, 供 iqa;\n"
-               "[bench]       |Δ| 统计不受落盘影响)\n", g_restore_dir);
+        printf("[bench] 恢复 jpg 落盘: %s (同一次解码重编码, 供 iqa, 仅被压缩图;\n"
+               "[bench]       回退文件不落盘, |Δ| 统计不受落盘影响)\n", g_restore_dir);
 
     if (warm > 0) {
         for (int w = 0; w < warm; w++) {
@@ -915,22 +940,47 @@ int main(int argc, char *argv[])
         bench_box_free(&b);
     }
 
-    /* ---- 恢复时延 (-o 落盘模式): 口径与 bench_restore_recompress 一致 ---- */
-    if (g_restore_ms && g_ns_r > 0) {
-        bench_box_t rbox;
-        if (bench_box_compute(g_restore_ms, g_ns_r, &rbox) == 0) {
-            bench_box_print(&rbox, (int)(g_restore_fail + g_write_fail),
-                            g_restore_sum / 1e3);
-            if (restore_sum) {
-                if (bench_box_save(restore_sum, &rbox,
-                                   (int)(g_restore_fail + g_write_fail),
-                                   g_ns_r, g_restore_sum / 1e3) == 0)
-                    printf("[bench] 恢复时延统计: %s\n", restore_sum);
-                else
-                    rc = 1;
-            }
-            bench_box_free(&rbox);
+    /* ---- 恢复时延 (-o 落盘模式): 含 base / 不含 base 两段口径 (格式与
+     * bench_restore_pxdedup 一致) —— [含 base] 样本 = JPLS 实测 + 回退
+     * 文件 0ms (保留原 JPEG 字节, 恢复 = 直接使用原文件, 时延实为 0);
+     * [不含 base] 仅 JPLS 实测。total_* 与 throughput 为实测汇总 (仅被
+     * 压缩图) ---- */
+    if (g_restore_ms) {
+        int fail = (int)(g_restore_fail + g_write_fail);
+        bench_box_t box_with, box_without;
+        int have_without = (g_ns_r > 0) &&
+                           bench_box_compute(g_restore_ms, g_ns_r, &box_without) == 0;
+        int have_with = 0;
+        double *with = NULL;
+        if (g_ns_r + g_fallback > 0)
+            with = malloc((g_ns_r + g_fallback) * sizeof(double));
+        if (with) {
+            if (g_ns_r > 0)
+                memcpy(with, g_restore_ms, g_ns_r * sizeof(double));
+            for (size_t i = 0; i < g_fallback; i++)
+                with[g_ns_r + i] = 0.0;
+            have_with = bench_box_compute(with, g_ns_r + g_fallback, &box_with) == 0;
         }
+        if (have_with)
+            bench_box_print_tag("含 base", &box_with, g_fallback, fail,
+                                g_restore_sum / 1e3);
+        if (have_without)
+            bench_box_print_tag("不含 base", &box_without, 0, fail,
+                                g_restore_sum / 1e3);
+        if (restore_sum && (have_with || have_without)) {
+            if (restore_summary_save(restore_sum,
+                                     have_with ? &box_with : NULL,
+                                     have_without ? &box_without : NULL,
+                                     fail, g_ns_r,
+                                     g_restore_sum / 1e3) == 0)
+                printf("[bench] 恢复时延统计: %s (含 base / 不含 base 两段)\n",
+                       restore_sum);
+            else
+                rc = 1;
+        }
+        if (have_with)    bench_box_free(&box_with);
+        if (have_without) bench_box_free(&box_without);
+        free(with);
     }
 
     if (sum) {

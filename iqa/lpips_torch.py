@@ -3,10 +3,12 @@
 LPIPS 测量脚本 (使用官方 lpips 包)
 
 用法:
-  python3 lpips_torch.py <dir_a> <dir_b> [alex|vgg|squeeze] [--verbose]
+  python3 lpips_torch.py <dir_a> <dir_b> [alex|vgg|squeeze] [--verbose] [--base-bytes]
 
 遍历 dir_b 下的 .jpg, 与 dir_a 下同名文件比较, 输出每文件和均值.
 默认只输出最终均值，--verbose 输出每个文件的详情。
+--base-bytes: dir_b 中与参考图逐位一致的文件记为 base (压缩端回退保留
+原 JPEG 字节、未真正压缩的图), 跳过推理仅计数, 均值只覆盖非 base 图.
 """
 import sys, os
 import lpips
@@ -24,14 +26,17 @@ transform = transforms.Compose([
 ])
 
 if len(sys.argv) < 3:
-    sys.exit(f'用法: {sys.argv[0]} <dir_a> <dir_b> [alex|vgg|squeeze] [--verbose]')
+    sys.exit(f'用法: {sys.argv[0]} <dir_a> <dir_b> [alex|vgg|squeeze] [--verbose] [--base-bytes]')
 
 a_dir, b_dir = sys.argv[1], sys.argv[2]
 model = 'alex'
 verbose = False
+base_bytes = False
 for a in sys.argv[3:]:
     if a == '--verbose':
         verbose = True
+    elif a == '--base-bytes':
+        base_bytes = True
     else:
         model = a
 
@@ -61,6 +66,24 @@ def resolve_orig(a_dir, rel):
     return None
 
 
+def bytes_equal(pa, pb):
+    """两文件逐字节比较 (先比大小, 相同再分块比较内容).
+
+    用于 --base-bytes: 恢复图与参考图逐位一致 => 压缩端回退保留原
+    JPEG 字节, 该图未真正压缩, 记为 base.
+    """
+    if os.path.getsize(pa) != os.path.getsize(pb):
+        return False
+    with open(pa, 'rb') as fa, open(pb, 'rb') as fb:
+        while True:
+            ca = fa.read(1 << 20)
+            cb = fb.read(1 << 20)
+            if ca != cb:
+                return False
+            if not ca:
+                return True
+
+
 # 递归遍历 dir_b, 参考图按相同子目录路径在 dir_a 下查找
 files = []
 for root, _dirs, fs in os.walk(b_dir):
@@ -71,6 +94,7 @@ for root, _dirs, fs in os.walk(b_dir):
 files.sort()
 
 scores = []
+base_cnt = 0
 LPIPS_BAD = 0.15   # 大于该值计为质量较差
 LPIPS_MID = 0.05   # (0.05, 0.15] 计为中等; ≤0.05 达标
 LPIPS_EPS = 1e-6        # 小于该值计为完全一致 (0)
@@ -80,6 +104,9 @@ for rel in files:
     bp = os.path.join(b_dir, rel)
     if ap is None:
         print(f'  [跳过] {rel} (原图缺失)', file=sys.stderr)
+        continue
+    if base_bytes and bytes_equal(bp, ap):
+        base_cnt += 1
         continue
     a = transform(Image.open(ap).convert('RGB')).unsqueeze(0)
     b = transform(Image.open(bp).convert('RGB')).unsqueeze(0)
@@ -94,7 +121,10 @@ if scores:
     good = len(scores) - bad - mid_cnt
     zero = sum(1 for d in scores if d <= LPIPS_EPS)
     nonzero = [d for d in scores if d > LPIPS_EPS]
-    print(f'\n  均值 ({len(scores)} 文件): {sum(scores)/len(scores):.4f}')
+    print('')
+    if base_bytes:
+        print(f'  base 图 (与原图逐位一致, 记为 base): {base_cnt} 张')
+    print(f'  均值 ({len(scores)}{" 非base" if base_bytes else ""} 文件): {sum(scores)/len(scores):.4f}')
     if nonzero:
         print(f'  均值 (排除 {zero} 张完全一致, {len(nonzero)} 文件): {sum(nonzero)/len(nonzero):.4f}')
     else:
