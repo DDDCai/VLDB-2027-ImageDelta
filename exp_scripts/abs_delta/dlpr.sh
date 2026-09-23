@@ -92,7 +92,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # 依次测试的质量等级 (数组): 0=DLPR_ll 无损, 1-5=DLPR_nll (tau=q)
 #   iqa 模式 (-q 给方法名) 逐档测试本数组; 统计模式 (-q 给数字) 的默认值
-QUALITIES=(5 4 3 2 1)
+QUALITIES=(4)
 FORCE_COMPRESS=0                      # 1 = 强制重跑压缩 (-f, 清空 <数据集>/compress)
 
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
