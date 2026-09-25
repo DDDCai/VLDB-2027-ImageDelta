@@ -209,6 +209,18 @@ QUALITY_PCT_LW = 1.5
 QUALITY_PCT_HALF_RATIO = 0.34        # 刻度线半宽 / 箱体宽度
 QUALITY_PCT_FONTSIZE = 0.73 * FONT_SIZE   # (11pt 基准下 = 8.0)
 QUALITY_PCT_LABEL_OFFSET_PTS = (3.0, 2.0)
+QUALITY_PCT_LABEL_SHOW = True         # 刻度线旁是否标注 P1/P10 文字 (False = 只画刻度线)
+
+# ---------------- 质量图附加层: 平均每像素绝对误差 (默认关; abs_delta 配套脚本注入) ----------------
+# 每方法一个点 (横坐标 = 箱体位置, 点样式 = 图例同款方法标记略小), 按 x 顺序虚线相连;
+# 画在独立右轴 (twinx) 上, 纵向刻度独立于质量轴; 图例自动改挂右轴, 仍压在附加层之上。
+QUALITY_ERR_OVERLAY = None            # None = 关闭; 配套脚本传 dict:
+                                      #   data       = {(method_key, dataset): 平均每像素|Δ|}
+                                      #   ylabel     = 右轴标签 (缺省 "Mean |Δ| per Pixel")
+                                      #   ylim       = (lo, hi); 缺省按 data 联合 [0, max] 自适应
+                                      #   line_props = 覆写虚线样式的键 (基于 QUALITY_ERR_LINE_PROPS)
+QUALITY_ERR_LINE_PROPS = dict(color="0.30", linewidth=1.2, linestyle="--", alpha=0.9)
+QUALITY_ERR_MARKER_SCALE = 0.75       # 附加层点大小 / 均值标记大小 (略小, 与箱体均值标记区分)
 
 # ---------------- 吞吐-时延箱线图 (每方法一个竖直箱线: 位置 = 吞吐, 分布 = 恢复时延分位) ----------------
 # 箱体中线/须/帽样式复用质量图配置 (BOX_MEDIAN_PROPS / BOX_WHISKER_PROPS / BOX_CAP_PROPS)
@@ -779,6 +791,42 @@ def _legend_fit_ylim(handles, cfg, xlim, ylim, rects, panel_size, margins,
     return _legend_push_ylim(lx0, ly0, rects, ylim)
 
 
+def _plot_quality_err_overlay(ax, items, ds: str):
+    """质量图附加层: 平均每像素绝对误差 (右轴; 数据 = QUALITY_ERR_OVERLAY 注入, 默认关)。
+
+    每方法一个点 (横坐标 = 箱体位置, 点样式 = 图例同款方法标记略小), 按 x 顺序虚线
+    相连; 画在独立右轴 (twinx) 上, 纵向刻度独立于质量轴。返回右轴 axes (图例改挂
+    其上, 保证压在附加层之上; 避让计算仍按主轴质量数据), 无可用数据时返回 None。
+    """
+    cfg = QUALITY_ERR_OVERLAY or {}
+    data = cfg.get("data") or {}
+    pts = []
+    for (c, x, *_rest) in items:
+        v = data.get((c.method.key, ds), np.nan)
+        if np.isfinite(v):
+            pts.append((x, v, c.method))
+    if not pts:
+        return None
+    ax2 = ax.twinx()
+    line_props = dict(QUALITY_ERR_LINE_PROPS)
+    line_props.update(cfg.get("line_props") or {})
+    color = line_props.get("color", "0.30")
+    pts = sorted(pts, key=lambda t: t[0])          # 虚线按横坐标顺序连接
+    ax2.plot([x for (x, _v, _m) in pts], [v for (_x, v, _m) in pts], zorder=5, **line_props)
+    for (x, v, m) in pts:
+        ax2.plot([x], [v], marker=m.marker, linestyle="none",
+                 markersize=SCATTER_MARKER_SIZE * QUALITY_ERR_MARKER_SCALE,
+                 markerfacecolor=m.color, markeredgecolor=EDGE_COLOR,
+                 markeredgewidth=SCATTER_MARKER_EDGE_LW, alpha=SCATTER_MARKER_ALPHA,
+                 zorder=7)
+    ax2.set_ylim(*(cfg.get("ylim")
+                   or _pad_limits([v for (_x, v, _m) in pts] + [0.0], 0.06, 0.14)))
+    ax2.set_ylabel(cfg.get("ylabel", "Mean |Δ| per Pixel"),
+                   fontsize=QUALITY_YLABEL_FONTSIZE, color=color)
+    ax2.tick_params(axis="y", labelsize=QUALITY_TICK_FONTSIZE, colors=color)
+    return ax2
+
+
 def plot_quality(metric: str, ds: str, cells: list[Cell], out_base: Path, show: bool):
     """质量箱线图: 横轴 = reduction 率 (或等距分类), 纵轴 = 恢复质量。"""
     items = []                                     # (Cell, x, stats, fliers, lossless)
@@ -836,12 +884,13 @@ def plot_quality(metric: str, ds: str, cells: list[Cell], out_base: Path, show: 
                     continue
                 ax.hlines(v, x - half, x + half, color=QUALITY_PCT_COLOR,
                           linewidth=QUALITY_PCT_LW, zorder=4)
-                dx, dy = QUALITY_PCT_LABEL_OFFSET_PTS
-                above = k in ("p10", "q1", "median", "mean", "q3", "p90", "p99")
-                ax.annotate(k.upper(), xy=(x + half, v), xytext=(dx, dy if above else -dy),
-                            textcoords="offset points", fontsize=QUALITY_PCT_FONTSIZE,
-                            color=QUALITY_PCT_COLOR, ha="left",
-                            va="bottom" if above else "top", zorder=5)
+                if QUALITY_PCT_LABEL_SHOW:
+                    dx, dy = QUALITY_PCT_LABEL_OFFSET_PTS
+                    above = k in ("p10", "q1", "median", "mean", "q3", "p90", "p99")
+                    ax.annotate(k.upper(), xy=(x + half, v), xytext=(dx, dy if above else -dy),
+                                textcoords="offset points", fontsize=QUALITY_PCT_FONTSIZE,
+                                color=QUALITY_PCT_COLOR, ha="left",
+                                va="bottom" if above else "top", zorder=5)
 
     # ---- 方法名标签 ----
     # 注意: 箱体顶端 (max) 只用于标签定位; y 范围须另算 (见下), 否则低质量方法的下半箱体会被切掉
@@ -909,11 +958,14 @@ def plot_quality(metric: str, ds: str, cells: list[Cell], out_base: Path, show: 
     ax.set_axisbelow(True)
     ax.tick_params(axis="y", labelsize=QUALITY_TICK_FONTSIZE)
     fig.subplots_adjust(**QUALITY_MARGINS)      # 先定版式, 图例避让要用到最终显示坐标
+    # ---- 附加层: 平均每像素绝对误差 (右轴; 数据由配套脚本注入, 默认关) ----
+    # 图例挂在右轴上, 保证压在附加层点之上 (避让计算仍按主轴质量数据)
+    ax_err = _plot_quality_err_overlay(ax, items, ds) if QUALITY_ERR_OVERLAY else None
     if QUALITY_LEGEND["show"] and QUALITY_LABEL_MODE != "xtick":
         # 统一图例: 手柄与均值标记同款 (方法 marker + 方法色 + 黑描边)
-        leg = ax.legend(handles=_method_legend_handles([(it[0].method, it[4]) for it in items]),
-                        loc=QUALITY_LEGEND["loc"],
-                        bbox_to_anchor=QUALITY_LEGEND.get("bbox"),
+        leg = (ax_err or ax).legend(handles=_method_legend_handles([(it[0].method, it[4]) for it in items]),
+                                    loc=QUALITY_LEGEND["loc"],
+                                    bbox_to_anchor=QUALITY_LEGEND.get("bbox"),
                         fontsize=QUALITY_LEGEND["fontsize"], frameon=QUALITY_LEGEND["frameon"],
                         ncol=QUALITY_LEGEND["ncol"],
                         columnspacing=QUALITY_LEGEND.get("columnspacing", 1.0),
@@ -1267,6 +1319,8 @@ def list_style():
         "LOSSLESS_ANNOT", "LOSSLESS_ANNOT_FONTSIZE", "LOSSLESS_ANNOT_OFFSET_PTS",
         "QUALITY_PCT_MARKS", "QUALITY_PCT_COLOR", "QUALITY_PCT_LW",
         "QUALITY_PCT_HALF_RATIO", "QUALITY_PCT_FONTSIZE", "QUALITY_PCT_LABEL_OFFSET_PTS",
+        "QUALITY_PCT_LABEL_SHOW",
+        "QUALITY_ERR_OVERLAY", "QUALITY_ERR_LINE_PROPS", "QUALITY_ERR_MARKER_SCALE",
         "SCATTER_PANEL_SIZE", "SCATTER_MARGINS", "SCATTER_XLOG", "SCATTER_YLOG",
         "SCATTER_BOX_WHISKER", "SCATTER_BOX_HALF_DECADE", "SCATTER_BOX_WIDTH_FRAC",
         "SCATTER_MARKER_SIZE", "SCATTER_MARKER_EDGE_LW", "SCATTER_MARKER_ALPHA",
