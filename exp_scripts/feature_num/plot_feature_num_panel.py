@@ -1,51 +1,66 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-plot_feature_num.py — feature_num (NUM_FEATURES) 实验折线图绘制
+plot_feature_num_panel.py — feature_num 实验折线图 (半栏 panels 版)
 
-实验变量: 每张图特征个数 NUM_FEATURES = 8 / 16 / 32 / 64 (编译期宏, 每轮全量重编)
-压缩模式: auto (由 feature_num.sh 的 COMPRESS_MODE 固定)
+与 plot_feature_num.py 的区别 (数据口径 / 读数逻辑完全一致, 只改版式):
+    老脚本每个指标各占一张 7.2x3.8 in 画布 (再加一张 1x3 组合图 = 14.7 in 宽),
+    排进论文要占很大篇幅; 本脚本把三个指标 (吞吐 / reduction / 召回率) 并排拼成
+    一张 1 行 x 3 列 的 panels 图, 只占论文半栏空间:
+        - 整图宽度 = HALF_COL_WIDTH (默认 3.5 in, IEEE 单栏宽; ACM 3.33 /
+          Elsevier 3.54 改这一行即可); 每列宽 = 整图宽 / 3, 子图高 = PANEL_HEIGHT;
+        - 三列共享 x 轴 (横轴 = 每张图特征数, sharex=True): 三列刻度完全对齐,
+          整图只在最下方居中共用一条 x 轴标签;
+        - 指标名 + 单位放子图标题 (半栏三列下每列只有 ~1.17 in 宽, 放不下旋转 y 轴
+          标签; 想要旋转标签可开 YLABEL_SHOW, 并把 PANEL_MARGINS 的 left 调大);
+        - 三个数据集只有一份图例: 默认画在整图最上方 (三列共用), 同时另出一张单独
+          的图例图 legend.<ext>, 便于论文排版时自己摆放 (LEGEND_FIG.enable 可关)。
+    图内默认不标数值 (VALUE_ANNOTATE=False, 半栏图里数字会顶满), 数值校验看脚本
+    打印的终端表格。
+
+横轴落位 (X_MODE):
+    "numeric"     特征数取数值本身落位 (默认, 与老脚本一致: 8→16 间距 8, 16→32 间距
+                  16, 32→64 间距 32): 曲线的陡缓如实反映特征数增长的边际收益, 不会
+                  因为把横轴拉成"等间距"而显得虚陡
+    "log2"        特征数取 log2 落位 (8/16/32/64 等间距, x 轴上"每翻一倍"等宽)
+    "categorical" 等间距序号 (完全不看数值; 想均匀展示 8/12/16/... 时用)
 
 数据来源 (与 feature_num.sh 的 EXP_DIR 布局一致):
     compress_results/f<特征数>/<数据集>/<时间戳>+compass+auto.txt   压缩实验报告
     (同一目录下可能同时存在 pixel 等其它模式的历史报告, 按文件名末段模式标签过滤;
      同模式存在多份时取文件名时间戳最新的一份)
 
-出图 (默认输出到脚本同级 plot/, 横轴 = 每张图特征个数, 每条折线 = 一个数据集):
-    1) line_throughput    折线图: 压缩吞吐 (MB/s, 越高越好)
-    2) line_reduction     折线图: reduction率 = 100 - 压缩率 (越高越好)
-    3) line_recall        折线图: 召回率 = 非Base图片数 / 数据集派生图真值
-    4) line_metrics_all   1x3 组合图 (三个指标并排; COMBINED_ENABLE 控制开关)
-    5) legend             单独一张图例图 (每条折线一项, 顺序 = DATASET_ORDER, 见 LEGEND_FIG)
-    每个图按 SAVE_FORMATS 输出多种格式 (默认 png + pdf, --formats 可覆盖); 图上不画
-    数值标注 (VALUE_ANNOTATE) 与图标题 (TITLE_ENABLE, 默认关闭); 图例统一放在 legend 图里,
-    主图内不再画 (LEGEND/COMBINED_LEGEND 的 show 置 True 可恢复画在图内)。
+出图 (默认输出到脚本同级 fea_num/, 格式 = FIG_EXTS / --format, 默认 png + pdf):
+    1) line_metrics_panel.<ext>   1 行 x 3 列 panels 图 (左→右 = 召回率 / reduction /
+       吞吐; 三列共享 x 轴, 列序 = METRICS 列表顺序), 论文半栏直接摆
+    2) legend.<ext>               单独的图例图 (每条折线一项, 顺序 = DATASET_ORDER)
 
-指标口径:
+指标口径 (与 plot_feature_num.py 一致):
     压缩吞吐    = 报告"总吞吐" (MB/s)
     reduction率 = 100 - 压缩率 (默认"整体压缩率"含 base 图; --nonbase 改用"非Base压缩率")
     召回率      = 报告"非Base图片数" / 数据集派生图真值 (分母解析规则见下)
 
-召回率真值 (分母) 解析顺序 (与 plot_compress_mode.py 保持一致):
+召回率真值 (分母) 解析顺序:
     1) --recall-denom <数据集>=<数量> 显式指定 (最高优先级)
-    2) <数据集目录>/edit/ 递归图片数              (mix 布局: 顶层原图 + edit/ 派生图)
-    3) 数据集专属折算规则 RECALL_DENOM_GROUP_RULES
-       (imagepulsev2: Crop/3 + AddRemove/2 + Change/2 + HumanFace/2)
-    4) 派生图命名规则统计                          (seed-data-edit 布局:
-         *[-_]edit<数字>.jpg                      multi_turn_editing 编辑图
-         *_1.jpg (且存在同名 *_0.jpg)              real_editing 原图/编辑图对)
-    5) 以上均无 -> 该数据集召回率置 N/A 并按需提示
+    2) <数据集目录>/edit/ 递归图片数            (mix 布局: 顶层原图 + edit/ 派生图)
+    3) 数据集专属折算规则 RECALL_DENOM_GROUP_RULES (真值 = Σ 图片数/每样本图数;
+       imagepulsev2: Crop/3 + AddRemove/2 + Change/2 + HumanFace/2)
+    4) 派生图命名规则统计                        (seed-data-edit 布局:
+         *[-_]edit<数字>.jpg                        multi_turn_editing 编辑图
+         *_1.jpg (且存在同名 *_0.jpg)               real_editing 原图/编辑图对)
+    5) 以上均无 -> 该数据集召回率置 N/A 并按需提示 (可用 --recall-denom 补充)
 
 样式: 所有可调外观参数集中在下方"样式配置区", 改完直接重跑即可; --list-style 打印生效值。
 
 用法:
-    python3 plot_feature_num.py                      # 全部默认路径
-    python3 plot_feature_num.py --nonbase            # reduction 改用非Base压缩率
-    python3 plot_feature_num.py --features 8,16,32,64
-    python3 plot_feature_num.py --datasets mix,seed-data-edit
-    python3 plot_feature_num.py --results <根目录> --out <图目录> --dpi 300 [--show]
-    python3 plot_feature_num.py --formats pdf             # 只出 pdf
-    python3 plot_feature_num.py --formats png,pdf,svg     # 同时出多种格式
+    python3 plot_feature_num_panel.py                    # 全部默认路径 (结果=脚本同级, 图=fea_num/)
+    python3 plot_feature_num_panel.py --features all      # 画结果里出现过的全部特征数
+    python3 plot_feature_num_panel.py --features 8,16,32,64
+    python3 plot_feature_num_panel.py --datasets mix,seed-data-edit
+    python3 plot_feature_num_panel.py --nonbase           # reduction 改用非Base压缩率
+    python3 plot_feature_num_panel.py --results <根目录> --out <图目录> --dpi 600 [--show]
+    python3 plot_feature_num_panel.py --format pdf        # 只出 pdf
+    python3 plot_feature_num_panel.py --format png,pdf,svg
 """
 
 from __future__ import annotations
@@ -59,18 +74,25 @@ import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 
 # ============================================================================
 # 一、样式配置区 (调试外观只改这里; --list-style 可打印全部生效值)
 # ============================================================================
 
 # ---------------- 全局 (字体 / 画布 / 保存) ----------------
+# 半栏排版: 整图宽度固定为该值 (inch), 高度 = PANEL_HEIGHT x 指标数。
+# 常用单栏宽: IEEE 3.5 / ACM 3.33 / Elsevier 3.54。
+HALF_COL_WIDTH = 3.5
+FIG_WIDTH = HALF_COL_WIDTH            # 整图宽度 (改这一行即整体换栏宽)
 FONT_FAMILY = ["DejaVu Sans"]         # 字体族, 如 ["Times New Roman", "SimSun"]
-FONT_SIZE = 18.0                      # 基准字号 (字号总开关: 下方所有 *_FONTSIZE 都按它的比例派生)
-# 下方字号 = 系数 x FONT_SIZE (括号内为 11pt 基准下的标定原值); 整套缩放只改 FONT_SIZE,
-# 只想单独调某一类文字时改对应那一行的系数即可。
-FIG_DPI = 200                         # 出图 dpi (--dpi 可覆盖)
-SAVE_FORMATS = ["png", "pdf"]         # 输出格式列表 (每张图各出一次; --formats 可覆盖)
+FONT_SIZE = 8.0                       # 基准字号 (字号总开关: 下方所有 *_FONTSIZE 都按它的比例派生)
+# 下方字号 = 系数 x FONT_SIZE; 整套缩放只改 FONT_SIZE, 只想单独调某一类文字时改对应系数。
+# 半栏图宽度只有 3.5 in, 基准字号须比整栏图小得多, 否则字会顶满整幅图。
+FIG_DPI = 600                         # 出图 dpi (位图; --dpi 可覆盖; 矢量格式不受其影响)
+# 输出格式列表: 每项各存一份同名文件 ("png"/"pdf"/"svg" 等; CLI --format 覆写)。
+FIG_EXTS = ["png", "pdf"]
+PDF_FONT_TYPE = 42                    # pdf/ps 字体嵌入类型 (42 = TrueType 内嵌, 投稿常见要求)
 SAVE_TRANSPARENT = False              # 保存背景透明
 SAVE_PAD_INCHES = 0.02                # 保存时四周留白 (inch)
 SHOW_AFTER_SAVE = False               # 保存后是否弹窗显示 (等同 --show)
@@ -86,7 +108,7 @@ DATASET_COLORS = {                    # 折线颜色
 DATASET_MARKERS = {                   # 数据点图案
     "mix": "o",                       # 圆
     "seed-data-edit": "s",            # 方
-    "imagepulsev2": "^",              # 三角
+    "imagepulsev2": "D",              # 菱形
 }
 DATASET_LINESTYLES = {                # 线型
     "mix": "-",
@@ -106,22 +128,22 @@ DATASET_STYLE_OVERRIDES: dict[str, dict] = {
     # "mix": {"color": "#333333", "marker": "*"},
 }
 
-# ---------------- 折线 / 数据点 ----------------
-LINE_WIDTH = 2.0                      # 线宽
+# ---------------- 折线 / 数据点 (半栏图: 线细, 点要看得见) ----------------
+LINE_WIDTH = 1.2                      # 线宽
 LINE_ALPHA = 1.0                      # 线透明度
 LINE_ZORDER = 2
-MARKER_SIZE = 7.0                     # 点大小
+MARKER_SIZE = 4.6                     # 点大小 (半栏图里太小会看不出点在哪儿, 故比线粗一截)
 MARKER_EDGE_COLOR = "white"           # 点描边色
-MARKER_EDGE_WIDTH = 0.8               # 点描边线宽
+MARKER_EDGE_WIDTH = 0.7               # 点描边线宽
 MARKER_FILLED = True                  # 点是否填充 (False = 空心, 用 MARKER_FACE_COLOR)
 MARKER_FACE_COLOR = "white"           # 空心点的填充色
 CLIP_ON = True                        # 数据点超出坐标范围时是否裁切
 
-# ---------------- 数值标注 (数据点旁的数字) ----------------
+# ---------------- 数值标注 (数据点旁的数字; 半栏图默认关闭) ----------------
 VALUE_ANNOTATE = False                # 是否标注数值 (默认关闭: 点旁不显示数字)
-VALUE_FONTSIZE = 0.82 * FONT_SIZE     # 数据点数值标注 (11pt 基准下 = 9.0)
-VALUE_OFFSET_PTS = (0.0, 9.0)         # 相对数据点的偏移 (points, x 右为正 y 上为正)
-VALUE_OFFSET_PTS_BY_DS: dict[str, tuple] = {}   # 逐数据集微调, 如 {"mix": (0, -14)}
+VALUE_FONTSIZE = 0.75 * FONT_SIZE     # 数据点数值标注
+VALUE_OFFSET_PTS = (0.0, 4.0)         # 相对数据点的偏移 (points, x 右为正 y 上为正)
+VALUE_OFFSET_PTS_BY_DS: dict[str, tuple] = {}   # 逐数据集微调, 如 {"mix": (0, -7)}
 VALUE_ROTATION = 0                    # 数值旋转角度
 VALUE_HA = "center"                   # 水平对齐 (left / center / right)
 VALUE_VA = "bottom"                   # 垂直对齐 (top / center / bottom)
@@ -131,87 +153,88 @@ VALUE_BBOX = None                     # 数值背景框, 如 dict(facecolor="whi
                                       #                        edgecolor="none", pad=0.6)
 VALUE_ZORDER = 3
 
-# ---------------- 坐标轴 / 标题 / 网格 ----------------
-X_CATEGORICAL = False                 # False = 横坐标按特征数数值比例落位 (8→16 间距 8,
-                                      #   16→32 间距 16, 32→64 间距 32); True = 等间距
-XLABEL = "Features per Image (NUM_FEATURES)"
-XLABEL_FONTSIZE = 1.09 * FONT_SIZE    # 轴标签 (11pt 基准下 = 12.0)
-XLABEL_PAD = 6.0
-YLABEL_FONTSIZE = 1.09 * FONT_SIZE    # (12.0)
-YLABEL_PAD = 6.0
-TITLE_ENABLE = False                  # 是否绘制图标题 (默认关闭)
-TITLE_FONTSIZE = 1.14 * FONT_SIZE     # 图标题 (12.5)
-TITLE_PAD = 8.0
-TICK_FONTSIZE = 0.95 * FONT_SIZE      # 刻度数字 (10.5)
-X_TICK_ROTATION = 0                   # x 轴刻度旋转角度
+# ---------------- 横轴 (特征数) 落位 / 坐标轴 / 网格 ----------------
+X_MODE = "numeric"                    # 特征数落位方式: numeric (默认, 按数值比例) / log2 / categorical
+XLABEL = "Features per Image"
+XLABEL_FONTSIZE = 0.90 * FONT_SIZE
+XLABEL_PAD = 3.0
+YLABEL_FONTSIZE = 0.90 * FONT_SIZE
+YLABEL_PAD = 3.0
+TICK_FONTSIZE = 0.85 * FONT_SIZE      # 刻度数字
+X_MAXTICKS = 4                        # 每列最多画几个 x 刻度名 (特征数多于它时自动抽稀, 见 tick_indices)
+X_TICK_ROTATION = 0                   # x 轴刻度旋转角度 (特征数名很短, 平放即可)
 Y_TICK_ROTATION = 0
 TICK_DIRECTION = "out"                # 刻度朝向 (out / in / inout)
-TICK_LENGTH = 3.5
+TICK_LENGTH = 2.0
 TICK_WIDTH = 0.8
 TICK_COLOR = "black"
 SPINE_LINEWIDTH = 0.8                 # 坐标轴边框线宽
 SPINE_COLOR = "black"
 SPINE_TOP_RIGHT = True                # 是否保留上/右边框
-GRID_PROPS = dict(which="major", axis="both", linestyle="--", linewidth=0.7, alpha=0.45)
+GRID_PROPS = dict(which="major", axis="both", linestyle="--", linewidth=0.5, alpha=0.8)
 AXES_BELOW = True                     # 网格置于数据线之下
-X_MARGIN = 0.06                       # 首末数据点距左右边界的留白 (占 x 轴跨度比例)
+X_MARGIN = 0.05                       # 首末数据点距左右边界的留白 (占 x 轴跨度比例)
 Y_PAD_LO = 0.08                       # y 下限 = 最小值 - 该比例 x 数据跨度
 Y_PAD_HI = 0.12                       # y 上限 = 最大值 + 该比例 x 数据跨度
 Y_MIN_ZERO = False                    # y 下限是否强制取 0 (True 时忽略 Y_PAD_LO)
-# 各指标 y 轴硬指定范围 (None = 自动), 如 {"recall": (40, 100)}
-Y_LIMITS: dict[str, tuple | None] = {
-    "throughput": None,
+# 各指标 y 轴范围 (None = 按数据自动; 元组可以只写一端, 如 (0, None) = 下限锁 0、
+# 上限仍按数据自动留白)。throughput 默认锁 0 起点: 它在各数据集上的相对变化很小
+# (f8→f64 只有约 -1% ~ -13%), 锁 0 才不会把这点小波动画成大起大落; 想放大差异,
+# 把它改回 None 即可 (上限也能单独钉, 如 (0, 60))。
+Y_LIMITS: dict[str, tuple[float | None, float | None] | None] = {
+    "throughput": (0, 65),
     "reduction": None,
     "recall": None,
 }
 
-# ---------------- 图例 ----------------
-# 主图内图例: 默认关闭 (图例已改为单独出一张图, 见 LEGEND_FIG); 置 show=True 恢复画在图内
-LEGEND = dict(show=False, loc="best", ncol=3,
-              fontsize=0.86 * FONT_SIZE, frameon=False,
-              bbox=None,                  # 如 (0.5, 1.02) 配合 loc="lower center"
-              handlelength=2.0, handletextpad=0.6, columnspacing=1.2,
+# ---------------- panels 画布 (1 行 x 3 列, 三列并排共享 x 轴) ----------------
+PANEL_HEIGHT = 2.0                    # 子图高度 (inch); 整图高 = 该值 (+ 顶部图例)
+PANEL_MARGINS = dict(left=0.066, right=0.988, top=0.855, bottom=0.19, wspace=0.32)
+# 半栏三列: 每列绘图区只有 ~0.9 in 宽, left 要放下最左那列的 y 刻度名 ("25"/"50"),
+# wspace 只要放得下相邻列的 y 刻度名 (3 位数 "100" 只在最右列, 靠 right 一侧无需留);
+# bottom 放 x 刻度名 + 整图共用的 x 轴标签, top 放子图标题 (图例在画布外, 见 LEGEND)。
+PANEL_NAME = "line_metrics_panel"     # panels 图文件名主干 (后缀由 FIG_EXTS 决定)
+TITLE_SHOW = True                     # 子图标题 = 指标名 + 单位 (三列下没有旋转 y 轴标签的位置)
+TITLE_FONTSIZE = 0.90 * FONT_SIZE
+TITLE_PAD = 3.0
+YLABEL_SHOW = False                   # 是否另画旋转 y 轴标签 (开了要把 PANEL_MARGINS.left 调到 ~0.11)
+Y_MAXTICKS = 5                        # 每列 y 轴最多几个刻度 (列窄, 刻度名容易互相顶)
+Y_TICK_EDGE_TRIM = 0.02               # 距上下边框小于该比例 (占 y 跨度) 的 y 刻度丢掉; 0 = 不丢
+XLABEL_Y = 0.035                      # 整图 x 轴标签位置 (figure 坐标, 由 fig.supxlabel 画)
+
+# ---------------- 图例 (整图共用一份, 默认画在整图最上方) ----------------
+# 三个数据集共用一份图例: 画在整图顶部 (figure 坐标, y > 1 = 画布外, 保存时由
+# bbox_inches="tight" 收进画布), 不占任何子图的绘图区; 半栏宽度下 3 项横排刚好
+# 放得下; 不想画在图上就设 show=False, 排版时改用单独的图例图 (见 LEGEND_FIG)。
+LEGEND = dict(show=True, loc="lower center", bbox=(0.5, 0.9), ncol=3,
+              fontsize=0.85 * FONT_SIZE, frameon=False,
+              columnspacing=1.0, handlelength=1.6, handletextpad=0.4,
               labelspacing=0.4, title=None)
 
 # ---------------- 单独图例图 (图例从主图移出, 单独出一张) ----------------
 # out/legend.<ext>: 每条折线一项 (顺序 = DATASET_ORDER), 便于论文排版时单独摆放
 # (可缩放/换行数); enable=False 则不生成。
 LEGEND_FIG = dict(enable=True, name="legend", loc="center", ncol=3,
-                  fontsize=1.00 * FONT_SIZE, frameon=False, columnspacing=1.2,
-                  handletextpad=0.6, handlelength=2.0, labelspacing=0.4,
-                  title=None, figsize=(6.4, 0.8))
+                  fontsize=1.00 * FONT_SIZE, frameon=False, columnspacing=1.4,
+                  handlelength=1.8, handletextpad=0.4, labelspacing=0.5,
+                  title=None, figsize=(HALF_COL_WIDTH, 0.42))
 
-# ---------------- 单指标画布 (每张折线图一张画布) ----------------
-PANEL_SIZE = (7.2, 3.8)               # 画布尺寸 (宽, 高) inch
-PANEL_MARGINS = dict(left=0.105, right=0.975, top=0.90, bottom=0.145)
-
-# ---------------- 组合图 (1xN 指标并排) ----------------
-COMBINED_ENABLE = True                # 是否额外输出 1x3 组合图
-COMBINED_NAME = "line_metrics_all"    # 组合图文件名主干 (后缀由 SAVE_FORMATS 决定)
-COMBINED_PANEL_SIZE = (4.9, 4.3)      # 单个子图尺寸; 总宽 = 宽 x 指标数
-COMBINED_MARGINS = dict(left=0.055, right=0.995, top=0.88, bottom=0.185, wspace=0.24)
-COMBINED_SUPTITLE = ""                # 组合图总标题 (留空不出)
-COMBINED_SUPTITLE_FONTSIZE = 1.18 * FONT_SIZE   # 组合图总标题 (11pt 基准下 = 13.0)
-COMBINED_LEGEND = dict(show=False, loc="lower center", bbox=(0.5, 0.005), ncol=3,
-                       fontsize=0.86 * FONT_SIZE, frameon=False,
-                       columnspacing=1.0,
-                       handlelength=1.8, title=None)
-
-# ---------------- 三个指标 (键, 出图名, 标题, y 轴标签, 数值格式, 数值单位) ----------------
-# out = 出图文件名主干 (不含后缀, 后缀由 SAVE_FORMATS 决定)
-# 标题中 {ratio} 会被替换为 reduction 的口径说明 (overall ratio / non-base ratio);
-# TITLE_ENABLE=False 时标题不绘制
+# ---------------- 三个指标 (键, 出图名, 子图标题, y 轴标签, 数值格式, 数值单位) ----------------
+# 顺序 = panels 图从左到右的列序; 标题里的 {ratio} 会被替换为 reduction 的口径说明
+# (overall ratio / non-base ratio); 用不用长标题由 RATIO_IN_TITLE 决定 (半栏三列下
+# 每列标题只有 ~0.9 in 宽, 默认只用短标题, 口径写进图注 / 正文里说明)。
 METRICS = [
-    dict(key="throughput", out="line_throughput",
-         title="Compression Throughput vs Feature Num",
-         ylabel="Throughput (MB/s)", fmt="{:.1f}", unit=""),
-    dict(key="reduction", out="line_reduction",
-         title="Reduction vs Feature Num (1 - {ratio})",
-         ylabel="Reduction (%)", fmt="{:.2f}", unit="%"),
     dict(key="recall", out="line_recall",
-         title="Recall vs Feature Num",
+         title="Recall (%)", title_ratio="Recall (%)",
          ylabel="Recall (%)", fmt="{:.2f}", unit="%"),
+    dict(key="reduction", out="line_reduction",
+         title="Reduction (%)", title_ratio="Reduction (%)\n= 1 - {ratio}",
+         ylabel="Reduction (%)", fmt="{:.2f}", unit="%"),
+    dict(key="throughput", out="line_throughput",
+         title="Throughput (MB/s)", title_ratio="Throughput (MB/s)",
+         ylabel="Throughput (MB/s)", fmt="{:.1f}", unit=""),
 ]
+RATIO_IN_TITLE = False                # True = reduction 子图标题写出口径 (= 1 - overall ratio)
 
 # ============================================================================
 # 二、实验数据配置 (结果布局 / 顺序 / 数据集路径 / 召回率真值规则)
@@ -220,7 +243,7 @@ METRICS = [
 COMPRESS_ROOT = "compress_results"    # 报告根目录 (位于 --results 下)
 MODE_TAG = "auto"                     # 只取该压缩模式报告 (文件名末段标签)
 METHOD_TAG = "compass"                # 只取该方法的报告 (文件名中段标签; "" = 不过滤)
-FEATURE_NUMS = [8, 16, 32, 64]        # 横轴特征数 (只画这些; --features 可覆盖)
+FEATURE_NUMS = [8, 16, 32, 64]        # 横轴特征数 (只画这些; --features 可覆盖, all = 全部)
 
 DATASET_PATHS = {                     # 数据集名 -> 目录 (召回率真值统计用)
     "tb": "~/data/imdedup_plus/tb",
@@ -290,18 +313,24 @@ def find_report(fdir: Path, ds: str):
 # 四、结果发现与读取
 # ============================================================================
 
-def discover_features(results_dir: Path, wanted: list[int]) -> list[int]:
-    """扫描结果根目录下的 f<特征数> 目录, 返回与 wanted 有交集且按 wanted 排序的列表。"""
-    present = set()
-    for d in sorted(results_dir.iterdir()):
-        if d.is_dir() and (m := RE_FDIR.match(d.name)):
-            present.add(int(m.group(1)))
+def scan_features(results_dir: Path) -> list[int]:
+    """扫描结果根目录下的 f<特征数> 目录, 返回全部特征数 (升序)。"""
+    present = sorted(int(m.group(1)) for d in results_dir.iterdir()
+                     if d.is_dir() and (m := RE_FDIR.match(d.name)))
     if not present:
         sys.exit(f"错误: 结果根目录下无 f<特征数> 目录: {results_dir}")
+    return present
+
+
+def discover_features(results_dir: Path, wanted: list[int] | None) -> list[int]:
+    """返回本次要画的特征数 (wanted=None 表示全部); 与结果目录取交集后按 wanted 排序。"""
+    present = set(scan_features(results_dir))
+    if wanted is None:
+        return sorted(present)
     nums = [n for n in wanted if n in present]
     extra = sorted(present - set(nums))
     if extra:
-        print(f"[提示] 结果中存在但未绘制的特征数: {extra} (可用 --features 指定)")
+        print(f"[提示] 结果中存在但未绘制的特征数: {extra} (可用 --features 指定, all = 全部)")
     if not nums:
         sys.exit(f"错误: 结果目录中不存在特征数 {wanted} 的数据: {results_dir}")
     return nums
@@ -344,7 +373,11 @@ def count_derived_images(root: Path, exts=IMAGE_EXTS) -> int:
 
 
 def count_group_derived(root: Path, groups: dict[str, int], exts=IMAGE_EXTS):
-    """按数据集专属折算规则统计派生图真值, 返回 (数量, 说明)。"""
+    """按数据集专属折算规则统计派生图真值, 返回 (数量, 说明)。
+
+    真值 = Σ (子目录图片数 / 该子目录每样本图片数); 图片数不能整除时告警并取整,
+    规则里列出的子目录缺失时告警并跳过。
+    """
     total, parts, missing = 0, [], []
     for sub, div in groups.items():
         d = root / sub
@@ -444,6 +477,8 @@ def apply_rc():
     matplotlib.rcParams["axes.unicode_minus"] = AXES_UNICODE_MINUS
     matplotlib.rcParams["figure.dpi"] = FIG_DPI
     matplotlib.rcParams["savefig.dpi"] = FIG_DPI
+    matplotlib.rcParams["pdf.fonttype"] = PDF_FONT_TYPE   # pdf 字体嵌入 (TrueType, 投稿常要求)
+    matplotlib.rcParams["ps.fonttype"] = PDF_FONT_TYPE
 
 
 def ds_label(ds: str) -> str:
@@ -459,11 +494,34 @@ def ds_style(ds: str) -> dict:
     return style
 
 
-def x_positions(nums: list[int], categorical: bool | None = None) -> np.ndarray:
-    """横轴坐标: 类别模式 = 等间距序号; 数值模式 = 特征数本身 (间距按数值比例)。"""
-    if X_CATEGORICAL if categorical is None else categorical:
+def x_positions(nums: list[int]) -> np.ndarray:
+    """横轴坐标: 见 X_MODE (log2 / categorical / numeric)。"""
+    vals = np.asarray(nums, dtype=float)
+    if X_MODE == "categorical":
         return np.arange(len(nums), dtype=float)
-    return np.asarray(nums, dtype=float)
+    if X_MODE == "log2":
+        return np.log2(vals)
+    if X_MODE == "numeric":
+        return vals
+    sys.exit(f"错误: X_MODE 只能是 log2 / categorical / numeric, 实际为 {X_MODE}")
+
+
+def tick_indices(nums: list[int]) -> list[int]:
+    """选择要画 x 刻度名的下标 (特征数多到一列放不下时抽稀, 免得刻度名互相压字)。
+
+    优先保留 2 的幂 (8/16/32/64 恰好是实验常用档位); 保留数量仍超 X_MAXTICKS 时
+    退回等距下采样 (始终保住首末两个)。返回的下标按原顺序排列。
+    """
+    n = len(nums)
+    if n <= X_MAXTICKS:
+        return list(range(n))
+    keep = [i for i, v in enumerate(nums) if v > 0 and (v & (v - 1)) == 0]
+    if len(keep) < 2 or len(keep) > X_MAXTICKS:
+        step = int(np.ceil((n - 1) / (X_MAXTICKS - 1)))
+        keep = list(range(0, n, step))
+        if keep[-1] != n - 1:
+            keep.append(n - 1)
+    return keep
 
 
 def metric_spec(key: str) -> dict:
@@ -473,10 +531,15 @@ def metric_spec(key: str) -> dict:
     sys.exit(f"错误: METRICS 中未定义指标 {key}")
 
 
-def draw_series(ax, key: str, nums, datasets, mats, spec, annotate=None):
-    """在 ax 上画某指标的全部折线 (每条 = 一个数据集) 并标注数值。"""
+def metric_title(spec: dict, ratio_label: str) -> str:
+    """子图标题: RATIO_IN_TITLE=True 时 reduction 的标题里带上口径说明。"""
+    tmpl = spec["title_ratio"] if RATIO_IN_TITLE else spec["title"]
+    return tmpl.format(ratio=ratio_label) if "{ratio}" in tmpl else tmpl
+
+
+def draw_series(ax, key: str, nums, datasets, mats, spec):
+    """在 ax 上画某指标的全部折线 (每条 = 一个数据集)。"""
     x = x_positions(nums)
-    show_ann = VALUE_ANNOTATE if annotate is None else annotate
     drawn = False
     for j, ds in enumerate(datasets):
         y = mats[key][j]
@@ -491,7 +554,7 @@ def draw_series(ax, key: str, nums, datasets, mats, spec, annotate=None):
                 alpha=LINE_ALPHA, label=ds_label(ds), clip_on=CLIP_ON,
                 zorder=LINE_ZORDER, **st)
         drawn = True
-        if not show_ann:
+        if not VALUE_ANNOTATE:
             continue
         dx, dy = VALUE_OFFSET_PTS_BY_DS.get(ds, VALUE_OFFSET_PTS)
         for xv, yv in zip(x[mask], y[mask]):
@@ -504,36 +567,52 @@ def draw_series(ax, key: str, nums, datasets, mats, spec, annotate=None):
     return drawn
 
 
-def setup_axis(ax, key: str, nums, datasets, mats, spec, xlabel: str | None,
-               title: str | None, legend: dict, ratio_label: str = ""):
-    """设置坐标轴刻度/标签/标题/网格/图例 (单图与组合图共用)。"""
+def setup_axis(ax, spec: dict, nums, mats, *, ratio_label: str):
+    """设置单列坐标轴 (刻度 / 标题 / 网格); x 轴由三列的 subplots 共享。"""
+    key = spec["key"]
     x = x_positions(nums)
     span = float(x.max() - x.min()) if len(x) > 1 else 1.0
     ax.set_xlim(x.min() - X_MARGIN * span, x.max() + X_MARGIN * span)
-    ax.set_xticks(x)
-    ax.set_xticklabels([str(n) for n in nums], fontsize=TICK_FONTSIZE,
+    idx = tick_indices(nums)           # 特征数多时抽稀, 只画得下 X_MAXTICKS 个刻度名
+    ax.set_xticks([x[i] for i in idx])
+    ax.set_xticklabels([str(nums[i]) for i in idx], fontsize=TICK_FONTSIZE,
                        rotation=X_TICK_ROTATION)
 
-    # y 范围: 优先硬指定, 否则由数据 min/max 加留白
+    # y 范围: 自动 = 数据 min/max 加留白; Y_LIMITS 给了值就以它为准, 且允许只钉一端
+    # ((0, None) = 下限锁 0, 上限仍按数据自动; Y_MIN_ZERO 是"全部指标都锁 0"的总开关)
     ylim = Y_LIMITS.get(key)
+    auto = None
+    vals = mats[key][np.isfinite(mats[key])]
+    if vals.size:
+        lo, hi = float(vals.min()), float(vals.max())
+        span_y = (hi - lo) if hi > lo else max(abs(hi), 1.0)
+        y0 = 0.0 if Y_MIN_ZERO else lo - Y_PAD_LO * span_y
+        auto = (y0, hi + Y_PAD_HI * span_y)
     if ylim is None:
-        vals = mats[key][np.isfinite(mats[key])]
-        if vals.size:
-            lo, hi = float(vals.min()), float(vals.max())
-            span_y = (hi - lo) if hi > lo else max(abs(hi), 1.0)
-            y0 = 0.0 if Y_MIN_ZERO else lo - Y_PAD_LO * span_y
-            ylim = (y0, hi + Y_PAD_HI * span_y)
+        ylim = auto
+    elif auto is not None:                     # 只钉了单端时, 另一端仍用自动值
+        ylim = (auto[0] if ylim[0] is None else ylim[0],
+                auto[1] if ylim[1] is None else ylim[1])
     if ylim is not None:
         ax.set_ylim(*ylim)
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=Y_MAXTICKS))   # 列窄: 少画几个 y 刻度
+    if Y_TICK_EDGE_TRIM > 0:           # 贴着上下边框的刻度名会与边框/标题挤在一起, 丢掉
+        ylo, yhi = ax.get_ylim()
+        pad = Y_TICK_EDGE_TRIM * (yhi - ylo)
+        # 0 例外: 锁 0 起点的轴 (throughput) 必须看得见 "0", 否则会被误读成从 15 起
+        keep = [t for t in ax.get_yticks()
+                if abs(t) < 1e-12 or ylo + pad < t < yhi - pad]
+        if keep:
+            ax.set_yticks(keep)
 
-    ax.set_xlabel(xlabel if xlabel is not None else XLABEL,
-                  fontsize=XLABEL_FONTSIZE, labelpad=XLABEL_PAD)
-    ax.set_ylabel(spec["ylabel"], fontsize=YLABEL_FONTSIZE, labelpad=YLABEL_PAD)
-    if title:
-        ax.set_title(title, fontsize=TITLE_FONTSIZE, pad=TITLE_PAD)
+    if YLABEL_SHOW:
+        ax.set_ylabel(spec["ylabel"], fontsize=YLABEL_FONTSIZE, labelpad=YLABEL_PAD)
+    if TITLE_SHOW:
+        ax.set_title(metric_title(spec, ratio_label), fontsize=TITLE_FONTSIZE,
+                     pad=TITLE_PAD)
     ax.tick_params(axis="x", labelsize=TICK_FONTSIZE, rotation=X_TICK_ROTATION,
                    direction=TICK_DIRECTION, length=TICK_LENGTH, width=TICK_WIDTH,
-                   color=TICK_COLOR)
+                   color=TICK_COLOR, labelbottom=True)
     ax.tick_params(axis="y", labelsize=TICK_FONTSIZE, rotation=Y_TICK_ROTATION,
                    direction=TICK_DIRECTION, length=TICK_LENGTH, width=TICK_WIDTH,
                    color=TICK_COLOR)
@@ -544,33 +623,17 @@ def setup_axis(ax, key: str, nums, datasets, mats, spec, xlabel: str | None,
             spine.set_visible(SPINE_TOP_RIGHT)
     ax.grid(**GRID_PROPS)
     ax.set_axisbelow(AXES_BELOW)
-    if legend and legend.get("show"):
-        ax.legend(loc=legend.get("loc", "best"), ncol=legend.get("ncol", 1),
-                  fontsize=legend.get("fontsize", FONT_SIZE),
-                  frameon=legend.get("frameon", False),
-                  bbox_to_anchor=legend.get("bbox"),
-                  handlelength=legend.get("handlelength", 2.0),
-                  handletextpad=legend.get("handletextpad", 0.6),
-                  columnspacing=legend.get("columnspacing", 1.2),
-                  labelspacing=legend.get("labelspacing", 0.4),
-                  title=legend.get("title"))
     return ax
 
 
-def metric_title(spec: dict, ratio_label: str) -> str:
-    return spec["title"].format(ratio=ratio_label) if "{ratio}" in spec["title"] \
-        else spec["title"]
-
-
-def save_fig(fig, out_path: Path, show: bool):
-    """按 SAVE_FORMATS 依次保存同一张图 (同名不同后缀)。"""
-    stem = Path(out_path).with_suffix("")
-    stem.parent.mkdir(parents=True, exist_ok=True)
-    for fmt in SAVE_FORMATS:
-        p = stem.parent / f"{stem.name}.{fmt.strip().lstrip('.').lower()}"
-        fig.savefig(p, dpi=FIG_DPI, bbox_inches="tight", pad_inches=SAVE_PAD_INCHES,
+def save_fig(fig, out_base: Path, show: bool):
+    """按 FIG_EXTS 逐种格式保存 (out_base = 不含扩展名的路径)。"""
+    out_base.parent.mkdir(parents=True, exist_ok=True)
+    for ext in FIG_EXTS:
+        out = out_base.with_name(f"{out_base.name}.{ext.lower().lstrip('.')}")
+        fig.savefig(out, dpi=FIG_DPI, bbox_inches="tight", pad_inches=SAVE_PAD_INCHES,
                     transparent=SAVE_TRANSPARENT)
-        print(f"[已保存] {p}")
+        print(f"[已保存] {out}")
     if show or SHOW_AFTER_SAVE:
         try:
             plt.show()
@@ -579,46 +642,34 @@ def save_fig(fig, out_path: Path, show: bool):
     plt.close(fig)
 
 
-def plot_single(key: str, nums, datasets, mats, out_path: Path, ratio_label: str,
-                show: bool):
-    """单指标一张折线图 (横轴 = 特征数, 每条折线 = 一个数据集)。"""
-    spec = metric_spec(key)
-    fig, ax = plt.subplots(figsize=PANEL_SIZE)
-    fig.subplots_adjust(**PANEL_MARGINS)
-    draw_series(ax, key, nums, datasets, mats, spec)
-    setup_axis(ax, key, nums, datasets, mats, spec, None,
-               metric_title(spec, ratio_label) if TITLE_ENABLE else None, LEGEND,
-               ratio_label)
-    save_fig(fig, out_path, show)
+def plot_panels(nums, datasets, mats, out_base: Path, ratio_label: str, show: bool):
+    """半栏 panels 图: 1 行 x 3 列 (左→右 = METRICS 顺序), 三列共享 x 轴 = 特征数。
 
-
-def plot_combined(nums, datasets, mats, out_path: Path, ratio_label: str, show: bool):
-    """1xN 组合图: 三个指标子图并排, 共用一套数据集图例。"""
+    共享 x 轴 -> 三列的 x 范围/刻度完全对齐, 整图只在最下方画一条共用的 x 轴标签;
+    指标名 + 单位放子图标题; 三个数据集共用一份图例 (默认画在整图最上方), 不占数据区。
+    """
     ncol = len(METRICS)
-    fig, axes = plt.subplots(1, ncol, figsize=(COMBINED_PANEL_SIZE[0] * ncol,
-                                              COMBINED_PANEL_SIZE[1]))
+    fig, axes = plt.subplots(1, ncol, figsize=(FIG_WIDTH, PANEL_HEIGHT), sharex=True)
+    axes = np.atleast_1d(axes)
     handles = labels = None
     for ax, spec in zip(axes, METRICS):
-        key = spec["key"]
-        draw_series(ax, key, nums, datasets, mats, spec)
-        setup_axis(ax, key, nums, datasets, mats, spec, XLABEL,
-                   metric_title(spec, ratio_label) if TITLE_ENABLE else None,
-                   {**LEGEND, "show": False}, ratio_label)
-        if handles is None:                       # 图例取首个子图 (每个数据集一个样本)
-            handles, labels = ax.get_legend_handles_labels()
-    if COMBINED_SUPTITLE:
-        fig.suptitle(COMBINED_SUPTITLE, fontsize=COMBINED_SUPTITLE_FONTSIZE)
-    fig.subplots_adjust(**COMBINED_MARGINS)
-    if COMBINED_LEGEND.get("show") and handles:
-        fig.legend(handles, labels, loc=COMBINED_LEGEND["loc"],
-                   bbox_to_anchor=COMBINED_LEGEND["bbox"],
-                   ncol=min(COMBINED_LEGEND["ncol"], len(datasets)),
-                   fontsize=COMBINED_LEGEND["fontsize"],
-                   frameon=COMBINED_LEGEND["frameon"],
-                   columnspacing=COMBINED_LEGEND["columnspacing"],
-                   handlelength=COMBINED_LEGEND["handlelength"],
-                   title=COMBINED_LEGEND["title"])
-    save_fig(fig, out_path, show)
+        if draw_series(ax, spec["key"], nums, datasets, mats, spec) and handles is None:
+            handles, labels = ax.get_legend_handles_labels()    # 图例取首个有数据的列
+        setup_axis(ax, spec, nums, mats, ratio_label=ratio_label)
+    fig.subplots_adjust(**PANEL_MARGINS)
+    fig.supxlabel(XLABEL, x=0.5, y=XLABEL_Y, fontsize=XLABEL_FONTSIZE)   # 三列共用一条
+    if LEGEND.get("show") and handles:
+        fig.legend(handles, labels, loc=LEGEND.get("loc", "lower center"),
+                   bbox_to_anchor=LEGEND.get("bbox"),
+                   ncol=min(LEGEND.get("ncol", 1), len(labels)),
+                   fontsize=LEGEND.get("fontsize", FONT_SIZE),
+                   frameon=LEGEND.get("frameon", False),
+                   columnspacing=LEGEND.get("columnspacing", 1.0),
+                   handlelength=LEGEND.get("handlelength", 1.6),
+                   handletextpad=LEGEND.get("handletextpad", 0.4),
+                   labelspacing=LEGEND.get("labelspacing", 0.4),
+                   title=LEGEND.get("title"))
+    save_fig(fig, out_base, show)
 
 
 def ds_handle(ds: str) -> Line2D:
@@ -631,8 +682,8 @@ def ds_handle(ds: str) -> Line2D:
                   alpha=LINE_ALPHA, **st)
 
 
-def plot_legend(datasets, mats, out_path: Path, show: bool):
-    """单独一张图例图 (图例已从主图移出): 每条折线一项, 顺序 = DATASET_ORDER。"""
+def plot_legend(datasets, mats, out_base: Path, show: bool):
+    """单独一张图例图 (便于论文排版时自己摆放): 每条折线一项, 顺序 = DATASET_ORDER。"""
     if not LEGEND_FIG["enable"]:
         return
     keys = [spec["key"] for spec in METRICS]
@@ -649,7 +700,7 @@ def plot_legend(datasets, mats, out_path: Path, show: bool):
                handletextpad=LEGEND_FIG["handletextpad"],
                handlelength=LEGEND_FIG["handlelength"],
                labelspacing=LEGEND_FIG["labelspacing"], title=LEGEND_FIG["title"])
-    save_fig(fig, out_path, show)
+    save_fig(fig, out_base, show)
 
 
 # ============================================================================
@@ -663,8 +714,7 @@ def fmt_cell(v, width: int = 10, spec: str = ".2f") -> str:
 def print_table(title: str, mat: np.ndarray, datasets, feats, spec=".2f", width=10):
     """行 = 数据集, 列 = 特征数。"""
     print(f"--- {title} ---")
-    head = f"{'dataset':<16}" + "".join(f"{n:>{width}}" for n in feats)
-    print(head)
+    print(f"{'dataset':<16}" + "".join(f"{n:>{width}}" for n in feats))
     for j, ds in enumerate(datasets):
         row = "".join(fmt_cell(mat[j, i], width, spec) for i in range(len(feats)))
         print(f"{ds_label(ds):<16}{row}")
@@ -693,45 +743,46 @@ def parse_kv_pairs(raw: str, cast=str) -> dict:
 
 def list_style():
     """打印当前生效的样式配置 (便于对照调试)。"""
-    for name in ("FONT_FAMILY", "FONT_SIZE", "FIG_DPI", "SAVE_FORMATS",
-                 "SAVE_TRANSPARENT",
-                 "SAVE_PAD_INCHES", "SHOW_AFTER_SAVE", "AXES_UNICODE_MINUS",
+    for name in ("HALF_COL_WIDTH", "FIG_WIDTH", "FONT_FAMILY", "FONT_SIZE", "FIG_DPI",
+                 "FIG_EXTS", "PDF_FONT_TYPE", "SAVE_TRANSPARENT", "SAVE_PAD_INCHES",
+                 "SHOW_AFTER_SAVE", "AXES_UNICODE_MINUS",
                  "DATASET_ORDER", "DATASET_COLORS", "DATASET_MARKERS",
                  "DATASET_LINESTYLES", "DATASET_LABELS", "DEFAULT_COLOR",
                  "DEFAULT_MARKER", "DEFAULT_LINESTYLE", "DATASET_STYLE_OVERRIDES",
                  "LINE_WIDTH", "LINE_ALPHA", "LINE_ZORDER", "MARKER_SIZE",
                  "MARKER_EDGE_COLOR", "MARKER_EDGE_WIDTH", "MARKER_FILLED",
-                 "MARKER_FACE_COLOR", "CLIP_ON", "VALUE_ANNOTATE", "VALUE_FONTSIZE",
-                 "VALUE_OFFSET_PTS", "VALUE_OFFSET_PTS_BY_DS", "VALUE_ROTATION",
-                 "VALUE_HA", "VALUE_VA", "VALUE_COLOR_FOLLOW_LINE", "VALUE_COLOR",
-                 "VALUE_BBOX", "VALUE_ZORDER", "X_CATEGORICAL", "XLABEL",
-                 "XLABEL_FONTSIZE", "XLABEL_PAD", "YLABEL_FONTSIZE", "YLABEL_PAD",
-                 "TITLE_ENABLE", "TITLE_FONTSIZE", "TITLE_PAD", "TICK_FONTSIZE",
-                 "X_TICK_ROTATION",
-                 "Y_TICK_ROTATION", "TICK_DIRECTION", "TICK_LENGTH", "TICK_WIDTH",
-                 "TICK_COLOR", "SPINE_LINEWIDTH", "SPINE_COLOR", "SPINE_TOP_RIGHT",
-                 "GRID_PROPS", "AXES_BELOW", "X_MARGIN", "Y_PAD_LO", "Y_PAD_HI",
-                 "Y_MIN_ZERO", "Y_LIMITS", "LEGEND", "LEGEND_FIG", "PANEL_SIZE",
-                 "PANEL_MARGINS",
-                 "COMBINED_ENABLE", "COMBINED_NAME", "COMBINED_PANEL_SIZE",
-                 "COMBINED_MARGINS", "COMBINED_SUPTITLE", "COMBINED_SUPTITLE_FONTSIZE",
-                 "COMBINED_LEGEND", "METRICS"):
+                 "MARKER_FACE_COLOR", "CLIP_ON",
+                 "VALUE_ANNOTATE", "VALUE_FONTSIZE", "VALUE_OFFSET_PTS",
+                 "VALUE_OFFSET_PTS_BY_DS", "VALUE_ROTATION", "VALUE_HA", "VALUE_VA",
+                 "VALUE_COLOR_FOLLOW_LINE", "VALUE_COLOR", "VALUE_BBOX", "VALUE_ZORDER",
+                 "X_MODE", "XLABEL", "XLABEL_FONTSIZE", "XLABEL_PAD", "YLABEL_FONTSIZE",
+                 "YLABEL_PAD", "TICK_FONTSIZE", "X_TICK_ROTATION", "Y_TICK_ROTATION",
+                 "TICK_DIRECTION", "TICK_LENGTH", "TICK_WIDTH", "TICK_COLOR",
+                 "SPINE_LINEWIDTH", "SPINE_COLOR", "SPINE_TOP_RIGHT", "GRID_PROPS",
+                 "AXES_BELOW", "X_MARGIN", "Y_PAD_LO", "Y_PAD_HI", "Y_MIN_ZERO",
+                 "Y_LIMITS", "PANEL_HEIGHT", "PANEL_MARGINS", "PANEL_NAME",
+                 "TITLE_SHOW", "TITLE_FONTSIZE", "TITLE_PAD", "YLABEL_SHOW",
+                 "Y_MAXTICKS", "Y_TICK_EDGE_TRIM", "XLABEL_Y",
+                 "LEGEND", "LEGEND_FIG", "METRICS", "RATIO_IN_TITLE",
+                 "COMPRESS_ROOT", "MODE_TAG", "METHOD_TAG", "FEATURE_NUMS",
+                 "DATASET_PATHS", "RECALL_DENOM_GROUP_RULES"):
         print(f"{name}: {globals().get(name)}")
 
 
 def main():
-    global FIG_DPI, SAVE_FORMATS
+    global FIG_DPI, FIG_EXTS
     here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(
-        description="feature_num 实验折线图绘制 (NUM_FEATURES = 8/16/32/64, auto 模式)",
+        description="feature_num 实验绘图 (半栏 panels 版: 1 行 x 3 列共享 x 轴, "
+                    "NUM_FEATURES = 8/16/32/64, auto 模式)",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--results", default=str(here),
                     help=f"实验结果根目录, 内含 {COMPRESS_ROOT}/f<特征数>/<数据集>/ "
                          f"(默认: 脚本同级目录 {here})")
-    ap.add_argument("--out", default=str(here / "plot"),
-                    help="图片输出目录 (默认: 脚本同级 plot/)")
+    ap.add_argument("--out", default=str(here / "fea_num"),
+                    help="图片输出目录 (默认: 脚本同级 fea_num/)")
     ap.add_argument("--features", default="",
-                    help="只画指定的特征数 (逗号分隔; 默认 "
+                    help="只画指定的特征数 (逗号分隔; all = 画结果里出现过的全部; 默认 "
                          + ",".join(str(n) for n in FEATURE_NUMS) + ")")
     ap.add_argument("--datasets", default="",
                     help="只画指定数据集 (逗号分隔; 默认全部自动发现)")
@@ -741,10 +792,10 @@ def main():
                     help="数据集目录覆写, 形如 ds=/path,ds=/path")
     ap.add_argument("--recall-denom", default="",
                     help="召回率分母(派生图真值总数)覆写, 形如 ds=12345,ds=678")
-    ap.add_argument("--formats", default="",
-                    help="输出格式 (逗号分隔, 如 png,pdf,svg; 默认 "
-                         + ",".join(SAVE_FORMATS) + ")")
-    ap.add_argument("--dpi", type=int, default=None, help=f"出图分辨率 (默认 {FIG_DPI})")
+    ap.add_argument("--format", "--formats", dest="fmt", default="",
+                    help="输出格式, 逗号分隔 (默认 " + ",".join(FIG_EXTS)
+                         + "; 如 png,pdf / pdf / svg)")
+    ap.add_argument("--dpi", type=int, default=None, help=f"位图 (png) 分辨率 (默认 {FIG_DPI})")
     ap.add_argument("--show", action="store_true", help="保存后弹窗显示")
     ap.add_argument("--list-style", action="store_true", help="打印当前样式配置后退出")
     args = ap.parse_args()
@@ -755,14 +806,12 @@ def main():
 
     if args.dpi:
         FIG_DPI = args.dpi
-    if args.formats:
-        fmts = [f.strip().lstrip(".").lower()
-                for f in args.formats.split(",") if f.strip()]
-        if not fmts:
-            sys.exit("错误: --formats 至少要指定一种格式, 如 png 或 pdf")
-        SAVE_FORMATS = fmts
+    if args.fmt:
+        FIG_EXTS = [e.strip().lower().lstrip(".") for e in args.fmt.split(",") if e.strip()]
+        if not FIG_EXTS:
+            sys.exit("错误: --format 未给出有效格式 (示例: --format png,pdf)")
     apply_rc()
-    print(f"[输出格式] " + " | ".join(SAVE_FORMATS))
+    print(f"[输出格式] " + " | ".join(FIG_EXTS))
 
     results_dir = Path(args.results).expanduser()
     # --results 给实验根目录时自动下沉到 compress_results/ (也允许直接指向它)
@@ -778,8 +827,13 @@ def main():
     ratio_label = "non-base ratio" if args.nonbase else "overall ratio"
 
     # ---- 特征数与数据集 ----
-    wanted = ([int(v) for v in args.features.split(",") if v.strip()]
-              if args.features else FEATURE_NUMS)
+    raw_feats = args.features.strip().lower()
+    if raw_feats == "all":
+        wanted = None
+    elif raw_feats:
+        wanted = [int(v) for v in args.features.split(",") if v.strip()]
+    else:
+        wanted = FEATURE_NUMS
     feats = discover_features(results_dir, wanted)
     datasets = discover_datasets(results_dir, feats)
     if args.datasets:
@@ -793,9 +847,12 @@ def main():
 
     print(f"[结果根目录] {results_dir}")
     print(f"[压缩模式] {MODE_TAG} (方法 {METHOD_TAG or '不限'})")
-    print(f"[特征数] " + " | ".join(str(n) for n in feats))
+    print(f"[特征数] " + " | ".join(str(n) for n in feats) + f"  (x 轴落位 = {X_MODE})")
     print(f"[数据集] " + " | ".join(ds_label(d) for d in datasets))
     print(f"[口径] reduction = 1 - {ratio_key}; 召回率 = 非Base图片数 / 派生图真值")
+    print(f"[版式] 半栏 panels: 宽 {FIG_WIDTH} in x 高 {PANEL_HEIGHT} in, 1 行 x "
+          f"{len(METRICS)} 列共享 x 轴 (自左向右 = "
+          + " / ".join(spec["key"] for spec in METRICS) + ")")
 
     # ---- 召回率分母 (每个数据集一次, 直接扫盘) ----
     denoms, denom_src = {}, {}
@@ -813,15 +870,8 @@ def main():
     # ---- 读数 ----
     mats = load_matrices(results_dir, feats, datasets, denoms, args.nonbase)
 
-    # ---- 出图: 三个指标各一张折线图 (+ 可选组合图) ----
-    for spec in METRICS:
-        plot_single(spec["key"], feats, datasets, mats, out_dir / spec["out"],
-                    ratio_label, args.show)
-    if COMBINED_ENABLE:
-        plot_combined(feats, datasets, mats, out_dir / COMBINED_NAME, ratio_label,
-                      args.show)
-
-    # ---- 单独图例图 (图例已从主图移出, 与主图分开摆放) ----
+    # ---- 出图: 半栏 panels 图 (三行共享 x 轴) + 单独图例图 ----
+    plot_panels(feats, datasets, mats, out_dir / PANEL_NAME, ratio_label, args.show)
     plot_legend(datasets, mats, out_dir / LEGEND_FIG["name"], args.show)
 
     # ---- 文本校验表 ----
@@ -834,7 +884,8 @@ def main():
                             for d in datasets) + ")",
                 mats["recall"], datasets, feats, ".2f")
     print_table("非Base图片数 (分子, 供核对)", mats["nonbase"], datasets, feats, ".0f")
-    print(f"reduction 口径: 1 - {ratio_key}; 图已输出到 {out_dir}")
+    print(f"reduction 口径: 1 - {ratio_key}; 图已输出到 {out_dir} "
+          f"(格式: {', '.join(FIG_EXTS)})")
 
 
 if __name__ == "__main__":

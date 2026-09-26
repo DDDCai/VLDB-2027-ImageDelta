@@ -27,6 +27,11 @@ edit ∈ {reencode-none,corner,small,large} = 编辑面积 0% / 3% / 10% / 25%
     召回率    = 报告"非Base图片数" / 数据集图片数 (真值, 默认扫 <input>/<数据集>;
                 --recall-denom <数据集>=<数量> 显式指定; 真值缺失时该数据集置 N/A)
 
+数值文本 (图内标注与终端表格同一套规则, 见 VALUE_COMPACT):
+    个位数 (|v| < 10)  保留 1 位小数, 不四舍五入   9.8 -> 9.8 / 9.95 -> 9.9 / 8.65 -> 8.6
+    两位数 (|v| >= 10) 四舍五入到整数              97.3 -> 97 / 35.8 -> 36
+    四舍五入进位到 100 直接丢掉小数点后            99.9 -> 99 / 99.5 -> 99 (不显示 100)
+
 用法:
     python3 plot_syn_oi_dct.py                    # 全部默认路径
     python3 plot_syn_oi_dct.py --nonbase          # reduction 改用非Base压缩率
@@ -44,6 +49,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import numpy as np
@@ -65,13 +71,19 @@ FIG_DPI = 200                        # 位图 (png) 分辨率; pdf 等矢量格�
 FIG_EXTS = ["png", "pdf"]
 PDF_FONT_TYPE = 42                   # pdf/ps 字体嵌入类型 (42 = TrueType 内嵌, 投稿常见要求)
 SAVE_TRANSPARENT = False             # 保存背景透明
-SAVE_PAD_INCHES = 0.02               # 保存时四周留白 (inch)
+SAVE_PAD_INCHES = 0.01               # 保存时四周留白 (inch)
 SHOW_AFTER_SAVE = False              # 保存后是否弹窗显示 (等同 --show)
 OUT_DIRNAME = "plot"                 # --out 默认目录名 (相对脚本同级目录)
 AXES_UNICODE_MINUS = False           # 负号用 ASCII 减号 (避免字体缺字)
 
 # ---------------- 热力图 ----------------
-PANEL_SIZE = (7.2, 5.7)              # 单张热力图尺寸 (宽, 高) inch
+# 版面 = 格子尺寸 x 行列数 (格子为正方形) + 四周标签留白; 画布外的空白由保存时的紧包围盒
+# 裁掉, 故 PAD_* 只要够放刻度/标签即可, 多给的会被裁掉 => 整图无多余间隙。
+CELL_SIZE = 0.65                     # 单格边长 (inch): 越小, 格子内数值离边框越近 (越紧凑)
+PAD_LEFT_IN = 0.72                   # 热力图左侧留给 y 轴刻度 + 标签的宽度 (inch)
+PAD_BOTTOM_IN = 0.68                 # 热力图下方留给 x 轴刻度 + 标签的高度 (inch)
+PAD_RIGHT_IN = 0.04                  # 热力图右侧留白 (inch)
+PAD_TOP_IN = 0.04                    # 热力图上方留白 (inch)
 CMAP_NAME = "Blues"                  # 色图 (蓝色系)
 # colorbar 范围: True = 同指标跨方法共用一套范围 (默认, 便于横向比较方法);
 #                False = 每张图各自按自身数据自适应 (格子内已标注数值, 对比度更好,
@@ -83,9 +95,10 @@ RANGE_PAD_FRAC = 0.02                # colorbar 上下各留该比例余量 (避
 INVERT_Y = True                      # 纵轴自下而上递增 (q=0 在底部, q=20 在顶部)
 CELL_GRID_COLOR = "white"            # 格子分隔线颜色 (在格子边界上画)
 CELL_GRID_LW = 1.6                   # 格子分隔线宽
-PANEL_MARGINS = dict(left=0.115, right=0.96, top=0.90, bottom=0.105)
 XLABEL = "Edit Area"                 # 横轴: 叠加图案占图面积的比例 (刻度 0%/3%/10%/25%)
-YLABEL = "Quality Degradation"
+YLABEL = "Quality Drop"              # 纵轴: 图像质量下降幅度 q (0/5/10/20)
+# 备选 (由长到短, 换一行即可): "Quality Degradation" (原) / "Quality Loss" / "Degradation"
+# 建议与正文/图注保持一致; 若正文用 q 描述, 也可直接用 "q" 并把刻度写成 0/5/10/20
 # 以下字号均由 FONT_SIZE (基准字号) 按比例派生: 改 FONT_SIZE 即可整体缩放图内文字;
 # 只想单独调某一类文字时, 直接改对应系数的行 (比例基于 FONT_SIZE=11 时的原值标定)。
 XLABEL_FONTSIZE = 1.09 * FONT_SIZE   # 横轴标签
@@ -112,7 +125,13 @@ CBAR_FIG = dict(enable=True,
 
 # ---------------- 格子内数值标注 ----------------
 VALUE_SHOW = True                    # 是否在格子里标注数值
-VALUE_FMT = "{:.2f}"                 # 数值格式 (如 "{:.1f}" / "{:.0f}")
+# 数值文本规则 (VALUE_COMPACT=True 时生效; 数值越短, 格子越小越不乱):
+#   整数部分为 1 位 (|v| < 10)  -> 保留 1 位小数, 不四舍五入 (多出的位直接截断):
+#                                  9.8 -> 9.8 / 0.1 -> 0.1 / 9.95 -> 9.9 / 8.65 -> 8.6
+#   整数部分为 2 位 (|v| >= 10) -> 四舍五入到整数: 97.3 -> 97 / 35.8 -> 36
+#   四舍五入会进位到 100 时    -> 直接丢掉小数点后: 99.9 -> 99 / 99.5 -> 99 (不显示 100)
+VALUE_COMPACT = True
+VALUE_FMT = "{:.1f}"                 # VALUE_COMPACT=False 时的固定小数位格式
 VALUE_FONTSIZE = 1.00 * FONT_SIZE    # 格子内数值
 VALUE_DARK_LUM = 0.60                # 背景亮度低于该值用白字 + 黑描边 (否则黑字)
 VALUE_STROKE_LW = 2.2                # 白字描边线宽
@@ -307,6 +326,34 @@ def merge_range(mats_by_method: dict, key: str, methods: list[str]):
     return vmin, vmax
 
 
+def round_decimal(v: float, ndigits: int, rounding) -> float:
+    """按指定方式定点舍入; 用 Decimal 规避二进制浮点误差。"""
+    q = Decimal(1) if ndigits == 0 else Decimal(1).scaleb(-ndigits)
+    return float(Decimal(repr(float(v))).quantize(q, rounding=rounding))
+
+
+def round_half_up(v: float, ndigits: int) -> float:
+    """四舍五入 (ROUND_HALF_UP); 规避 round() 的银行家舍入与浮点误差。"""
+    return round_decimal(v, ndigits, ROUND_HALF_UP)
+
+
+def trunc_to(v: float, ndigits: int) -> float:
+    """向零截断 (ROUND_DOWN); 即"丢掉小数点后"的多余位, 不做进位。"""
+    return round_decimal(v, ndigits, ROUND_DOWN)
+
+
+def fmt_value(v: float) -> str:
+    """格式化格子内/表格里的数值 (规则见配置区 VALUE_COMPACT 注释)。"""
+    if not VALUE_COMPACT:
+        return VALUE_FMT.format(v)
+    if abs(v) < 10.0:                         # 个位数: 保留 1 位小数, 不四舍五入 (截断)
+        return f"{trunc_to(v, 1):.1f}"
+    n = int(round_half_up(v, 0))              # 两位数: 四舍五入到整数
+    if n >= 100:                              # 进位到 100 时直接丢掉小数点后
+        n = int(trunc_to(v, 0))
+    return f"{n}"
+
+
 def draw_heatmap(ax, mat, title, vmin, vmax):
     """在 ax 上画 4x4 热力图 (格子为正方形, 格子内标注数值), 返回 imshow 句柄。"""
     xlabels = [disp for _, disp in EDITS]
@@ -346,22 +393,40 @@ def draw_heatmap(ax, mat, title, vmin, vmax):
                 r, g, b, _ = cmap(norm(v))
                 lum = 0.299 * r + 0.587 * g + 0.114 * b
                 if lum < VALUE_DARK_LUM:      # 深色背景用白字 + 深描边
-                    t = ax.text(j, i, VALUE_FMT.format(v), ha="center", va="center",
+                    t = ax.text(j, i, fmt_value(v), ha="center", va="center",
                                 fontsize=VALUE_FONTSIZE, color="white",
                                 fontweight="bold")
                     t.set_path_effects([pe.withStroke(linewidth=VALUE_STROKE_LW,
                                                       foreground="black")])
                 else:                          # 浅色背景用黑字
-                    ax.text(j, i, VALUE_FMT.format(v), ha="center", va="center",
+                    ax.text(j, i, fmt_value(v), ha="center", va="center",
                             fontsize=VALUE_FONTSIZE, color="black")
     return im
 
 
+def panel_layout():
+    """由单格边长推算画布尺寸与 subplots_adjust 边距。
+
+    热力图区 = (列数 x CELL_SIZE) x (行数 x CELL_SIZE), 与数据行列比一致,
+    故 imshow(aspect="equal") 恰好铺满绘图区, 不留水平/垂直空白。
+    """
+    w_data = len(EDITS) * CELL_SIZE
+    h_data = len(ROW_Q) * CELL_SIZE
+    fig_w = PAD_LEFT_IN + w_data + PAD_RIGHT_IN
+    fig_h = PAD_BOTTOM_IN + h_data + PAD_TOP_IN
+    margins = dict(left=PAD_LEFT_IN / fig_w,
+                   right=(PAD_LEFT_IN + w_data) / fig_w,
+                   bottom=PAD_BOTTOM_IN / fig_h,
+                   top=(PAD_BOTTOM_IN + h_data) / fig_h)
+    return (fig_w, fig_h), margins
+
+
 def plot_figure(mat, title, out_base: Path, vmin: float, vmax: float, show: bool):
     """单指标单方法一张热力图 (不含 colorbar), 按 FIG_EXTS 保存 (同名不同后缀)。"""
-    fig, ax = plt.subplots(figsize=PANEL_SIZE)
+    figsize, margins = panel_layout()
+    fig, ax = plt.subplots(figsize=figsize)
     draw_heatmap(ax, mat, title, vmin, vmax)
-    fig.subplots_adjust(**PANEL_MARGINS)
+    fig.subplots_adjust(**margins)
     save_fig(fig, out_base, show)
 
 
@@ -414,18 +479,21 @@ def plot_colorbars(jobs, show: bool):
 # 六、文本校验表
 # ============================================================================
 
-def fmt_cell(v, width: int = 20, spec: str = ".2f") -> str:
-    return f"{v:>{width}{spec}}" if np.isfinite(v) else f"{'N/A':>{width}}"
+def fmt_cell(v, width: int = 20) -> str:
+    return f"{fmt_value(v):>{width}}" if np.isfinite(v) else f"{'N/A':>{width}}"
 
 
-def print_table(title: str, mat: np.ndarray, spec: str = ".2f", width: int = 20):
-    """行 = 质量下降 q, 列 = 编辑面积 (表头附带数据集名后缀, 便于核对)。"""
+def print_table(title: str, mat: np.ndarray, width: int = 20):
+    """行 = 质量下降 q, 列 = 编辑面积 (表头附带数据集名后缀, 便于核对)。
+
+    数值文本与图内标注同一套规则 (见 fmt_value / VALUE_COMPACT)。
+    """
     xlabels = [f"{disp} ({name})" for name, disp in EDITS]
     row_head = "q \\ edit"
     print(f"--- {title} ---")
     print(f"{row_head:<20}" + "".join(f"{c:>{width}}" for c in xlabels))
     for i, q in enumerate(ROW_Q):
-        row = "".join(fmt_cell(mat[i, j], width, spec) for j in range(len(EDITS)))
+        row = "".join(fmt_cell(mat[i, j], width) for j in range(len(EDITS)))
         print(f"{q:<20}{row}")
     print()
 
@@ -454,13 +522,15 @@ def list_style():
     """打印当前生效的样式配置 (便于对照调试)。"""
     for name in ("FONT_FAMILY", "FONT_SIZE", "FIG_DPI", "FIG_EXTS", "PDF_FONT_TYPE",
                  "SAVE_TRANSPARENT", "SAVE_PAD_INCHES", "SHOW_AFTER_SAVE", "OUT_DIRNAME",
-                 "AXES_UNICODE_MINUS", "PANEL_SIZE", "CMAP_NAME", "UNIFY_RANGE",
+                 "AXES_UNICODE_MINUS", "CELL_SIZE", "PAD_LEFT_IN", "PAD_BOTTOM_IN",
+                 "PAD_RIGHT_IN", "PAD_TOP_IN", "CMAP_NAME", "UNIFY_RANGE",
                  "CLAMP_PCT_TO_100", "RANGE_PAD_FRAC", "INVERT_Y", "CELL_GRID_COLOR",
-                 "CELL_GRID_LW", "PANEL_MARGINS", "XLABEL", "YLABEL", "XLABEL_FONTSIZE",
+                 "CELL_GRID_LW", "XLABEL", "YLABEL", "XLABEL_FONTSIZE",
                  "YLABEL_FONTSIZE", "TITLE_ENABLE", "TITLE_FONTSIZE", "TITLE_PAD",
                  "TICK_FONTSIZE", "TICK_LENGTH", "TICK_WIDTH", "SPINE_LINEWIDTH",
                  "CBAR_LABEL_FONTSIZE", "CBAR_TICK_FONTSIZE", "CBAR_FIG",
-                 "VALUE_SHOW", "VALUE_FMT", "VALUE_FONTSIZE", "VALUE_DARK_LUM",
+                 "VALUE_SHOW", "VALUE_COMPACT", "VALUE_FMT", "VALUE_FONTSIZE",
+                 "VALUE_DARK_LUM",
                  "VALUE_STROKE_LW", "VALUE_NA", "VALUE_NA_COLOR", "VALUE_NA_FONTSIZE",
                  "COMPRESS_ROOT", "INPUT_DIR_DEFAULT", "METHODS", "METRICS", "ROW_Q",
                  "EDITS", "DATASET_FMT", "IMAGE_EXTS", "METRIC_META"):
@@ -590,9 +660,9 @@ def main():
     # ---- 文本校验表 ----
     for key, label in methods:
         print(f"===== {label} =====")
-        print_table(METRIC_META["recall"]["table"], mats_by_method[key]["recall"], ".2f")
+        print_table(METRIC_META["recall"]["table"], mats_by_method[key]["recall"])
         print_table(METRIC_META["reduction"]["table"].format(ratio_key=ratio_key),
-                    mats_by_method[key]["reduction"], ".2f")
+                    mats_by_method[key]["reduction"])
     print(f"reduction 口径: 1 - {ratio_key}; 图已输出到 {out_dir} "
           f"(格式: {', '.join(FIG_EXTS)})")
 

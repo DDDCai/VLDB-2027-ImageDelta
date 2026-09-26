@@ -27,3 +27,6 @@ mix/
 repro_fpe/
 tmp/
 charls-2.4.4/
+describe_results.txt
+fea_num/
+compress_mode/
