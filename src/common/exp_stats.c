@@ -277,8 +277,12 @@ void exp_stats_finish(void)
     fprintf(fp, "非Base图片数:       %u\n", g_exp_stats.nonbase_images);
     fprintf(fp, "未压缩图片数:       %u (原图保留, =Base图片数)\n",
             g_exp_stats.base_images);
-    fprintf(fp, "无损压缩图片数:     %u (DCT_SUB纯链, write口径)\n",
-            g_exp_stats.lossless_images);
+    if (g_compress_base_jxl)
+        fprintf(fp, "无损压缩图片数:     %u (DCT_SUB纯链+JPEG-XL, write口径)\n",
+                g_exp_stats.lossless_images);
+    else
+        fprintf(fp, "无损压缩图片数:     %u (DCT_SUB纯链, write口径)\n",
+                g_exp_stats.lossless_images);
     fprintf(fp, "有损压缩图片数:     %u (SIGNED_QUANT/旋转翻转/有损base)\n",
             g_exp_stats.lossy_images);
     if (g_exp_stats.swap_images > 0) {
@@ -286,8 +290,12 @@ void exp_stats_finish(void)
                 g_exp_stats.swap_images);
     }
     if (g_exp_stats.fallback_images > 0) {
-        fprintf(fp, "放弃压缩图片数:     %u (cmp不小于原图, 按原样保留, 已计入Base数)\n",
-                g_exp_stats.fallback_images);
+        if (g_compress_base_jxl)
+            fprintf(fp, "放弃压缩图片数:     %u (cmp不小于原图, 退化为JPEG-XL, 已计入非Base数)\n",
+                    g_exp_stats.fallback_images);
+        else
+            fprintf(fp, "放弃压缩图片数:     %u (cmp不小于原图, 按原样保留, 已计入Base数)\n",
+                    g_exp_stats.fallback_images);
     }
     if (g_exp_stats.abandon_blocked > 0) {
         fprintf(fp, "放弃被否决数:       %u (子代已引用重建参考, 强制写cmp)\n",
@@ -340,15 +348,24 @@ void exp_stats_finish(void)
     /* 同时输出到 stdout，方便脚本解析 */
     fprintf(stdout, "总图片数:   %u (base: %u, 非base: %u)\n",
             g_exp_stats.total_images, g_exp_stats.base_images, g_exp_stats.nonbase_images);
-    fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u / 有损 %u\n",
-            g_exp_stats.base_images,
-            g_exp_stats.lossless_images, g_exp_stats.lossy_images);
+    if (g_compress_base_jxl)
+        fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u (含JPEG-XL) / 有损 %u\n",
+                g_exp_stats.base_images,
+                g_exp_stats.lossless_images, g_exp_stats.lossy_images);
+    else
+        fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u / 有损 %u\n",
+                g_exp_stats.base_images,
+                g_exp_stats.lossless_images, g_exp_stats.lossy_images);
     if (g_exp_stats.swap_images > 0) {
         fprintf(stdout, "角色交换:   %u (高质量cur取代未引用的原图base)\n",
                 g_exp_stats.swap_images);
     }
     if (g_exp_stats.fallback_images > 0) {
-        fprintf(stdout, "放弃压缩:   %u (计入base)\n", g_exp_stats.fallback_images);
+        if (g_compress_base_jxl)
+            fprintf(stdout, "放弃压缩:   %u (退化JXL, 计入非base)\n",
+                    g_exp_stats.fallback_images);
+        else
+            fprintf(stdout, "放弃压缩:   %u (计入base)\n", g_exp_stats.fallback_images);
     }
     if (g_exp_stats.abandon_blocked > 0) {
         fprintf(stdout, "放弃否决:   %u (子代引用重建, 强制写cmp)\n",

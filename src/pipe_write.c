@@ -6,7 +6,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "image_dedup.h"
+#include "common/jxl_codec.h"
 
 static const char *g_output_dir = NULL;
 
@@ -162,12 +164,49 @@ static gboolean locate_base_cmp(pipe_item_t *item, const char *odir,
 }
 
 /**
+ * locate_base_artifact - 定位 base 的最终落盘产物 (cmp 或 --jxl-base 的 jxl)
+ *
+ * 与 locate_base_cmp 相同的 rel 推导; 依次探测 base 的 .cmp 与
+ * (--jxl-base 模式下) .jxl。命中返回 TRUE 并把产物绝对路径写入
+ * base_artifact, 供 cur 的 base_path 形态改写。
+ * 仅用于 base_path 改写; 层数权威化 (fix_depth) 必须保持 cmp-only
+ * 语义 —— .jxl base 无差量父代, 链层数仍为第 1 层。
+ */
+static gboolean locate_base_artifact(pipe_item_t *item, const char *odir,
+                                     char *base_artifact, size_t cap)
+{
+    if (locate_base_cmp(item, odir, base_artifact, cap))
+        return TRUE;
+    if (!g_compress_base_jxl) return FALSE;
+    if (item->match_filepath[0] == '\0') return FALSE;
+    if (!odir || !g_pipeline_input_dir) return FALSE;
+
+    const char *rel = item->match_filepath;
+    size_t ilen = strlen(g_pipeline_input_dir);
+    if (strncmp(rel, g_pipeline_input_dir, ilen) == 0) {
+        rel += ilen;
+        while (*rel == '/') rel++;
+    }
+
+    size_t rlen = strlen(rel);
+    const char *dot = strrchr(rel, '.');
+    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
+        rlen = (size_t)(dot - rel);
+    int n = snprintf(base_artifact, cap, "%s/%.*s.jxl", odir, (int)rlen, rel);
+    if (n < 0 || (size_t)n >= cap) return FALSE;
+
+    struct stat st;
+    return stat(base_artifact, &st) == 0;
+}
+
+/**
  * rewrite_base_path_to_cmp - 形态记录: base 已写成 cmp 时改写 cur 的 base_path
  *
  * base 的 cmp 存在 → base 已压缩, 其 jpg 将来可能被删除 → cur 的
  * base_path 改写为 base 的 cmp 路径 (恢复端据此先恢复 base 再恢复 cur);
  * 不存在 → base 保留 jpg → 保持 compress 阶段写入的原始 jpg 路径
- * (match_filepath) 不动。
+ * (match_filepath) 不动。--jxl-base 模式下 base 的 .jxl 同样视为已压缩
+ * 形态, base_path 改写为 .jxl 路径 (恢复端按扩展名先解码 base)。
  *
  * base_path 是变长字段, 改写需重组 buffer (base_path 之后各段整体搬移),
  * base_path_len 同步更新。改写失败 (内存不足) 不致命: base_path 仍指 jpg,
@@ -184,8 +223,8 @@ static void rewrite_base_path_to_cmp(pipe_item_t *item, const char *odir)
         return;
 
     char base_cmp[MAX_PATH_LEN * 2];
-    if (!locate_base_cmp(item, odir, base_cmp, sizeof(base_cmp)))
-        return;   /* base 未写成 cmp (保留 jpg), base_path 不动 */
+    if (!locate_base_artifact(item, odir, base_cmp, sizeof(base_cmp)))
+        return;   /* base 未写成 cmp/jxl (保留 jpg), base_path 不动 */
 
     uint32_t old_len;
     memcpy(&old_len, buf + CMP_HDR_BASE_PATH_LEN_OFF, 4);   /* LE 读 */
@@ -209,9 +248,179 @@ static void rewrite_base_path_to_cmp(pipe_item_t *item, const char *odir)
     DPRINTF("[pipe_write] base 已压缩为 cmp, base_path 改写: %s\n", base_cmp);
 }
 
+/* ============================================================
+ *  --jxl-base: base 图 JPEG-XL 落盘支持
+ * ============================================================ */
+
+/**
+ * remove_stale_base_jxl - 角色交换 (§7.9) 后清理首次 base write 的陈旧 .jxl
+ *
+ * --jxl-base 模式下重注入项的首次 base write 已落盘 <rel>.jxl; 第二次
+ * 流转成功落盘 .cmp 后该产物作废 (同一图不允许 cmp/jxl 双形态), 删除
+ * 并返回其大小 (供 output_total 净额修正)。不存在返回 orig_jpg_size
+ * (防御: 退回默认口径的修正基数)。
+ */
+static uint64_t remove_stale_base_jxl(pipe_item_t *item, const char *odir)
+{
+    const char *base = (item->rel_path[0] != '\0')
+                       ? item->rel_path
+                       : get_filename_from_path(item->filepath);
+    if (!base || !odir) return item->orig_jpg_size;
+
+    size_t blen = strlen(base);
+    const char *dot = strrchr(base, '.');
+    if (dot) blen = (size_t)(dot - base);
+
+    char jxl_path[MAX_PATH_LEN * 2];
+    int n = snprintf(jxl_path, sizeof(jxl_path), "%s/%.*s.jxl",
+                     odir, (int)blen, base);
+    if (n < 0 || (size_t)n >= sizeof(jxl_path)) return item->orig_jpg_size;
+
+    struct stat st;
+    if (stat(jxl_path, &st) != 0) return item->orig_jpg_size;
+    remove(jxl_path);
+    DPRINTF("[pipe_write] 角色交换: 删除首次 base write 的陈旧 .jxl: %s\n",
+            jxl_path);
+    return (uint64_t)st.st_size;
+}
+
+/**
+ * write_base_jxl - 通用 .jxl 落盘 (base/放弃图的 JPEG-XL 产物)
+ * @jxl:      JXL 数据 (仅写盘, 不取得所有权)
+ * @rel_base: rel_path 或文件名 (扩展名替换为 .jxl)
+ * 返回:      写入字节数, 失败返回 0
+ */
+static size_t write_base_jxl(pipe_item_t *item, const uint8_t *jxl,
+                             size_t jxl_len, const char *rel_base,
+                             const char *odir)
+{
+    (void)item;   /* 预留: 与 base 分支共用签名, 当前仅用 rel/odir */
+    if (!jxl || jxl_len == 0 || !rel_base || !odir) return 0;
+
+    size_t blen = strlen(rel_base);
+    const char *dot = strrchr(rel_base, '.');
+    if (dot) blen = (size_t)(dot - rel_base);
+    if (blen == 0 || blen > MAX_PATH_LEN - 5) return 0;
+
+    char out_path[MAX_PATH_LEN * 2];
+    int n = snprintf(out_path, sizeof(out_path), "%s/%.*s.jxl",
+                     odir, (int)blen, rel_base);
+    if (n < 0 || (size_t)n >= sizeof(out_path)) return 0;
+
+    /* 创建父目录 (rel_base 可能含子目录结构) */
+    {
+        char dir[MAX_PATH_LEN * 2];
+        snprintf(dir, sizeof(dir), "%s", out_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
+
+    FILE *fp = fopen(out_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "[pipe_write] 无法创建 jxl 文件: %s\n", out_path);
+        return 0;
+    }
+    size_t written = fwrite(jxl, 1, jxl_len, fp);
+    fclose(fp);
+    if (written != jxl_len) {
+        fprintf(stderr, "[pipe_write] jxl 写入不完整: %s (%zu/%zu)\n",
+                out_path, written, jxl_len);
+        return 0;
+    }
+
+    DPRINTF("[pipe_write] 已写入 jxl: %s (%zu bytes)\n", out_path, written);
+    return written;
+}
+
+/**
+ * write_abandon_jxl - 反压缩放弃图的 JPEG-XL 退化落盘 (--jxl-base)
+ *
+ * 默认模式放弃压缩 = 原图保留 (既非 cmp 亦非 jxl); --jxl-base 模式下
+ * 最终形态只允许 .cmp/.jxl 两种, 放弃的差量图退化为 JXL 落盘 (JXL
+ * 解码与原图逐字节一致, 子代 base_path 改写后的恢复不受影响)。
+ * compress 阶段原始字节已释放, 此处重读 item->filepath。
+ * 返回写入字节数, 失败返回 0 (回退原图保留语义)。
+ */
+static size_t write_abandon_jxl(pipe_item_t *item, const char *odir)
+{
+    size_t jpg_len = 0;
+    uint8_t *jpg = jxl_read_file(item->filepath, &jpg_len);
+    if (!jpg) {
+        fprintf(stderr, "[pipe_write] 放弃图原图读取失败, 回退原图保留: %s\n",
+                item->filepath);
+        return 0;
+    }
+
+    uint8_t *jxl = NULL;
+    size_t jxl_len = 0;
+    int rc = jxl_encode_jpeg(jpg, jpg_len, &jxl, &jxl_len);
+    g_free(jpg);
+    if (rc != 0) {
+        fprintf(stderr, "[pipe_write] 放弃图 JXL 编码失败, 回退原图保留: %s\n",
+                item->filepath);
+        return 0;
+    }
+
+    const char *rel_base = (item->rel_path[0] != '\0')
+                           ? item->rel_path
+                           : get_filename_from_path(item->filepath);
+    size_t written = write_base_jxl(item, jxl, jxl_len, rel_base, odir);
+    g_free(jxl);
+    return written;
+}
+
 int pipe_write_process(pipe_item_t *item, const char *output_dir)
 {
     if (!item) return -1;
+
+    /* --jxl-base: base 图在 compress 阶段的 JPEG-XL 产物 (item->base_jxl
+     * 标记, output_path 已置 .jxl) → 落盘 .jxl。统计按 base 口径
+     * (orig 计原图、output 计 jxl); 角色交换重注入项 (§7.9) 首次 base
+     * write 已计过且产物内容相同, 跳过统计防双计。 */
+    if (item->base_jxl && item->diff.compressed && item->diff.compressed_len > 0) {
+        const char *odir = output_dir ? output_dir : g_output_dir;
+        if (!odir) odir = item->output_dir;
+        if (!odir) {
+            fprintf(stderr, "[pipe_write] 无输出目录\n");
+            return -1;
+        }
+
+        size_t written = write_base_jxl(item, item->diff.compressed,
+                                        item->diff.compressed_len,
+                                        (item->rel_path[0] != '\0')
+                                            ? item->rel_path
+                                            : get_filename_from_path(item->filepath),
+                                        odir);
+        if (written == 0) {
+            fprintf(stderr, "[pipe_write] base jxl 写盘失败, 回退原图保留: %s\n",
+                    item->filepath);
+            g_free(item->diff.compressed);   /* 释放 jxl 产物缓冲 */
+            item->diff.compressed = NULL;    /* 交由下方 base 分支按原图保留 */
+            item->diff.compressed_len = 0;
+        } else {
+            item->state = ITEM_LOSSLESS;    /* jxl 无损 = 纯无损链 */
+            search_write_fallback_publish(item);
+            if (!item->swapped_recompress) {
+                g_exp_stats.orig_total   += item->orig_jpg_size;
+                g_exp_stats.output_total += item->diff.compressed_len;
+                /* --jxl-base: base 已被压缩 → 不计入 base (只有未压缩图
+                 * 才计为 base), 按非base口径统计 (jxl 无损 → 无损压缩数) */
+                g_exp_stats.nonbase_orig   += item->orig_jpg_size;
+                g_exp_stats.nonbase_output += item->diff.compressed_len;
+                g_exp_stats.nonbase_images++;
+                g_exp_stats.lossless_images++;
+                g_exp_stats.total_images++;
+                /* 已是输出产物, 不记 base_images.txt (该清单语义 = 保留原图) */
+            }
+            DPRINTF("[pipe_write] base 图片 (jxl): %s\n",
+                    get_filename_from_path(item->filepath));
+            diff_clear_all(item);
+            return 0;
+        }
+    }
 
     /* base 图片 (无差量): 不写输出文件, 但仍计入统计数据 */
     if (!item->diff.compressed || item->diff.compressed_len == 0) {
@@ -250,18 +459,39 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         /* 差量链层数权威化 (§7.7): 放弃压缩 = 未压缩 = 第 1 层;
          * 原第 M 层者 (search 未入索引) 在此以第 1 层身份补入索引/表 */
         search_write_fallback_publish(item);
-        /* 释放解码端重建, 保留原图 (放弃 ⟹ 解码端 = jpg 解码 = 原图) */
+        /* 释放解码端重建, 保留原图 (放弃 ⟹ 解码端 = jpg 解码 = 原图;
+         * --jxl-base 下 jxl 解码同样逐字节等于原图, 子代引用不受影响) */
         free(item->recon_y);
         item->recon_y = NULL;
-        /* 角色交换重注入项 (§7.9) 反压缩放弃 → 最终形态仍是原图,
-         * 首次 write 已按 base 计过, 跳过统计防双计 */
+        /* 角色交换重注入项 (§7.9) 反压缩放弃 → 最终形态仍是首次 base
+         * write 的产物 (默认模式原图 / --jxl-base 模式已有 .jxl),
+         * 跳过写盘与统计防双计 */
         if (!item->swapped_recompress) {
+            /* --jxl-base: 放弃图退化为 JPEG-XL 落盘 (该模式下最终形态
+             * 只允许 .cmp/.jxl 两种), output 计 jxl 大小; 落盘失败回退
+             * 原图保留语义 (output 计原图大小, 与默认口径一致) */
+            size_t jxl_written = 0;
+            if (g_compress_base_jxl) {
+                const char *aodir = output_dir ? output_dir : g_output_dir;
+                if (!aodir) aodir = item->output_dir;
+                if (aodir) jxl_written = write_abandon_jxl(item, aodir);
+            }
             g_exp_stats.orig_total   += item->orig_jpg_size;
-            g_exp_stats.output_total += item->orig_jpg_size;
-            g_exp_stats.base_images++;
+            g_exp_stats.output_total += jxl_written ? (uint64_t)jxl_written
+                                                    : item->orig_jpg_size;
+            if (jxl_written) {
+                /* --jxl-base: 放弃图已被压缩 (jxl) → 非base口径 + 无损,
+                 * 不计入 base (只有未压缩图才计为 base) */
+                g_exp_stats.nonbase_orig   += item->orig_jpg_size;
+                g_exp_stats.nonbase_output += jxl_written;
+                g_exp_stats.nonbase_images++;
+                g_exp_stats.lossless_images++;
+            } else {
+                g_exp_stats.base_images++;   /* 原图保留 = 未压缩 = base */
+                record_base_path(item);      /* base 绝对路径清单 (仅 compass) */
+            }
             g_exp_stats.fallback_images++;
             g_exp_stats.total_images++;
-            record_base_path(item);       /* base 绝对路径清单 (仅 compass) */
         }
         diff_clear_all(item);
         return 0;
@@ -277,7 +507,8 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
         return -1;
     }
 
-    /* 形态记录: base 已写成 cmp 时把 cur 的 base_path 改写为 base 的 cmp 路径 */
+    /* 形态记录: base 已写成 cmp (--jxl-base 下含 .jxl) 时把 cur 的
+     * base_path 改写为 base 的产物路径 */
     rewrite_base_path_to_cmp(item, odir);
 
     char out_path[MAX_PATH_LEN];
@@ -324,11 +555,25 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
     }
 
     /* 角色交换重注入项 (§7.9) 成功落盘: 统计净额修正——撤销首次
-     * write 的 base 口径 (output 计过原图大小、base_images++), 按
-     * 最终 cmp 形态重计; orig/total 已各计一次, 不再累加 */
+     * write 的计入, 按最终 cmp 形态重计; orig/total 已各计一次, 不再
+     * 累加。--jxl-base: 首次 base write 落盘的 .jxl 被最终 cmp 取代,
+     * 删除陈旧产物并按其实际大小修正 (默认模式首次未落盘, 基数为
+     * 原图大小)。 */
     if (item->swapped_recompress) {
-        g_exp_stats.output_total += item->diff.compressed_len - item->orig_jpg_size;
-        g_exp_stats.base_images--;
+        uint64_t stale = item->orig_jpg_size;
+        if (g_compress_base_jxl)
+            stale = remove_stale_base_jxl(item, odir);
+        g_exp_stats.output_total += (uint64_t)item->diff.compressed_len - stale;
+        if (g_compress_base_jxl) {
+            /* 首次 base write (.jxl) 已按非base口径计入: 撤销后由下方
+             * 通用行按 cmp 重计 (stale = 首次计入的 jxl 大小) */
+            g_exp_stats.nonbase_orig   -= item->orig_jpg_size;
+            g_exp_stats.nonbase_output -= stale;
+            g_exp_stats.nonbase_images--;
+            g_exp_stats.lossless_images--;
+        } else {
+            g_exp_stats.base_images--;   /* 默认模式: 撤销首次 base 计入 */
+        }
     } else {
         g_exp_stats.orig_total += item->orig_jpg_size;
         g_exp_stats.output_total += item->diff.compressed_len;

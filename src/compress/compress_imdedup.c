@@ -177,7 +177,13 @@ int compress_imdedup_process(pipe_item_t *item)
         return -1;
     }
 
+    /* base_jxl 每次流转权威化 (防角色交换重注入项残留, 见 compress_adaptive.c) */
+    item->base_jxl = 0;
+
     if (!item->diff.commands || item->diff.commands_len == 0) {
+        /* base 图 (无差量): 默认不处理; --jxl-base 开启时 JPEG-XL 压缩 */
+        if (g_compress_base_jxl)
+            return compress_base_jxl(item, filename);
         item->diff.compressed     = NULL;
         item->diff.compressed_len = 0;
         item->output_path[0]      = '\0';

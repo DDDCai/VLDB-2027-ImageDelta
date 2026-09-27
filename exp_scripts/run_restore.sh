@@ -7,7 +7,7 @@
 # 2) bench_restore (单图恢复时延基准, 箱线图统计):
 #      exp_scripts/run_restore.sh -B -d <cmp目录|单个.cmp> -o <恢复输出目录> \
 #          [-c <csv>] [-s <summary>] [-n <每图重复>] [-w <预热遍数>] \
-#          [-b <base图数|auto>]
+#          [-b <base图数|auto>] [-j]
 #
 # bench 统计两段口径 (summary 同文件两段):
 #   [含 base]   样本 = 被压缩 cmp 的单图恢复时延 + 仅作 base 的未压缩图
@@ -40,6 +40,7 @@ SUMMARY=""                  # 箱线图统计 summary (默认: <输出>/bench_su
 REPS=""                     # 每图重复次数 (默认: 1)
 WARM=""                     # 预热遍数, 0 关闭 (默认: 1)
 BASE_IMGS=""                # 仅作 base 的未压缩图张数: 空|auto = 自动解析, 或显式数字
+JXL_MODE=0                  # -j: jxl-base 模式 (同时收集并实测 .jxl base 解码恢复)
 
 # ==================== 函数定义 ====================
 
@@ -82,13 +83,18 @@ usage() {
     echo "                summary 含 base 段; 每张按 -n 重复数计样本)。"
     echo "                默认 auto: 从 <输入>/compress.log 解析, 解析不到按 0 计;"
     echo "                显式给数字则覆盖, -b 0 关闭 (仅统计 cmp)"
+    echo "  -j            [bench] jxl-base 模式: 同时收集并实测 .jxl base 的解码"
+    echo "                恢复时延 (读文件+JXL解码+落盘)。口径与默认模式同构:"
+    echo "                含 base = 全体 (cmp+jxl 实测 + 回退jpg 计 0ms, -b 即"
+    echo "                回退张数, auto 解析通常为 0); 不含 base = 非base"
+    echo "                (cmp+jxl 全实测); 另附仅 jxl 段供代价归因"
     echo "  -h            显示帮助"
     exit 0
 }
 
 # ==================== 主逻辑 ====================
 
-while getopts "d:o:Bc:s:n:w:b:h" opt; do
+while getopts "d:o:Bc:s:n:w:b:jh" opt; do
     case $opt in
         d) INPUT="$OPTARG" ;;
         o) OUT_DIR="$OPTARG" ;;
@@ -98,6 +104,7 @@ while getopts "d:o:Bc:s:n:w:b:h" opt; do
         n) REPS="$OPTARG" ;;
         w) WARM="$OPTARG" ;;
         b) BASE_IMGS="$OPTARG" ;;
+        j) JXL_MODE=1 ;;
         h) usage ;;
         *) usage ;;
     esac
@@ -132,8 +139,10 @@ if [ "${BENCH}" = 1 ]; then
     rm -rf "${OUT_DIR}"
     mkdir -p "${OUT_DIR}"
 
-    # base 图数 (仅作 base 的未压缩图, 0ms 样本): 默认 auto 从
-    # <输入>/compress.log 解析; -b <N> 显式覆盖, -b 0 关闭 (仅统计 cmp)
+    # base 图数 (0ms 样本, 仅计入含 base 口径): 默认 auto 从
+    # <输入>/compress.log 解析; -b <N> 显式覆盖, -b 0 关闭 (仅统计实测)。
+    # -j (jxl-base 模式) 下含义 = 回退保留原图张数 (JXL 编码失败回退,
+    # 即压缩日志的 Base图片数, 通常为 0); cmp + jxl 均为实测样本
     BASE_N=0
     BASE_SRC=""
     if [ -z "${BASE_IMGS}" ] || [ "${BASE_IMGS}" = "auto" ]; then
@@ -159,9 +168,10 @@ if [ "${BENCH}" = 1 ]; then
     if [ -n "${SUMMARY}" ]; then BENCH_CMD+=(-s "${SUMMARY}"); fi
     if [ -n "${REPS}" ]; then BENCH_CMD+=(-n "${REPS}"); fi
     if [ -n "${WARM}" ]; then BENCH_CMD+=(-w "${WARM}"); fi
+    if [ "${JXL_MODE}" = 1 ]; then BENCH_CMD+=(-j); fi
     if [ "${BASE_N}" -gt 0 ]; then BENCH_CMD+=(-b "${BASE_N}"); fi
 
-    echo "模式: bench_restore (单图恢复时延基准)"
+    echo "模式: bench_restore (单图恢复时延基准)$( [ "${JXL_MODE}" = 1 ] && echo ' [jxl-base 模式]' )"
     echo "输入: ${INPUT}"
     echo "输出: ${OUT_DIR}"
     echo "base 图: ${BASE_N} 张 (仅作 base 的未压缩图, 计 0ms; 来源: ${BASE_SRC})"
@@ -194,11 +204,13 @@ else
 
     echo "[2/2] 统计..."
     cmp_count=$(find "${INPUT}" -name '*.cmp' 2>/dev/null | wc -l)
+    jxl_count=$(find "${INPUT}" -name '*.jxl' 2>/dev/null | wc -l)
     jpg_count=$(find "${OUT_DIR}" -name '*.jpg' | wc -l)
 
     echo ""
     echo "  ┌───────────────────────────────────────────────┐"
     echo "  │ CMP 输入数:   ${cmp_count}"
+    echo "  │ JXL 输入数:   ${jxl_count}"
     echo "  │ 恢复 JPG 数:  ${jpg_count}"
     echo "  └───────────────────────────────────────────────┘"
     echo ""

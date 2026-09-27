@@ -21,6 +21,9 @@ edit ∈ {reencode-none,corner,small,large} = 编辑面积 0% / 3% / 10% / 25%
         色条默认水平横放, 各指标色条等长 (长度 = CBAR_FIG['bar_length'], 与热力图绘制区等宽)
     同指标的图跨方法共用一套 colorbar 范围 (UNIFY_RANGE, 默认开启), 便于横向比较方法;
     需要每张图各自自适应时用 --no-unify-range (此时 colorbar 图按方法各出一张)。
+    panels 拼图 (PANELS, 默认开启): 把指定 (方法, 指标) 的热力图水平并排成一张
+        panels.{png,pdf}  (默认依次为 imdedup-recall / compass-recall / compass-reduction)
+        各子图顶边写标题说明内容; 共享 y 轴刻度与两轴标签 (y 标签在最左, x 标签整幅居中)。
 
 指标口径:
     reduction = 100 - 压缩率 (默认"整体压缩率"含 base 图; --nonbase 改用"非Base压缩率")
@@ -96,17 +99,17 @@ INVERT_Y = True                      # 纵轴自下而上递增 (q=0 在底部, 
 CELL_GRID_COLOR = "white"            # 格子分隔线颜色 (在格子边界上画)
 CELL_GRID_LW = 1.6                   # 格子分隔线宽
 XLABEL = "Edit Area"                 # 横轴: 叠加图案占图面积的比例 (刻度 0%/3%/10%/25%)
-YLABEL = "Quality Drop"              # 纵轴: 图像质量下降幅度 q (0/5/10/20)
+YLABEL = "Quality Degradation"              # 纵轴: 图像质量下降幅度 q (0/5/10/20)
 # 备选 (由长到短, 换一行即可): "Quality Degradation" (原) / "Quality Loss" / "Degradation"
 # 建议与正文/图注保持一致; 若正文用 q 描述, 也可直接用 "q" 并把刻度写成 0/5/10/20
 # 以下字号均由 FONT_SIZE (基准字号) 按比例派生: 改 FONT_SIZE 即可整体缩放图内文字;
 # 只想单独调某一类文字时, 直接改对应系数的行 (比例基于 FONT_SIZE=11 时的原值标定)。
-XLABEL_FONTSIZE = 1.09 * FONT_SIZE   # 横轴标签
-YLABEL_FONTSIZE = 1.09 * FONT_SIZE   # 纵轴标签
+XLABEL_FONTSIZE = 1 * FONT_SIZE   # 横轴标签
+YLABEL_FONTSIZE = 1 * FONT_SIZE   # 纵轴标签
 TITLE_ENABLE = False                 # 是否绘制图标题 (默认不出, 便于论文排版自行加标题)
 TITLE_FONTSIZE = 1.14 * FONT_SIZE
 TITLE_PAD = 10.0
-TICK_FONTSIZE = 0.95 * FONT_SIZE     # 刻度标签 (0%/3%/... 与 0/5/10/20)
+TICK_FONTSIZE = 1 * FONT_SIZE     # 刻度标签 (0%/3%/... 与 0/5/10/20)
 TICK_LENGTH = 3.5
 TICK_WIDTH = 0.8
 SPINE_LINEWIDTH = 0.8                # 坐标轴边框线宽
@@ -122,6 +125,19 @@ CBAR_FIG = dict(enable=True,
                 bar_length=4.5,                  # 色条长度 (inch; 各指标固定同值 => 所有图等长)
                 bar_thickness=0.22,              # 色条粗细 (inch)
                 tick_side="bottom")              # 刻度/标签所在边 (横条: bottom/top, 竖条: left/right)
+
+# ---------------- panels 拼图 (多张热力图并排成一张, 共享两轴标签) ----------------
+PANELS = [                           # 依次排列的子图: (方法目录名, 指标键); 空列表 = 不出图
+    ("imdedup", "recall"),
+    ("compass", "recall"),
+    ("compass", "reduction"),
+]
+PANELS_NAME = "panels"               # 输出文件名主干 => plot/panels.{png,pdf}
+PANELS_TITLE_FMT = "{method}\n[{metric}]"   # 子图标题模板 ({method}=方法显示名, {metric}=指标名)
+PANELS_TITLE_ENABLE = True           # 是否在各子图顶边画标题
+PANELS_TITLE_FONTSIZE = 1 * FONT_SIZE   # 标题字号 (过宽时自动等比缩小, 见 fit_panels_titles)
+PANELS_TITLE_PAD = 10.0               # 标题与热力图顶边的距离 (pt)
+PANELS_GAP_IN = 0.15                 # 相邻子图之间的水平间隙 (inch; 仅白线分隔, 越小越紧凑)
 
 # ---------------- 格子内数值标注 ----------------
 VALUE_SHOW = True                    # 是否在格子里标注数值
@@ -147,8 +163,8 @@ COMPRESS_ROOT = "compress_results"   # 报告根目录 (位于 --results 下)
 INPUT_DIR_DEFAULT = "~/data/syn_oi/dct"   # 数据集根目录 (其下为 16 个 target 文件夹)
 
 METHODS = [                          # (方法目录名, 显示名; 顺序即出图顺序)
-    ("compass", "Compass"),
-    ("imdedup", "IMDedup"),
+    ("compass", "ImageDelta"),
+    ("imdedup", "imDedup"),
 ]
 METRICS = [                          # (指标键, 出图文件名主干; 顺序即出图顺序)
     ("recall", "recall"),
@@ -354,8 +370,12 @@ def fmt_value(v: float) -> str:
     return f"{n}"
 
 
-def draw_heatmap(ax, mat, title, vmin, vmax):
-    """在 ax 上画 4x4 热力图 (格子为正方形, 格子内标注数值), 返回 imshow 句柄。"""
+def draw_heatmap(ax, mat, title, vmin, vmax, show_xlabel: bool = True,
+                 show_ylabel: bool = True):
+    """在 ax 上画 4x4 热力图 (格子为正方形, 格子内标注数值), 返回 imshow 句柄。
+
+    show_xlabel/show_ylabel=False 供 panels 拼图共享轴标签时使用 (标签只在其中一张上画)。
+    """
     xlabels = [disp for _, disp in EDITS]
     ylabels = [str(q) for q in ROW_Q]
 
@@ -364,8 +384,10 @@ def draw_heatmap(ax, mat, title, vmin, vmax):
     ax.set_xticklabels(xlabels, fontsize=TICK_FONTSIZE)
     ax.set_yticks(range(len(ylabels)))
     ax.set_yticklabels(ylabels, fontsize=TICK_FONTSIZE)
-    ax.set_xlabel(XLABEL, fontsize=XLABEL_FONTSIZE)
-    ax.set_ylabel(YLABEL, fontsize=YLABEL_FONTSIZE)
+    if show_xlabel:
+        ax.set_xlabel(XLABEL, fontsize=XLABEL_FONTSIZE)
+    if show_ylabel:
+        ax.set_ylabel(YLABEL, fontsize=YLABEL_FONTSIZE)
     if TITLE_ENABLE:
         ax.set_title(title, fontsize=TITLE_FONTSIZE, pad=TITLE_PAD)
     if INVERT_Y:
@@ -427,6 +449,64 @@ def plot_figure(mat, title, out_base: Path, vmin: float, vmax: float, show: bool
     fig, ax = plt.subplots(figsize=figsize)
     draw_heatmap(ax, mat, title, vmin, vmax)
     fig.subplots_adjust(**margins)
+    save_fig(fig, out_base, show)
+
+
+def panels_layout(n_panels: int):
+    """panels 拼图的画布尺寸与 subplots_adjust 边距。
+
+    各子图与单张热力图同尺寸 (4 x 4 格, 格边长 = CELL_SIZE), 之间只留 PANELS_GAP_IN,
+    故整幅图与单图一样紧凑; 顶部标题、底部共享 x 标签由紧包围盒兜住。
+    """
+    w_data = len(EDITS) * CELL_SIZE
+    h_data = len(ROW_Q) * CELL_SIZE
+    w_all = n_panels * w_data + (n_panels - 1) * PANELS_GAP_IN
+    fig_w = PAD_LEFT_IN + w_all + PAD_RIGHT_IN
+    fig_h = PAD_BOTTOM_IN + h_data + PAD_TOP_IN
+    margins = dict(left=PAD_LEFT_IN / fig_w,
+                   right=(PAD_LEFT_IN + w_all) / fig_w,
+                   bottom=PAD_BOTTOM_IN / fig_h,
+                   top=(PAD_BOTTOM_IN + h_data) / fig_h,
+                   wspace=PANELS_GAP_IN / w_data)
+    return (fig_w, fig_h), margins
+
+
+def fit_panels_titles(fig, axes, keep: float = 0.98):
+    """标题过宽时会与相邻子图标题相碰: 按子图宽度统一等比缩小字号。
+
+    三个标题取同一缩放比 (而非各自缩放), 保证字号一致、看起来齐整。
+    """
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    scale = 1.0
+    for ax in axes:
+        w_ax = ax.get_window_extent(r).width
+        bb = ax.title.get_window_extent(r)
+        if w_ax > 0 and bb.width > 0:
+            scale = min(scale, keep * w_ax / bb.width)
+    if scale < 1.0:
+        for ax in axes:
+            ax.title.set_fontsize(ax.title.get_fontsize() * scale)
+
+
+def plot_panels(jobs, out_base: Path, show: bool):
+    """把多张热力图水平并排成一张 panels 图 (共享 y 轴刻度与 x/y 轴标签)。
+
+    jobs = [(标题, 矩阵, vmin, vmax)]; 标题写在各自图头 (顶边);
+    两轴标签只出现一次: y 轴标签在最左子图, x 轴标签居中于整幅图底部。
+    """
+    n = len(jobs)
+    figsize, margins = panels_layout(n)
+    fig, axes = plt.subplots(1, n, figsize=figsize, sharey=True)
+    for k, (ax, (title, mat, vmin, vmax)) in enumerate(zip(np.atleast_1d(axes), jobs)):
+        draw_heatmap(ax, mat, title, vmin, vmax,
+                     show_xlabel=False, show_ylabel=(k == 0))   # 轴标签共享, 只画一次
+        if PANELS_TITLE_ENABLE:
+            ax.set_title(title, fontsize=PANELS_TITLE_FONTSIZE, pad=PANELS_TITLE_PAD)
+    fig.subplots_adjust(**margins)
+    if PANELS_TITLE_ENABLE:                     # 标题过宽时整体缩字号 (相邻标题不相碰)
+        fit_panels_titles(fig, np.atleast_1d(axes))
+    fig.supxlabel(XLABEL, fontsize=XLABEL_FONTSIZE)             # 共享 x 轴标签 (整幅居中)
     save_fig(fig, out_base, show)
 
 
@@ -529,6 +609,8 @@ def list_style():
                  "YLABEL_FONTSIZE", "TITLE_ENABLE", "TITLE_FONTSIZE", "TITLE_PAD",
                  "TICK_FONTSIZE", "TICK_LENGTH", "TICK_WIDTH", "SPINE_LINEWIDTH",
                  "CBAR_LABEL_FONTSIZE", "CBAR_TICK_FONTSIZE", "CBAR_FIG",
+                 "PANELS", "PANELS_NAME", "PANELS_TITLE_FMT", "PANELS_TITLE_ENABLE",
+                 "PANELS_TITLE_FONTSIZE", "PANELS_TITLE_PAD", "PANELS_GAP_IN",
                  "VALUE_SHOW", "VALUE_COMPACT", "VALUE_FMT", "VALUE_FONTSIZE",
                  "VALUE_DARK_LUM",
                  "VALUE_STROKE_LW", "VALUE_NA", "VALUE_NA_COLOR", "VALUE_NA_FONTSIZE",
@@ -656,6 +738,28 @@ def main():
 
     # colorbar 图统一画布出图 (各色条等长、整图尺寸一致, 排版对齐用)
     plot_colorbars(cbar_jobs, args.show)
+
+    # ---- panels 拼图: 按 PANELS 指定次序把热力图并排成一张 (共享 y 轴刻度与两轴标签);
+    #      范围口径与同一张单图一致 (UNIFY_RANGE 时同指标跨方法共用一套范围) ----
+    if PANELS:
+        label_by_key = dict(methods)
+        jobs = []
+        for key, metric in PANELS:
+            if key not in mats_by_method:
+                print(f"[警告] panels: 跳过未绘制的方法 '{key}'", file=sys.stderr)
+                continue
+            if metric not in METRIC_META:
+                print(f"[警告] panels: 跳过未知指标 '{metric}'", file=sys.stderr)
+                continue
+            meta = METRIC_META[metric]
+            vmin, vmax = (merge_range(mats_by_method, metric, method_keys) if UNIFY_RANGE
+                          else merge_range(mats_by_method, metric, [key]))
+            jobs.append((PANELS_TITLE_FMT.format(method=label_by_key[key], metric=meta["cbar"]),
+                         mats_by_method[key][metric], vmin, vmax))
+        if jobs:
+            plot_panels(jobs, out_dir / PANELS_NAME, args.show)
+        else:
+            print("[警告] panels: 没有可画的子图", file=sys.stderr)
 
     # ---- 文本校验表 ----
     for key, label in methods:

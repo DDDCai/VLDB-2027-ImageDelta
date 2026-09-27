@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""summarize_abs_delta.py — abs_delta 实验统计数据汇总 (3 数据集 x 8 方法)
+"""summarize_abs_delta.py — abs_delta 实验统计数据汇总 (3 数据集 x 9 方法)
 
 本脚本自包含: 报告解析与结果发现逻辑全部在本文件内实现 (不 import
 realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
@@ -18,15 +18,27 @@ realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
     6. 量化扫描            compass q2-6,10 / jls near1-5,9 / dlpr q1-5 的
                             reduction 率 / 平均每像素误差 / 带 base psnr 1% 分位
     7. psnr 箱线图数据 (含 base 口径: 仅作 base 的未压缩/回退保留图按无损 100 dB
-                            计入, 即 iqa 报告 '含 base 统计' 段; 报告无该段时记 N/A)
+                           计入, 即 iqa 报告 '含 base 统计' 段; 报告无该段时记 N/A)
     8. 恢复时延箱线图数据 (含 base 口径: 仅作 base 的未压缩/回退保留图时延计 0 ms,
-                            即 bench summary 的不带前缀键; 报告无该段时记 N/A)
+                           即 bench summary 的不带前缀键; 报告无该段时记 N/A)
+    9. 最大误差值 max|Δ| (hist.csv 实测; 无损方法记 0) 与 非base 图占比
+       (= 非base 图数 / 该次运行输入图数; 非base 图数优先取压缩报告的图片统计字段:
+        compass/imdedup 的 非Base图片数, 重压缩工具 xdelta/jxl/jls/dlpr 的 实际重压缩数,
+        只给 base 时按 总图数 - base 图数 补出; pxdedup/mlic 报告无该字段则退回 iqa
+        非base 样本数)。分母 = 报告的 总图片数/总文件数, 缺时用 iqa 含 base 样本数,
+        再缺用 DATASET_TOTAL_IMGS。注意这是非base 图数占比, 不是 dedup 的 recall。
 
 
 方法代表设置 (与 plot/plot_abs_delta.py 一致):
     compass q10 / pxdedup q5 / jxl / imdedup / xdelta / jls near9 / mlic q6 / dlpr q5
+    + compass-jxl (compass 的 --jxl-base 变体, 设置同为 q10; 见下方布局说明)
 
 abs_delta 目录布局 (各方法结果根: <root>/<数据集>/<方法>/):
+    compass-jxl   变体方法 (jxl_base.sh, --jxl-base): 结果根目录名是
+                  <数据集>/jxl-base/ 而非方法名, 内部布局与 compass 完全相同
+                  (compress_results/q10/<时间戳>+compass+auto.txt,
+                  restore_results/q10/summary.txt, iqa_results/q10/psnr/summary.txt,
+                  abs_delta_results/q10/hist.csv); 变体映射见 METHOD_RESULT_DIRS
     compass/jls   量化为一级目录: compress_results/<q10|near9>/*.txt,
                   restore_results/<q10|near9>/summary.txt,
                   iqa_results/<q10|near9>/<指标>/summary.txt
@@ -39,8 +51,9 @@ abs_delta 目录布局 (各方法结果根: <root>/<数据集>/<方法>/):
     压缩报告名    形如 <时间戳>+<工具>.txt, 按各方法工具名过滤后取最新一份
 
 输出 (默认写本目录):
-    summary_abs_delta.txt            人类可读汇总 (7 段表 + 注意事项 + 数据源清单;
-                                     [7] = 含 base 口径 psnr, 供绘图脚本可选读取)
+    summary_abs_delta.txt            人类可读汇总 (9 段表 + 注意事项 + 数据源清单;
+                                     [7] = 含 base 口径 psnr, [9] = 最大误差值 max|Δ|
+                                     与非base 图占比, 供绘图脚本可选读取)
     psnr_box_nonbase.csv             质量箱线图数据 (行 = 数据集,方法; 列 = 分位统计)
     latency_box_nonbase.csv          时延箱线图数据
     reduction.csv                    reduction 率
@@ -76,11 +89,18 @@ METHODS: list[tuple[str, int | None]] = [
     ("imdedup", None),
     ("pxdedup", 5),
     ("compass", 10),
+    ("compass-jxl", 10),                     # 变体: 结果目录 jxl-base/ (--jxl-base)
     ("jxl", None),
     ("jls", 9),                              # 目录名 near9
     ("dlpr", 5),                             # 文件名 q5.*
     ("mlic", 6),
 ]
+
+# 变体方法 (方法名与结果目录名 / 报告工具名不一致时登记):
+#   compass-jxl = compass 的 --jxl-base 变体 (jxl_base.sh), 结果落在 <数据集>/jxl-base/
+#   下 (而非 <数据集>/compass/), 但报告名/量化目录仍沿用基础方法 compass。
+METHOD_RESULT_DIRS = {"compass-jxl": "jxl-base"}     # 方法名 -> 结果根目录名 (缺省 = 方法名)
+METHOD_TOOL_KEYS = {"compass-jxl": "compass"}        # 方法名 -> 报告识别/量化命名的工具名
 
 # 量化扫描: 各方法在多个量化/质量等级下的 reduction / 平均像素误差 / 带 base psnr 1% 分位
 SWEEP_METHODS: list[tuple[str, list[int]]] = [
@@ -127,6 +147,14 @@ TINY_DATASET_PIXELS = {                      # tiny 子集 (mlic/dlpr 的压缩/
 }
 TINY_METHODS = {"dlpr", "mlic"}
 
+# 数据集总图数 (与各实验脚本的 iqa -b / jxl_base.sh 的 DATASET_TOTAL_IMGS 同源):
+# 仅作 [9] 段"非base 图占比"分母的兜底 (压缩报告与 iqa 都没给出图数时才用)
+DATASET_TOTAL_IMGS = {
+    "mix": 285133,
+    "imagepulsev2": 226118,
+    "seed-data-edit": 204408,
+}
+
 BOX_KEYS = ("min", "p1", "p10", "q1", "median", "q3", "p90", "p99", "max", "mean")
 
 # ============================================================================
@@ -142,6 +170,13 @@ RE_RATIO_NB = re.compile(r"^非Base压缩率:\s*([\d.]+)%", re.M)
 RE_THROUGHPUT = re.compile(r"^总吞吐:\s*([\d.]+)\s*MB/s", re.M)
 RE_INPUT_PATH = re.compile(r"^输入路径:\s*(\S+)", re.M)
 RE_TOTAL_IMGS = re.compile(r"^(?:总图片数|总文件数):\s*(\d+)", re.M)
+# 图片统计段的 base / 非base 图数 (各工具字段名不同, 含义一致: 图被真正压缩了还是原样保留):
+#   compass / imdedup : 总图片数 + Base图片数 + 非Base图片数 (+ 未压缩图片数 = Base图片数)
+#   重压缩工具 (xdelta/jxl/jls/dlpr): 总文件数 + 实际重压缩数 + 回退保留原文件数
+RE_NONBASE_IMGS = re.compile(r"^非Base图片数:\s*(\d+)", re.M)
+RE_RECOMPRESSED_IMGS = re.compile(r"^实际重压缩数:\s*(\d+)", re.M)
+RE_BASE_IMGS = re.compile(r"^Base图片数:\s*(\d+)", re.M)
+RE_FALLBACK_IMGS = re.compile(r"^回退保留原文件?数:\s*(\d+)", re.M)
 RE_REPORT_TIME = re.compile(r"^(\d{8})_(\d{6})")
 
 # bench summary: 普通键 = 含 base 口径; nonbase_ 前缀 = 不含 base 口径
@@ -171,16 +206,31 @@ RE_DIFF_SUMMARY = re.compile(r"汇总:\s*(\d+)\s*文件,\s*(\d+)\s*相同,\s*(\d
 # ============================================================================
 
 def parse_compress_report(path: Path) -> dict | None:
-    """压缩报告 -> 大小/压缩率/吞吐/输入路径 等原始字段 (缺项为 None)。"""
+    """压缩报告 -> 大小/压缩率/吞吐/图片统计 等原始字段 (缺项为 None)。
+
+    图片统计: total_imgs = 输入图数 (总图片数/总文件数), nonbase_imgs = 非base 图数
+    (非Base图片数 / 实际重压缩数), base_imgs = base 图数 (Base图片数 / 回退保留原文件数)。
+    只给 base 而不给 nonbase 的报告 (如 xdelta) 由 nonbase = total - base 补出。
+    """
     text = path.read_text(encoding="utf-8", errors="replace")
 
     def g(rx):
         return float(m.group(1)) if (m := rx.search(text)) else None
 
+    def gi(rx):
+        return int(m.group(1)) if (m := rx.search(text)) else None
+
     input_mb = g(RE_INPUT_MB)
     out_mb = g(RE_OUTPUT_MB)
     if input_mb is None or (out_mb is None and g(RE_OUTPUT_INCL_INDEX_MB) is None):
         return None
+    total_imgs = gi(RE_TOTAL_IMGS)
+    nonbase_imgs = next((v for v in (gi(RE_NONBASE_IMGS), gi(RE_RECOMPRESSED_IMGS))
+                         if v is not None), None)
+    base_imgs = next((v for v in (gi(RE_BASE_IMGS), gi(RE_FALLBACK_IMGS))
+                      if v is not None), None)
+    if nonbase_imgs is None and base_imgs is not None and total_imgs is not None:
+        nonbase_imgs = total_imgs - base_imgs
     return dict(
         input_mb=input_mb,
         output_mb=out_mb,
@@ -190,7 +240,9 @@ def parse_compress_report(path: Path) -> dict | None:
         ratio_nonbase=g(RE_RATIO_NB),
         throughput=g(RE_THROUGHPUT),
         input_path=(m.group(1) if (m := RE_INPUT_PATH.search(text)) else ""),
-        total_imgs=(int(m.group(1)) if (m := RE_TOTAL_IMGS.search(text)) else None),
+        total_imgs=total_imgs,
+        nonbase_imgs=nonbase_imgs,
+        base_imgs=base_imgs,
     )
 
 
@@ -210,13 +262,15 @@ def parse_diff_summary(path: Path) -> tuple[int, int, int, int] | None:
 
 
 def parse_abs_delta_hist(path: Path) -> dict:
-    """abs_delta hist.csv -> {abs_sum_y, abs_sum_all, pixels_y, pixels_all}。
+    """abs_delta hist.csv -> {abs_sum_y, abs_sum_all, pixels_y, pixels_all, max_y, max_all}。
 
     表头: abs_diff,count_y,count_all; 逐行累加 Σ(|Δ| x 像素数) 与像素数:
         abs_sum_*  = 误差绝对值总和 (Y 平面 / 全平面 Y+Cb+Cr)
         pixels_*   = 该直方图覆盖的像素数 (= 被压缩 cmp 图, 不含未压缩 base 图)
+        max_*      = 出现过的最大的 |Δ| (该行计数 > 0 才算; 即误差上界的实测值)
     """
     abs_sum_y = abs_sum_all = pixels_y = pixels_all = 0
+    max_y = max_all = 0
     with path.open(newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             d = int(row["abs_diff"])
@@ -226,8 +280,12 @@ def parse_abs_delta_hist(path: Path) -> dict:
             abs_sum_all += d * ca
             pixels_y += cy
             pixels_all += ca
+            if cy:
+                max_y = max(max_y, d)
+            if ca:
+                max_all = max(max_all, d)
     return dict(abs_sum_y=abs_sum_y, abs_sum_all=abs_sum_all,
-                pixels_y=pixels_y, pixels_all=pixels_all)
+                pixels_y=pixels_y, pixels_all=pixels_all, max_y=max_y, max_all=max_all)
 
 
 def parse_iqa_quality(path: Path) -> dict | None:
@@ -279,6 +337,16 @@ def quant_dir(key: str, quant: int | None) -> str:
     return f"near{quant}" if key == "jls" else f"q{quant}"
 
 
+def method_result_dir(key: str) -> str:
+    """方法的结果根目录名 (<root>/<数据集>/<目录名>/): 变体方法覆写, 缺省 = 方法名。"""
+    return METHOD_RESULT_DIRS.get(key, key)
+
+
+def method_tool_key(key: str) -> str:
+    """报告名过滤 / 量化目录命名用的工具名: 变体方法沿用其基础方法。"""
+    return METHOD_TOOL_KEYS.get(key, key)
+
+
 def pick_newest(paths, prefer_re) -> Path | None:
     """候选文件里挑名字最大者 (报告名以 <时间戳>+ 开头, 名字序即时间序)。"""
     cand = [p for p in paths if p.is_file() and p.stat().st_size > 0]
@@ -298,21 +366,23 @@ def _pick_tool_report(d: Path, key: str) -> Path | None:
 
 def find_compress_report(root: Path, ds: str, key: str, quant: int | None) -> Path | None:
     """压缩报告: 先试 <量化>/ 子目录 (compass q10/, jls near9/, dlpr q5/, mlic q6/),
-    缺该子目录或其中无报告时回退平铺布局 (pxdedup/xdelta/imdedup/jxl)。"""
-    base = root / ds / key / COMPRESS_DIRNAME
+    缺该子目录或其中无报告时回退平铺布局 (pxdedup/xdelta/imdedup/jxl)。
+    结果目录与报告工具名都经变体映射 (compass-jxl -> jxl-base/ + compass 报告)。"""
+    base = root / ds / method_result_dir(key) / COMPRESS_DIRNAME
+    tk = method_tool_key(key)
     if quant is not None:
-        p = _pick_tool_report(base / quant_dir(key, quant), key)
+        p = _pick_tool_report(base / quant_dir(tk, quant), tk)
         if p is not None:
             return p
-    return _pick_tool_report(base, key)
+    return _pick_tool_report(base, tk)
 
 
 def find_restore_summary(root: Path, ds: str, key: str, quant: int | None) -> Path | None:
     """恢复时延 summary: 依次试 <q|near><N>.txt (dlpr/mlic/pxdedup) ->
     <q|near><N>/summary.txt (compass/jls) -> summary.txt (无量化方法)。"""
-    base = root / ds / key / RESTORE_DIRNAME
-    cands = [base / f"{quant_dir(key, quant)}.txt",
-             base / quant_dir(key, quant) / SUMMARY_NAME] if quant is not None else []
+    base = root / ds / method_result_dir(key) / RESTORE_DIRNAME
+    qd = quant_dir(method_tool_key(key), quant)
+    cands = [base / f"{qd}.txt", base / qd / SUMMARY_NAME] if quant is not None else []
     cands.append(base / SUMMARY_NAME)
     return next((p for p in cands if p.is_file()), None)
 
@@ -320,10 +390,11 @@ def find_restore_summary(root: Path, ds: str, key: str, quant: int | None) -> Pa
 def find_iqa_quality(root: Path, ds: str, key: str, quant: int | None) -> Path | None:
     """psnr 报告: 依次试 <q|near><N>/psnr/summary.txt (compass/jls) ->
     psnr/<q|near><N>.txt (dlpr/mlic/pxdedup) -> psnr/summary.txt (无量化方法)。"""
-    iqa_root = root / ds / key / IQA_DIRNAME
+    iqa_root = root / ds / method_result_dir(key) / IQA_DIRNAME
+    qd = quant_dir(method_tool_key(key), quant)
     if quant is not None:
-        cands = [iqa_root / quant_dir(key, quant) / QUALITY_METRIC / SUMMARY_NAME,
-                 iqa_root / QUALITY_METRIC / f"{quant_dir(key, quant)}.txt"]
+        cands = [iqa_root / qd / QUALITY_METRIC / SUMMARY_NAME,
+                 iqa_root / QUALITY_METRIC / f"{qd}.txt"]
     else:
         cands = [iqa_root / QUALITY_METRIC / SUMMARY_NAME]
     return next((p for p in cands if p.is_file()), None)
@@ -332,8 +403,9 @@ def find_iqa_quality(root: Path, ds: str, key: str, quant: int | None) -> Path |
 def find_abs_delta_hist(root: Path, ds: str, key: str, quant: int | None) -> Path | None:
     """|Δ| 直方图: 依次试 <q|near><N>/hist.csv (compass/jls/dlpr/mlic) ->
     hist.csv (pxdedup 平铺); 无损方法无此目录, 返回 None。"""
-    base = root / ds / key / ABS_DELTA_DIRNAME
-    cands = [base / quant_dir(key, quant) / "hist.csv"] if quant is not None else []
+    base = root / ds / method_result_dir(key) / ABS_DELTA_DIRNAME
+    qd = quant_dir(method_tool_key(key), quant)
+    cands = [base / qd / "hist.csv"] if quant is not None else []
     cands.append(base / "hist.csv")
     return next((p for p in cands if p.is_file() and p.stat().st_size > 0), None)
 
@@ -395,6 +467,16 @@ class Cell:
     mae_within: float = math.nan             # 对照: Σ|Δ|_all / hist 覆盖像素数
 
     tiny: bool = False
+    # 图片覆盖统计 (非base 图占比用; 详见 [9] 段说明)
+    total_imgs: float = math.nan             # 该次运行的输入图数 (报告 总图片数/总文件数)
+    nonbase_imgs: float = math.nan           # 非base 图数 (压缩报告; 缺字段时为 nan)
+    base_imgs: float = math.nan              # base 图数 (原图保留 / 回退保留原文件)
+    nonbase_ratio: float = math.nan          # 非base 图占比 (%) = 非base 图数 / 输入图数
+    nonbase_src: str = ""                    # 非base 计数的来源 (compress / iqa)
+    # 最大误差值 (hist.csv 实测最大 |Δ|)
+    max_abs_all: float = math.nan            # 全平面 Y+Cb+Cr
+    max_abs_y: float = math.nan              # Y 平面
+
     paths: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)   # [(类别, 文本)]; 类别: quality/latency/data
 
@@ -435,6 +517,13 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
             num_mb, c.index_counted = c.output_mb, False
         c.reduction = 100.0 * (1.0 - num_mb / rep["input_mb"])
         c.reduction_noindex = 100.0 * (1.0 - c.output_mb / rep["input_mb"])
+        # 图片覆盖统计 (压缩报告口径): 非base 图数 / base 图数 / 输入图数 ([9] 段)
+        c.total_imgs = (float(rep["total_imgs"]) if rep["total_imgs"] is not None
+                        else math.nan)
+        c.nonbase_imgs = (float(rep["nonbase_imgs"]) if rep["nonbase_imgs"] is not None
+                          else math.nan)
+        c.base_imgs = (float(rep["base_imgs"]) if rep["base_imgs"] is not None
+                       else math.nan)
         if "tiny_datasets" in (rep["input_path"] or ""):
             c.tiny = True
             c.notes.append(("data", f"压缩输入为 tiny 子集 ({rep['total_imgs']} 张), "
@@ -496,6 +585,26 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
             cnt = c.diff[0]
         c.psnr_count = int(cnt) if cnt is not None else None
 
+    # ---- 非base 图占比 ([9] 段): 非base 图数 / 该次运行的输入图数 ----
+    #   分子优先用压缩报告 (非Base图片数 / 实际重压缩数; 只给 base 的报告已在解析里补出),
+    #   报告无这些字段 (pxdedup / mlic) 时退回 iqa 的非base 样本数;
+    #   分母优先用报告的输入图数 (总图片数 / 总文件数), 否则 iqa 含 base 样本数,
+    #   再否则用数据集注册总图数 (与各实验脚本 iqa -b 同源, 仅兜底)。
+    if math.isfinite(c.nonbase_imgs):
+        c.nonbase_src = "compress"
+    elif c.psnr_count is not None:
+        c.nonbase_imgs, c.nonbase_src = float(c.psnr_count), "iqa"
+    if not math.isfinite(c.total_imgs):
+        if c.psnr_base_count is not None:
+            c.total_imgs = float(c.psnr_base_count)
+        elif ds in DATASET_TOTAL_IMGS:
+            c.total_imgs = float(DATASET_TOTAL_IMGS[ds])
+    if (math.isfinite(c.nonbase_imgs) and math.isfinite(c.total_imgs)
+            and c.total_imgs > 0):
+        c.nonbase_ratio = 100.0 * c.nonbase_imgs / c.total_imgs
+    else:
+        c.notes.append(("data", "缺非base 图数 / 输入图数, [9] 段的非base 图占比记 N/A"))
+
     # ---- 平均每像素误差: hist.csv 总误差和 / 数据集总像素数 ----
     c.total_pixels = float(TINY_DATASET_PIXELS[ds] if key in TINY_METHODS
                            else DATASET_PIXELS[ds])
@@ -508,6 +617,8 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
         c.hist_pixels_all = float(h["pixels_all"])
         c.mae_per_pixel = c.abs_sum_all / c.total_pixels
         c.mae_y_per_pixel = c.abs_sum_y / c.total_pixels
+        c.max_abs_all = float(h["max_all"])          # 实测最大 |Δ| ([9] 段)
+        c.max_abs_y = float(h["max_y"])
         if c.hist_pixels_all:
             c.mae_within = c.abs_sum_all / c.hist_pixels_all
     elif key in LOSSLESS_METHODS:
@@ -515,6 +626,7 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
         c.abs_sum_y = c.abs_sum_all = 0.0
         c.hist_pixels_all = 0.0
         c.mae_per_pixel = c.mae_y_per_pixel = c.mae_within = 0.0
+        c.max_abs_all = c.max_abs_y = 0.0
         c.notes.append(("error", "无 abs_delta_results (无损), 误差按 0 计"))
     else:
         c.notes.append(("error", f"缺少 abs_delta hist.csv: "
@@ -590,10 +702,12 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L: list[str] = []
     W = 118
     L.append("=" * W)
-    L.append("abs_delta 统计数据汇总 (非 base 口径; [7]/[8] 为含 base 口径) — 3 数据集 x 8 方法")
+    L.append("abs_delta 统计数据汇总 (非 base 口径; [7]/[8] 为含 base 口径) — 3 数据集 x 9 方法")
     L.append(f"数据根目录: {root}")
     L.append("方法代表设置: compass q10 / pxdedup q5 / jxl / imdedup / xdelta / "
              "jls near9 / mlic q6 / dlpr q5")
+    L.append("            + compass-jxl (ImageDelta+J-XL, compass 的 --jxl-base 变体, 同为 q10; "
+             "结果目录 <数据集>/jxl-base/, 口径见 [注意事项] 7)")
     L.append("口径: psnr = iqa 非失真统计段 (仅被压缩/恢复图, 不计 base); "
              "含 base 对照见 [7] (base 图按无损计入);")
     L.append("      时延 = bench nonbase 段; 含 base 对照见 [8] (base 图时延计 0 ms);")
@@ -616,7 +730,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             cnt = c.psnr_count if c.psnr_count is not None else "-"
             tag = (f"  [{cnt}]" + (" [无损]" if c.lossless else "")
                    + (" [tiny]" if c.tiny else ""))
-            L.append(f"   {c.method:<9}{stat}{tag}")
+            L.append(f"   {c.method:<12}{stat}{tag}")
             for kind, s in c.notes:
                 if kind in ("quality", "data"):
                     L.append(f"      ! {s}")
@@ -625,43 +739,43 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     # ---- 2) reduction 率 ----
     L.append("[2] reduction 率 (%) — 主口径含指纹索引; 对照列不含任何索引")
     L.append("-" * W)
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             mark = "*" if (c.index_counted and math.isfinite(c.reduction)) else " "
             row += f"{_fnum(c.reduction, '.2f') + mark:>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("   (* = 该格主口径已计入指纹索引)")
     L.append("   参考 — 各方法不含索引 reduction (%):")
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.reduction_noindex, '.2f'):>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("   参考 — 报告自带 非Base压缩率 (%) (无该字段记 N/A):")
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.ratio_nonbase, '.2f'):>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("")
 
     # ---- 3) 压缩吞吐 ----
     L.append("[3] 压缩吞吐 (MB/s)")
     L.append("-" * W)
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.throughput, '.2f'):>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("")
 
     # ---- 4) 恢复时延箱线图数据 ----
@@ -676,7 +790,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             cnt = lat.get("count")
             cnt = int(cnt) if cnt is not None else "-"
             tag = f"  [{cnt}]" + (" [tiny]" if c.tiny else "")
-            L.append(f"   {c.method:<9}{stat}{tag}")
+            L.append(f"   {c.method:<12}{stat}{tag}")
             for kind, s in c.notes:
                 if kind == "latency":
                     L.append(f"      ! {s}")
@@ -688,31 +802,31 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L.append("    分母 = 数据集全部图片的 YUV 像素总数 (未压缩 base 图误差计 0 参与摊薄);")
     L.append("    dlpr/mlic 为 tiny 数据集口径 (分母用 tiny 像素数), 无损方法误差按 0 计。")
     L.append("-" * W)
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.mae_per_pixel, '.6f'):>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("   参考 — Y 平面口径 (Σ|Δ|_y / 数据集总像素数):")
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.mae_y_per_pixel, '.6f'):>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("   参考 — 总误差绝对值和 Σ|Δ|_all (hist.csv 全平面, 单位: gray level x pixel):")
-    L.append(f"   {'method':<9}" + "".join(f"{d:>20}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>20}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{(f'{c.abs_sum_all:,.0f}' if math.isfinite(c.abs_sum_all) else 'N/A'):>20}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("   参考 — hist 覆盖率 (hist 覆盖像素数 / 数据集总像素数; 无损方法为 0):")
-    L.append(f"   {'method':<9}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
@@ -721,7 +835,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
                    if math.isfinite(c.hist_pixels_all) and c.total_pixels
                    else math.nan)
             row += f"{_fnum(cov, '.4f'):>16}"
-        L.append(f"   {key:<9}" + row)
+        L.append(f"   {key:<12}" + row)
     L.append("")
 
     # ---- 6) 量化扫描 ----
@@ -770,7 +884,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             cnt = c.psnr_base_count if c.psnr_base_count is not None else "-"
             tag = (f"  [{cnt}]" + (" [无损]" if c.lossless else "")
                    + (" [tiny]" if c.tiny else ""))
-            L.append(f"   {c.method:<9}{stat}{tag}")
+            L.append(f"   {c.method:<12}{stat}{tag}")
             if not c.psnr_base_stats and not c.lossless:
                 L.append("      ! psnr 报告无 '含 base 统计' 段 (未用 -b 统计 base 图), "
                          "该行记 N/A")
@@ -791,11 +905,46 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             stat = " / ".join(_fnum(lat.get(k), ".3f") for k in BOX_KEYS)
             cnt = lat.get("count")
             cnt = int(cnt) if cnt is not None else "-"
-            L.append(f"   {c.method:<9}{stat}{f'  [{cnt}]'}"
+            L.append(f"   {c.method:<12}{stat}{f'  [{cnt}]'}"
                      + (" [tiny]" if c.tiny else ""))
             if not lat:
                 L.append("      ! bench summary 无 '含 base' 段, 该行记 N/A")
         L.append("")
+
+    # ---- 9) 最大误差值 + 非base 图占比 ----
+    L.append("[9] 最大误差值 max|Δ| 与非base图占比 (覆盖度核对用; 每行 = 一个方法)")
+    L.append("    最大误差值 = 该方法 hist.csv 里出现过的最大的 |Δ| (仅覆盖被压缩的非base 图;")
+    L.append("                 无损方法无直方图, 记为 0); 全平面 (Y+Cb+Cr) 为主口径, Y 平面作参考。")
+    L.append("    非base图占比 = 非base 图数 / 该次运行的输入图数 (%): 非base 图 = 真正写进输出并被")
+    L.append("                 差量/重压缩的图 (compass 的 cmp/jxl, 重压缩工具的 实际重压缩数);")
+    L.append("                 base 图 = 原图保留 (compass/imdedup: Base图片数) 或回退保留原文件")
+    L.append("                 (xdelta/jls/jxl/dlpr)。计数优先取压缩报告的图片统计字段, 报告无该")
+    L.append("                 字段 (pxdedup/mlic) 时退回 iqa 的非base 样本数, 缺失记 N/A。")
+    L.append("                 注意: 这是非base 图数占总图数的比例, 不是 dedup 的 recall (命中率)。")
+    L.append("                 dlpr/mlic 为 tiny 子集 (~1000 张) 口径, 百分比只在子集内可比。")
+    L.append("-" * W)
+
+    def tbl9(title: str, getter, spec: str = ".2f"):
+        L.append(f"   9.{title}")
+        L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+        for key, _q in METHODS:
+            row = ""
+            for ds in DATASETS:
+                c = next(x for x in cells if x.dataset == ds and x.method == key)
+                row += f"{getter(c):>16}"
+            L.append(f"   {key:<12}{row}")
+        L.append("")
+
+    tbl9("1 最大误差值 max|Δ| (gray levels, 全平面 Y+Cb+Cr; 无损方法 = 0)",
+         lambda c: _fnum(c.max_abs_all, ".0f"))
+    tbl9("2 最大误差值 max|Δ| (gray levels, Y 平面, 参考)",
+         lambda c: _fnum(c.max_abs_y, ".0f"))
+    tbl9("3 非base图占比 (%) = 非base 图数 / 输入图数",
+         lambda c: _fnum(c.nonbase_ratio, ".2f"))
+    tbl9("4 参考 — 非base 图数 (压缩报告字段; 缺字段的单元用 iqa 非base 样本数)",
+         lambda c: _fnum(c.nonbase_imgs, ".0f"))
+    tbl9("5 参考 — 输入图数 (分母: 报告总图片数/总文件数, 缺时用 iqa 含 base 样本数)",
+         lambda c: _fnum(c.total_imgs, ".0f"))
 
     # ---- 注意事项 ----
     L.append("[注意事项]")
@@ -855,6 +1004,17 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
                                f"(缺 {'+'.join(lack)})")
         if missing:
             L.append("     数据缺失的单元 (表中 N/A): " + "; ".join(missing) + "。")
+    if any(c.method == "compass-jxl" for c in cells):
+        L.append("  7. compass-jxl (ImageDelta+J-XL) = compass 的 --jxl-base 变体 (jxl_base.sh):")
+        L.append("     结果目录为 <数据集>/jxl-base/ (不是 <数据集>/compass/), 压缩/量化设置与 "
+                 "compass 相同 (q10, auto);")
+        L.append("     差别在 base/放弃压缩图改由 JPEG-XL 无损重压缩落盘 (.jxl), 与被压缩图 (.cmp) "
+                 "一并计入输出")
+        L.append("     总大小 —— reduction 与 compass 同口径可比 (输出含全部落盘文件);")
+        L.append("     恢复时延 = .cmp 冷恢复 + .jxl 解码实测 (回退保留原图 0 张, "
+                 "故含 base 与不含 base 口径相同);")
+        L.append("     psnr 的 '含 base' 段把 .jxl base 图按无损 100 dB 计入 (与 compass 口径一致),")
+        L.append("     而非 base 段 (.jxl 恢复图也计入) 因而同样含这些 100 dB 样本。")
     L.append("")
 
     # ---- 数据源 ----
@@ -865,9 +1025,9 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
         return p.relative_to(root).as_posix() if p else "N/A"
 
     for ds in DATASETS:
-        pad = " " * (3 + len(ds) + 1 + 9)
+        pad = " " * (3 + len(ds) + 1 + 12)
         for c in of(ds):
-            L.append(f"   {ds}/{c.method:<9} "
+            L.append(f"   {ds}/{c.method:<12} "
                      f"compress={rel(c.paths.get('compress')):<52} "
                      f"restore={rel(c.paths.get('restore'))}")
             L.append(f"{pad} iqa={rel(c.paths.get('iqa')):<57} "
@@ -973,7 +1133,7 @@ def main() -> None:
     print(f"{'dataset':<16}{'method':<10}{'psnr_med':>10}{'red%':>9}"
           f"{'MB/s':>9}{'lat_med_ms':>12}{'mae/px':>10}")
     for c in cells:
-        print(f"{c.dataset:<16}{c.method:<10}"
+        print(f"{c.dataset:<16}{c.method:<12}"
               f"{_fnum(c.psnr_stats.get('median'), '.2f'):>10}"
               f"{_fnum(c.reduction, '.2f'):>9}"
               f"{_fnum(c.throughput, '.2f'):>9}"

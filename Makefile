@@ -1,8 +1,11 @@
 CC = gcc
 # libjpeg-turbo 统一固定使用 SIMD 版 (不受 USE_SIMD 控制, 恒为加速版)
 JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install-simd
-CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
-LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0)
+# JPEG XL 本地目录 (--jxl-base 的 base 图无损重压缩, 与 recompress 同源)
+JXL_DIR = libjxl-0.7.2/install
+CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include -I$(JXL_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
+LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0) \
+          -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' -ljxl -ljxl_threads -lhwy
 
 PROJECT_ROOT ?= $(shell pwd)
 
@@ -64,6 +67,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/restore.c \
        $(SRC_DIR)/common/image.c \
        $(SRC_DIR)/common/image_utils.c \
+       $(SRC_DIR)/common/jxl_codec.c \
        $(SRC_DIR)/common/utils.c \
        $(SRC_DIR)/common/exp_stats.c \
        $(SRC_DIR)/common/selective_common.c \
@@ -279,6 +283,7 @@ clangd:
 	  echo "    - -D_DEFAULT_SOURCE"; \
 	  echo "    - -I$(PROJECT_ROOT)/include"; \
 	  echo "    - -I$(PROJECT_ROOT)/$(JPEG_TURBO_DIR)/include"; \
+	  echo "    - -I$(PROJECT_ROOT)/$(JXL_DIR)/include"; \
 	  echo "    - -I$(PROJECT_ROOT)/pxdedup"; \
 	  echo "    - -I$(PROJECT_ROOT)/recompress"; \
 	  echo "    - -I$(PROJECT_ROOT)/xdelta"; \

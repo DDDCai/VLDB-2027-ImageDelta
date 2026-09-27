@@ -9,6 +9,7 @@ CompileFlags:
     - -D_DEFAULT_SOURCE
     - -I/home/dc/atc26/include
     - -I/home/dc/atc26/libjpeg-turbo-1.5.2/install-simd/include
+    - -I/home/dc/atc26/libjxl-0.7.2/install/include
     - -I/home/dc/atc26/pxdedup
     - -I/home/dc/atc26/recompress
     - -I/home/dc/atc26/xdelta
@@ -20,7 +21,10 @@ CompileFlags:
     - -DDEBUG_SECTION_SIZE=0
     - -DDEBUG_PRINTF=0
     - -DDELTA_QUANT_DIV=10
-    - -DNUM_FEATURES=16
+    - -DNUM_FEATURES=32
     - -DCHAIN_MAX_DEPTH=8
+    - -DFEATURE_BUCKET_MAX_LEN=64
+    - -DITEM_TABLE_HIGH_WATERMARK_PCT=90
+    - -DITEM_TABLE_LOW_WATERMARK_PCT=50
     - -DPROJECT_ROOT_DIR="/home/dc/atc26"
     - -DCOMPASS_NTHREADS=16

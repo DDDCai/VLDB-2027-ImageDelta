@@ -74,6 +74,8 @@ const char *g_pipeline_output_dir = NULL;
 const char *g_pipeline_input_dir = NULL;
 /* 差量压缩策略 (main 解析 CLI -m 设置, 默认动态选择; 见 image_dedup.h) */
 compress_mode_t g_compress_mode = COMPRESS_MODE_AUTO;
+/* base 图 JPEG-XL 压缩开关 (main 解析 CLI --jxl-base 设置, 默认关闭) */
+int g_compress_base_jxl = 0;
 
 /* 结束哨兵 (定义见 image_dedup.h, 供各阶段线程/自定义线程使用) */
 const intptr_t g_pipeline_sentinel_value = 0;

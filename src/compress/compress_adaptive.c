@@ -271,6 +271,26 @@ int compress_adaptive_process(pipe_item_t *item)
 {
     const char *filename = get_filename_from_path(item->filepath);
     if (!filename) { fprintf(stderr, "[pipe_compress] 无法提取文件名\n"); return -1; }
+
+    /* base_jxl 由 compress 阶段每次流转权威化: 角色交换重注入项 (§7.9)
+     * 复用同一 item 对象, 首次 base 流转设置的标记不得残留到第二次
+     * (差量) 流转, 否则 write 会把 cmp 产物误当 jxl 落盘 */
+    item->base_jxl = 0;
+
+    /* base 图 (无差量): 默认不处理 (compressed=NULL, write 按原图保留,
+     * 即 base 直接不计入压缩输出); --jxl-base 开启时 JPEG-XL 无损重
+     * 压缩, write 阶段落盘 .jxl —— 该模式下所有图片要么被 compass
+     * 压缩要么被 JPEG-XL 压缩 */
+    if (!item->diff.y_diff || item->diff.y_diff_len == 0) {
+        if (g_compress_base_jxl)
+            return compress_base_jxl(item, filename);
+        item->diff.compressed = NULL;
+        item->diff.compressed_len = 0;
+        item->output_path[0] = '\0';
+        DPRINTF("[pipe_compress] (adaptive) 新图片, 无需压缩: %s\n", filename);
+        return 0;
+    }
+
     if (item->diff.flags & CMP_FLAG_ADAPTIVE_DCT_SUB)
         return compress_adaptive_dct_sub(item, filename);
     else

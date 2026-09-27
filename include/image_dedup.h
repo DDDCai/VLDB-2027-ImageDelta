@@ -122,6 +122,16 @@ typedef enum {
 /* 当前压缩策略 (main 解析 CLI 设置, 默认动态选择; pipeline.c 定义) */
 extern compress_mode_t g_compress_mode;
 
+/* base 图 JPEG-XL 压缩开关 (CLI --jxl-base, 默认关闭; pipeline.c 定义)。
+ * 仅压缩运行时生效: 开启后所有 base 图 (无差量) 在 compress 阶段被
+ * JPEG-XL 无损重压缩, write 阶段落盘 .jxl; 反压缩放弃图同样退化为
+ * JXL 落盘 —— 该模式下每张图的最终形态只有 .cmp / .jxl 两种。
+ * 统计口径: 被压缩的图 (cmp 与 jxl) 一律计入非base (非base压缩率
+ * 含 jxl 收益), 只有最终保留原图的才计入 base/base_images.txt。
+ * 恢复端按 cmp 头 base_path 的 .jxl 扩展名自动先解码 base 再恢复,
+ * 无需任何开关。 */
+extern int g_compress_base_jxl;
+
 /* cmp 文件格式常量 */
 #define CMP_MAGIC       "IDED"
 #define CMP_MAGIC_LEN   4
@@ -413,6 +423,13 @@ struct pipe_item_s {
      * 避免同一张图被重复计数。 */
     uint8_t   swapped_recompress;
 
+    /* --jxl-base: compress 阶段为 base 图 (无差量) 产出的 JPEG-XL 产物
+     * (diff.compressed 存 JXL 字节, output_path 已置 .jxl 扩展名)。
+     * write 阶段据此走 .jxl 落盘分支 (与 cmp 落盘区分), 统计按非base
+     * 口径 (被压缩图不计为 base)。每次流转由 compress 阶段权威化清零,
+     * 防角色交换重注入项残留。 */
+    uint8_t   base_jxl;
+
     /* 解码端一致 Y 重建 (闭环差量): 仅 LOSSY 差量项 (SIGNED_QUANT 路径)
      * 非空, diff 阶段以「base 的解码端一致像素」为参考算完差量后, 用恢复
      * 端同一批函数回放生成。生命周期: write 成功 → 与原图交换 (image->data
@@ -611,6 +628,11 @@ void pipe_write_cleanup(void);
 void search_write_fallback_publish(pipe_item_t *item);
 void search_write_fix_depth(pipe_item_t *item, int depth);
 
+/* 反压缩放弃的锁内仲裁 (search_index.c 实现, 内部自行加锁):
+ * 返回 TRUE = 允许放弃 (state 已权威化 LOSSLESS, 调用方须随后执行
+ * fallback_publish 并释放 recon_y); FALSE = 子代引用重建参考, 强制写 cmp */
+gboolean search_write_try_abandon(pipe_item_t *item);
+
 /* ============================================================
  *  辅助工具
  * ============================================================ */
@@ -636,6 +658,13 @@ extern const char *g_pipeline_input_dir;
 extern const char *g_pipeline_output_dir;
 
 int restore_run(const char *input_dir, const char *output_dir);
+
+/* 顶层 .jxl 恢复 (--jxl-base 模式的 base 图): JXL 解码还原原始 JPEG
+ * 字节流 (与原图逐字节一致) 并按 rel 落盘 (<output_dir>/<rel 去 .jxl
+ * 加 .jpg>, 自动创建父目录)。恢复主流程与 bench_restore 的 jxl 计时
+ * 路径共用。返回 0 成功, -1 失败。 */
+int restore_jxl_entry(const char *jxl_path, const char *rel,
+                      const char *output_dir);
 
 /* 取单张 cmp 的解码端一致 Y 平面 (闭环差量: reload 重建用)。
  * 以独立 run 语义恢复 cmp_path (链上 base 递归内存重建, 不落盘任何

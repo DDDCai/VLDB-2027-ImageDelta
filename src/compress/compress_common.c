@@ -2,8 +2,12 @@
  * compress_common.c - 压缩模块公共函数 (始终编译)
  *
  * 提供 zstd 压缩器的独立函数，以及解压和游程编解码函数。
+ * 另提供 --jxl-base 模式的 base 图 JPEG-XL 压缩 (compress_base_jxl)。
  */
+#include <stdio.h>
+#include <string.h>
 #include "compress_common.h"
+#include "common/jxl_codec.h"
 
 /* ============================================================
  *  zstd 压缩/解压
@@ -165,4 +169,57 @@ uint8_t *rle_decode_zeros(const uint8_t *src, size_t src_len, size_t *dest_len)
     uint8_t *result = g_realloc(dest, dest_idx);
     *dest_len = dest_idx;
     return result ? result : dest;
+}
+
+/* ============================================================
+ *  base 图 JPEG-XL 压缩 (--jxl-base, 见 compress_common.h)
+ * ============================================================ */
+
+int compress_base_jxl(pipe_item_t *item, const char *filename)
+{
+    /* 默认输出形态: 与"base 不处理"一致 (compressed=NULL), 任一环节
+     * 失败即保持该状态, write 阶段按原图保留 */
+    item->diff.compressed = NULL;
+    item->diff.compressed_len = 0;
+    item->output_path[0] = '\0';
+
+    /* compress 阶段原始字节已释放 (dct_decode 后 raw_data 置空),
+     * 从输入目录重读原图。必须用原始文件字节: JXL 的 JPEG 重建信息
+     * 只对送入的字节流逐字节成立, 差量恢复与 base_path 链都依赖它 */
+    size_t jpg_len = 0;
+    uint8_t *jpg = jxl_read_file(item->filepath, &jpg_len);
+    if (!jpg) {
+        fprintf(stderr, "[pipe_compress] base 原图读取失败, 回退原图保留: %s\n",
+                filename);
+        return 0;
+    }
+
+    uint8_t *jxl = NULL;
+    size_t jxl_len = 0;
+    int rc = jxl_encode_jpeg(jpg, jpg_len, &jxl, &jxl_len);
+    g_free(jpg);
+    if (rc != 0) {
+        fprintf(stderr, "[pipe_compress] base JXL 编码失败, 回退原图保留: %s\n",
+                filename);
+        return 0;
+    }
+
+    item->diff.compressed     = jxl;
+    item->diff.compressed_len = jxl_len;
+    item->base_jxl            = 1;
+
+    /* 输出路径: rel_path 扩展名 → .jxl (保留子目录结构, 同 .cmp 规则) */
+    {
+        const char *base = (item->rel_path[0] != '\0') ? item->rel_path : filename;
+        size_t blen = strlen(base);
+        const char *dot = strrchr(base, '.');
+        if (dot) blen = (size_t)(dot - base);
+        if (blen > MAX_PATH_LEN - 5) blen = MAX_PATH_LEN - 5;
+        memcpy(item->output_path, base, blen);
+        memcpy(item->output_path + blen, ".jxl", 5);  /* 含 '\0' */
+    }
+
+    DPRINTF("[pipe_compress] base JXL 压缩完成: %s (原图 %zu → jxl %zu bytes)\n",
+            filename, item->orig_jpg_size, jxl_len);
+    return 0;
 }

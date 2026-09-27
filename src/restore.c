@@ -7,19 +7,23 @@
  *   3. 解压差量, XOR 恢复 cur DCT 系数
  *   4. 用 JPEG 头 + 恢复的 DCT 系数重新编码为 JPG
  *
- * 输入可为目录 (递归收集全部 .cmp, 按 mtime 新→旧排序处理) 或单个
- * .cmp 文件 (仅恢复该图, 链上 base 照常递归重建且不落盘)。链上
+ * 输入可为目录 (递归收集全部 .cmp/.jxl, 按 mtime 新→旧排序处理) 或单个
+ * .cmp/.jxl 文件 (仅恢复该图, 链上 base 照常递归重建且不落盘)。链上
  * base 以内存产物 (DCT/像素/head) 直传父层, 消除 "编码 jpg → 父层
  * 重解码" 往返; run 内维护已恢复集合: 同一 cmp 至多完整恢复一次。
+ * --jxl-base 模式 (压缩端开关): base 图落盘为 JPEG-XL (.jxl), 恢复端
+ * 按 base_path 扩展名自动先解码 base 再恢复 (无需任何开关)。
  */
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <jpeglib.h>
 #include "image_dedup.h"
 #include "common/image_utils.h"
+#include "common/jxl_codec.h"
 #include "restore/restore_common.h"
 #include "restore/restore_methods.h"
 
@@ -50,6 +54,14 @@ void (*restore_stats_hook)(const char *rel_path, const image_t *img,
 int g_restore_write_top = 1;
 
 static int is_cmp_file(const char *name);
+
+/* .jxl 后缀判定 (--jxl-base 模式的 base 落盘形态) */
+static int is_jxl_file(const char *name)
+{
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    return (strcasecmp(ext, ".jxl") == 0);
+}
 
 /* ============================================================
  *  run 内已恢复集合 (rel_path 去重)
@@ -151,6 +163,53 @@ static restore_product_t *product_from_jpeg_file(const char *path)
     return p;
 }
 
+/* 从 .jxl 文件构建内存产物 (--jxl-base 模式的 base):
+ * 先经 JxlDecoder 还原原始 JPEG 字节流 (压缩端 JxlEncoderStoreJPEGMetadata
+ * 保证逐字节一致), 之后 DCT/head 提取与 jpg 文件产物完全同构 */
+static restore_product_t *product_from_jxl_file(const char *path)
+{
+    restore_product_t *p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
+
+    size_t jxl_len = 0;
+    uint8_t *jxl = jxl_read_file(path, &jxl_len);
+    if (!jxl) {
+        fprintf(stderr, "[restore] base jxl 读取失败: %s\n", path);
+        free(p);
+        return NULL;
+    }
+
+    uint8_t *jpeg = NULL;
+    size_t jpeg_len = 0;
+    int rc = jxl_decode_to_jpeg(jxl, jxl_len, &jpeg, &jpeg_len);
+    g_free(jxl);
+    if (rc != 0) {
+        fprintf(stderr, "[restore] base jxl 解码失败: %s\n", path);
+        free(p);
+        return NULL;
+    }
+
+    if (jpeg_decode_dct_from_mem(jpeg, jpeg_len, &p->dct) != 0) {
+        fprintf(stderr, "[restore] base (jxl 还原) DCT 解码失败: %s\n", path);
+        g_free(jpeg);
+        free(p);
+        return NULL;
+    }
+    if (jpeg_extract_head(jpeg, jpeg_len, &p->head, &p->head_len) != 0) {
+        fprintf(stderr, "[restore] base (jxl 还原) JPEG 头部提取失败: %s\n", path);
+        dct_coeff_destroy(p->dct);
+        p->dct = NULL;
+        g_free(jpeg);
+        free(p);
+        return NULL;
+    }
+    p->ncomp = (uint8_t)jpeg_get_num_components(p->head, p->head_len);
+    g_free(jpeg);
+
+    DPRINTF("[restore] base jxl 解码还原成功: %s (%zu bytes jpeg)\n", path, jpeg_len);
+    return p;
+}
+
 static void product_free(restore_product_t *p)
 {
     if (!p) return;
@@ -196,10 +255,18 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
 
     /* base 加载: base_path 指 jpg → 文件构建产物; 指 cmp (base 已被压缩,
      * 见 pipe_write.c 的 rewrite_base_path_to_cmp) → 递归恢复取内存产物,
-     * 全程不经 "落盘 jpg → 父层重解码" 往返。无试探: 按指针语义确定,
-     * 失败即报错。 */
+     * 全程不经 "落盘 jpg → 父层重解码" 往返; 指 jxl (--jxl-base 模式,
+     * base 被 JPEG-XL 压缩) → 先解码还原原始 JPEG 字节流再构建产物。
+     * 无试探: 按指针语义确定, 失败即报错。 */
     restore_product_t *base_prod = NULL;
-    if (is_cmp_file(cmp.base_path)) {
+    if (is_jxl_file(cmp.base_path)) {
+        /* --jxl-base: base 落盘为 JPEG-XL, 解码还原后与 jpg base 同构 */
+        base_prod = product_from_jxl_file(cmp.base_path);
+        if (!base_prod) {
+            cmp_data_free(&cmp);
+            return -1;
+        }
+    } else if (is_cmp_file(cmp.base_path)) {
         if (depth >= MAX_RESTORE_DEPTH) {
             fprintf(stderr, "[restore] 链深超限 (%d), 疑似引用环: %s\n",
                     depth, cmp_path);
@@ -532,19 +599,21 @@ static void rdir_cleanup(void)
     g_rstack_cap = 0;
 }
 
-/* ---- 目录模式收集: 全树 .cmp 条目 (先收集, 后按 mtime 新→旧排序处理) ---- */
+/* ---- 目录模式收集: 全树 .cmp/.jxl 条目 (先收集, 后按 mtime 新→旧排序处理) ---- */
 typedef struct cmp_entry {
     char   *path;    /* 绝对路径 */
     char   *rel;     /* 相对输入根 */
     time_t  m_sec;   /* mtime 秒 */
     long    m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的链序节点 */
+    int     is_jxl;  /* 1 = .jxl 顶层条目 (--jxl-base 模式的 base 图) */
 } cmp_entry_t;
 
 static cmp_entry_t *g_ents     = NULL;
 static size_t       g_ents_len = 0;
 static size_t       g_ents_cap = 0;
 
-static int ents_add(const char *full_path, const char *rel, const struct stat *st)
+static int ents_add(const char *full_path, const char *rel,
+                    const struct stat *st, int is_jxl)
 {
     if (g_ents_len == g_ents_cap) {
         size_t ncap = g_ents_cap ? g_ents_cap * 2 : 4096;
@@ -559,6 +628,7 @@ static int ents_add(const char *full_path, const char *rel, const struct stat *s
     if (!e->path || !e->rel) { free(e->path); free(e->rel); return -1; }
     e->m_sec  = st->st_mtim.tv_sec;
     e->m_nsec = st->st_mtim.tv_nsec;
+    e->is_jxl = is_jxl;
     g_ents_len++;
     return 0;
 }
@@ -583,6 +653,78 @@ static int ents_time_desc(const void *a, const void *b)
     if (ea->m_sec != eb->m_sec) return ea->m_sec > eb->m_sec ? -1 : 1;
     if (ea->m_nsec != eb->m_nsec) return ea->m_nsec > eb->m_nsec ? -1 : 1;
     return strcmp(ea->rel, eb->rel);
+}
+
+/* 顶层 .jxl 恢复 (--jxl-base 模式的 base 图):
+ * JXL 解码还原原始 JPEG 字节流 (与原图逐字节一致) 并按 rel 结构落盘。
+ * 返回 0 成功, -1 失败。恢复主流程 (目录/单文件模式) 与 bench_restore
+ * 的 jxl 计时路径共用 (非 static, 声明见 image_dedup.h)。 */
+int restore_jxl_entry(const char *jxl_path, const char *rel,
+                      const char *output_dir)
+{
+    size_t jxl_len = 0;
+    uint8_t *jxl = jxl_read_file(jxl_path, &jxl_len);
+    if (!jxl) {
+        fprintf(stderr, "[restore] jxl 读取失败: %s\n", jxl_path);
+        return -1;
+    }
+
+    uint8_t *jpeg = NULL;
+    size_t jpeg_len = 0;
+    int rc = jxl_decode_to_jpeg(jxl, jxl_len, &jpeg, &jpeg_len);
+    g_free(jxl);
+    if (rc != 0) {
+        fprintf(stderr, "[restore] jxl 解码失败: %s\n", jxl_path);
+        return -1;
+    }
+
+    /* 输出路径: rel 的 .jxl → .jpg, 保留子目录结构 */
+    char rel_jpg[MAX_PATH_LEN];
+    {
+        size_t rlen = strlen(rel);
+        const char *dot = strrchr(rel, '.');
+        if (dot && strcasecmp(dot, ".jxl") == 0)
+            rlen = (size_t)(dot - rel);
+        if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+        memcpy(rel_jpg, rel, rlen);
+        memcpy(rel_jpg + rlen, ".jpg", 5);   /* 含 '\0' */
+    }
+
+    char out_path[MAX_PATH_LEN * 2];
+    int n = snprintf(out_path, sizeof(out_path), "%s/%s", output_dir, rel_jpg);
+    if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "[restore] 输出路径过长: %s/%s\n", output_dir, rel_jpg);
+        g_free(jpeg);
+        return -1;
+    }
+
+    {
+        char dir[MAX_PATH_LEN * 2];
+        snprintf(dir, sizeof(dir), "%s", out_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
+
+    FILE *fp = fopen(out_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "[restore] 无法创建恢复文件: %s\n", out_path);
+        g_free(jpeg);
+        return -1;
+    }
+    size_t written = fwrite(jpeg, 1, jpeg_len, fp);
+    fclose(fp);
+    g_free(jpeg);
+    if (written != jpeg_len) {
+        fprintf(stderr, "[restore] 恢复写入不完整: %s (%zu/%zu)\n",
+                out_path, written, jpeg_len);
+        return -1;
+    }
+
+    DPRINTF("[restore] jxl 已还原: %s (%zu bytes)\n", out_path, written);
+    return 0;
 }
 
 /* 顶层条目统一入口: 恢复 + 计数 (r<0 失败, 0 新恢复, 1 本 run 已恢复跳过) */
@@ -620,7 +762,19 @@ int restore_run(const char *input_dir, const char *output_dir)
     int count = 0, skipped = 0, errors = 0;
 
     if (S_ISREG(st.st_mode)) {
-        /* ---- 单文件模式: 输入为一张 .cmp ---- */
+        /* ---- 单文件模式: 输入为一张 .cmp 或 .jxl ---- */
+        if (is_jxl_file(input_dir)) {
+            /* 单个 .jxl (--jxl-base 模式的 base 图): 直接解码还原 jpg */
+            const char *bn = get_filename_from_path(input_dir);
+            DPRINTF("[restore] 恢复模式启动 (单文件 jxl), 输入: %s, 输出: %s\n",
+                    input_dir, output_dir);
+            int r = restore_jxl_entry(input_dir, bn, output_dir);
+            if (r < 0) errors++;
+            else count++;
+            rset_destroy();
+            DPRINTF("[restore] 恢复完成: %d 恢复, %d 失败\n", count, errors);
+            return errors > 0 ? -1 : 0;
+        }
         if (!is_cmp_file(input_dir)) {
             fprintf(stderr, "[restore] 单文件输入必须是 .cmp: %s\n", input_dir);
             rset_destroy();
@@ -696,7 +850,10 @@ int restore_run(const char *input_dir, const char *output_dir)
                     continue;
                 }
 
-                if (!S_ISREG(ent_st.st_mode) || !is_cmp_file(entry->d_name))
+                if (!S_ISREG(ent_st.st_mode)) continue;
+                /* 收集 .cmp (差量图) 与 .jxl (--jxl-base 模式的 base 图) */
+                int ent_is_jxl = is_jxl_file(entry->d_name);
+                if (!ent_is_jxl && !is_cmp_file(entry->d_name))
                     continue;
 
                 /* 计算相对 input_dir 的路径 (保留子目录结构, 供输出路径使用) */
@@ -707,7 +864,7 @@ int restore_run(const char *input_dir, const char *output_dir)
                     while (*rel == '/') rel++;
                 }
 
-                if (ents_add(full_path, rel, &ent_st) != 0)
+                if (ents_add(full_path, rel, &ent_st, ent_is_jxl) != 0)
                     fprintf(stderr, "[restore] 条目记录失败, 跳过: %s\n", full_path);
             }
 
@@ -724,6 +881,17 @@ int restore_run(const char *input_dir, const char *output_dir)
         /* 恢复阶段 */
         for (size_t i = 0; i < g_ents_len; i++) {
             DPRINTF("[restore] 处理: %s\n", g_ents[i].path);
+            if (g_ents[i].is_jxl) {
+                /* --jxl-base 模式: 顶层 base 图直接解码还原 jpg */
+                if (restore_jxl_entry(g_ents[i].path, g_ents[i].rel,
+                                      output_dir) != 0) {
+                    fprintf(stderr, "[restore] 恢复失败: %s\n", g_ents[i].path);
+                    errors++;
+                } else {
+                    count++;
+                }
+                continue;
+            }
             restore_run_one(g_ents[i].path, g_ents[i].rel, output_dir,
                             &count, &skipped, &errors);
         }

@@ -38,6 +38,12 @@ struct jvirt_barray_control {
 /* 压缩方法名称 */
 const char *compress_name(void);
 
+/* base 图 (无差量) 的 JPEG-XL 压缩 (--jxl-base, 实现在 compress_common.c):
+ * 重读原图字节经 DCT 域无损重压缩为 JXL, 产物写入 item->diff.compressed,
+ * output_path 置 .jxl 并标记 item->base_jxl, 供 write 阶段落盘。
+ * 编码失败回退默认 base 行为 (compressed=NULL → write 按原图保留)。 */
+int compress_base_jxl(pipe_item_t *item, const char *filename);
+
 /* 压缩单个平面 (根据当前方法选择) */
 uint8_t *compress_plane(const uint8_t *src, size_t src_len, size_t *dest_len);
 

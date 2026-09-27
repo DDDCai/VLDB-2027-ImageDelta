@@ -5,7 +5,8 @@
 # 从 run_experiment.sh 剥离而来, 供各实验脚本复用:
 #   - run_experiment.sh 通过本脚本执行压缩;
 #   - 其他实验也可直接调用:
-#       exp_scripts/run_compress.sh -d <输入目录> -o <输出目录> [-m auto|dct|pixel] [-b <二进制>]
+#       exp_scripts/run_compress.sh -d <输入目录> -o <输出目录> [-m auto|dct|pixel] \
+#                                    [-j] [-b <二进制>]
 #
 # 行为:
 #   1. 清空并重建输出目录 (保证从干净状态开始)
@@ -21,16 +22,19 @@ set -euo pipefail
 INPUT_DIR="test/input/"
 OUT_DIR=""
 COMPRESS_MODE=""
+JXL_BASE=0
 BIN="./bin/image_dedup"
 
 # ==================== 函数定义 ====================
 
 usage() {
-    echo "用法: $0 -d <输入目录> -o <输出目录> [-m auto|dct|pixel] [-b <二进制路径>]"
+    echo "用法: $0 -d <输入目录> -o <输出目录> [-m auto|dct|pixel] [-j] [-b <二进制路径>]"
     echo "选项:"
     echo "  -d <目录>    输入图片目录 (默认: test/input/)"
     echo "  -o <目录>    压缩输出目录 (必须)"
     echo "  -m <策略>    压缩策略 auto|dct|pixel (默认: 空 = 二进制默认)"
+    echo "  -j           开启 base 图 JPEG-XL 压缩 (--jxl-base): base 与反压缩"
+    echo "               放弃图退化为 .jxl 落盘, 输出自包含 (默认关闭)"
     echo "  -b <路径>    压缩二进制路径 (默认: ./bin/image_dedup)"
     echo "  -h           显示帮助"
     exit 0
@@ -60,6 +64,8 @@ print_compress_stats() {
 
     local cmp_count
     cmp_count=$(find "${out_dir}" -name "*.cmp" | wc -l)
+    local jxl_count
+    jxl_count=$(find "${out_dir}" -name "*.jxl" | wc -l)
 
     echo ""
     echo "  ┌───────────────────────────────────────────────┐"
@@ -69,17 +75,19 @@ print_compress_stats() {
     echo "  │ 整体压缩率:   ${overall_ratio:-?}%  (输出/原始, 均含base图)"
     echo "  │ 非base压缩率: ${nonbase_ratio:-?}%  (非base输出/非base原始, 均不含base图)"
     echo "  │ CMP文件数:    ${cmp_count}"
+    echo "  │ JXL文件数:    ${jxl_count}"
     echo "  └───────────────────────────────────────────────┘"
     echo ""
 }
 
 # ==================== 主逻辑 ====================
 
-while getopts "d:o:m:b:h" opt; do
+while getopts "d:o:m:jb:h" opt; do
     case $opt in
         d) INPUT_DIR="$OPTARG" ;;
         o) OUT_DIR="$OPTARG" ;;
         m) COMPRESS_MODE="$OPTARG" ;;
+        j) JXL_BASE=1 ;;
         b) BIN="$OPTARG" ;;
         h) usage ;;
         *) usage ;;
@@ -123,10 +131,13 @@ COMPRESS_CMD=("${BIN}" -c "${INPUT_DIR}" "${OUT_DIR}")
 if [ -n "${COMPRESS_MODE}" ]; then
     COMPRESS_CMD+=(-m "${COMPRESS_MODE}")
 fi
+if [ "${JXL_BASE}" = "1" ]; then
+    COMPRESS_CMD+=(--jxl-base)
+fi
 
 echo "输入目录: ${INPUT_DIR}"
 echo "输出目录: ${OUT_DIR}"
-echo "压缩策略: ${COMPRESS_MODE:-auto (二进制默认)}"
+echo "压缩策略: ${COMPRESS_MODE:-auto (二进制默认)}$( [ "${JXL_BASE}" = "1" ] && echo ' + --jxl-base' )"
 
 # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 config.mk)
 echo "[1/2] 压缩... (日志: ${COMPRESS_LOG})"

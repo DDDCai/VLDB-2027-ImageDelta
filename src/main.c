@@ -15,6 +15,11 @@ static void print_usage(const char *prog)
     fprintf(stderr, "      auto   动态选择: 满足无损条件走 DCT 差量, 否则像素差量\n");
     fprintf(stderr, "      dct    纯DCT模式: 仅满足无损条件才压缩 (DCT 差量), 否则不压缩\n");
     fprintf(stderr, "      pixel  纯像素模式: 匹配成功一律像素差量压缩\n");
+    fprintf(stderr, "\n其他选项:\n");
+    fprintf(stderr, "      --jxl-base  base 图 JPEG-XL 压缩 (默认关闭): base 图与反压缩放弃图\n");
+    fprintf(stderr, "                  以 JXL 无损重压缩落盘 (.jxl), 该模式下所有图片要么被\n");
+    fprintf(stderr, "                  compass 压缩要么被 JPEG-XL 压缩; 恢复时自动识别 .jxl\n");
+    fprintf(stderr, "                  base 并先解码再恢复\n");
     fprintf(stderr, "\n当前方法: %s (ID=%d) - %s\n",
             m->name, m->method_id, m->description);
 }
@@ -50,7 +55,9 @@ int main(int argc, char *argv[])
     /* 参数解析: -m <auto|dct|pixel> 可出现在任意位置, 其余按位置依次为
      * mode/input/output (兼容旧调用 "prog -c <in> <out>") */
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--jxl-base") == 0) {
+            g_compress_base_jxl = 1;   /* base 图 JPEG-XL 压缩 (默认关闭) */
+        } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             mode_str = argv[++i];
         } else if (!mode) {
             mode = argv[i];
@@ -85,6 +92,8 @@ int main(int argc, char *argv[])
     if (strcmp(mode, "-c") == 0) {
         /* 压缩模式 */
         printf("[main] 压缩策略: %s\n", compress_mode_name(g_compress_mode));
+        if (g_compress_base_jxl)
+            printf("[main] base JXL 压缩: 开启 (base/放弃图 → .jxl, 恢复端自动解码)\n");
 
         exp_stats_init(input_dir, output_dir, argv[0]);
 
