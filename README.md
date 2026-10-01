@@ -1,21 +1,28 @@
 # ImageDelta
 
-Reference implementation of **ImageDelta**, a feature-based near-duplicate image
-deduplication and delta-compression framework for large JPEG image collections.
+**ImageDelta** is a system that detects and compresses **edit-induced redundancy across
+images**.
 
-The core idea is to index every image by a small set of local **average-hash (aHash)
-window features**, retrieve semantically identical images across a corpus, and store
-each new image as a **delta against the most similar image already stored**. A delta is
-encoded either in the DCT coefficient domain or in the pixel domain, and the residual is
-quantized and entropy-coded (RLE + zstd). The framework additionally supports the
-rotation/flip-aware **Compass** descriptor, which yields DCT-domain deltas that are
-invariant to 90°/180°/270° rotations and horizontal/vertical flips, so images that were
-re-encoded, cropped, rotated, or flipped relative to a stored image are still deduplicated.
+Its detector builds on the **compass hash**, a fuzzy digest that absorbs imperceptible
+pixel differences, stays stable under rotation and flipping, and reveals the geometric
+edit itself, which the compressor replays on the base to restore pixel alignment.
+
+It then **anchors** the target to the replayed base and encodes the delta, choosing per
+image between **lossless DCT-domain subtraction** and a **signed quantized pixel delta with
+a provable bound on every pixel's error**.
+
+Against eight baselines on three large datasets and two controlled benchmarks, ImageDelta
+detects 72–97% of derived copies where existing detectors find almost none, and no baseline
+matches it across the board: it reduces storage by 18–42% at near-lossless quality with a
+hard per-pixel error bound and the lowest average error of any method that saves storage,
+at 20–45 MB/s on the CPU, over 200 times faster than the learned error-bounded codec on a
+GPU. It also saves up to 200 times more bytes per gray level of distortion than
+near-lossless codecs.
 
 This repository contains the C implementation of the method, the pipeline used to produce
-the paper's results, and a set of re-implemented baselines (PXDedup-style fingerprint
-matching, JPEG XL / JPEG-LS / naive recompression, MLIC++ and Cheng2020 AI recompression,
-and xdelta3 file-level delta compression) used for comparison.
+the paper's results, and the baselines it is compared against: our reimplementation of the
+PXDedup-style fingerprint detector, DCT-block deduplication, naive JPEG recompression,
+JPEG XL, JPEG-LS, MLIC++, and the xdelta3 file-level delta compressor.
 
 ## Repository layout
 
@@ -25,7 +32,7 @@ and xdelta3 file-level delta compression) used for comparison.
 | `bench/` | Restore-latency and absolute-delta benchmarks for every method family |
 | `iqa/` | Image-quality assessment tooling: PSNR/SSIM (C) and LPIPS (PyTorch) |
 | `pxdedup/` | Fingerprint-based deduplication baseline |
-| `recompress/` | Recompression baselines: `naive`, `jxl`, `jpegls`, `mlic` (MLIC++), `cheng` (Cheng2020-Attention) |
+| `recompress/` | Recompression baselines used in the evaluation: `naive`, `jxl`, `jpegls`, `mlic` (MLIC++) |
 | `xdelta/` | File-level delta-compression baseline built on xdelta3 |
 | `data/` | Dataset download, synthesis and export scripts |
 | `exp_scripts/` | Build helper, per-experiment pipelines and plotting scripts |
@@ -57,9 +64,8 @@ libjxl 0.7.2, CharLS 2.4.4.
 
 - Python 3.8+ with `numpy`, `pillow`, `pandas`, `matplotlib`, `requests`, `tqdm`
 - `torch` + `torchvision` + `lpips` for the LPIPS metric (`iqa/lpips_torch.py`)
-- `torch` + `compressai` for the Cheng2020 baseline (`recompress/pants_helper.py`)
-- `torch` + `numpy` for the MLIC++ baseline (`recompress/mlic_helper.py`, the model code
-  itself is vendored under `recompress/mlic/`)
+- `torch` + `numpy` for the MLIC++ recompression baseline (`recompress/mlic_helper.py`,
+  the model code itself is vendored under `recompress/mlic/`)
 
 ## Building third-party libraries
 
@@ -152,7 +158,7 @@ make bench_restore                      # single-image restore latency benchmark
 make bench_abs_delta                    # absolute-delta statistics benchmark (main method)
 make bench_restore_pxdedup              # restore latency, PXDedup baseline
 make bench_abs_delta_pxdedup            # absolute-delta statistics, PXDedup baseline
-make bench_restore_recompress           # restore latency, jxl/jpegls/mlic/cheng baselines
+make bench_restore_recompress           # restore latency, jxl/jpegls/mlic baselines
 make bench_abs_delta_jpegls             # absolute-delta statistics, JPEG-LS baseline
 make bench_restore_xdelta               # restore latency, xdelta3 baseline
 make pxdedup-objs recompress-objs xdelta-objs
@@ -203,7 +209,7 @@ JPEG XL files, which makes the output self-contained and every image compressed.
 # PXDedup-style fingerprint dedup
 exp_scripts/pxdedup.sh -i <input_dir> -o <output_dir>
 
-# Recompression baselines (naive | jxl | jpegls | mlic | cheng, *_restore to decode)
+# Recompression baselines (naive | jxl | jpegls | mlic, *_restore to decode)
 exp_scripts/recompress.sh -m jxl    -i <input_dir> -o <output_dir>
 exp_scripts/recompress.sh -m jpegls -q 10 -i <input_dir> -o <output_dir>
 exp_scripts/recompress.sh -m mlic   -q 6  -i <input_dir> -o <output_dir>
@@ -238,21 +244,21 @@ exp_scripts/run_restore.sh -B -d <cmp_dir> -o <restore_dir> [-c <samples.csv>] [
 
 ## Datasets
 
-The paper evaluates on four JPEG collections. All of them can be reconstructed with the
-scripts in `data/`; the paths used by `exp_scripts/realworld/*.sh` are `${HOME}/data/...`,
-and `DATASET_PATHS` in those scripts can be edited if you store them elsewhere.
+The evaluation in the paper uses **three large JPEG collections** plus **two controlled
+benchmarks**. All of them can be reconstructed with the scripts in `data/`; the paths used
+by `exp_scripts/realworld/*.sh` are `${HOME}/data/...`, and `DATASET_PATHS` in those
+scripts can be edited if you store them elsewhere.
 
 | Dataset | Size | Source | Preparation |
 | --- | --- | --- | --- |
 | `imagepulsev2` | 226,118 | DiffSynth-Studio ImagePulseV2-Edit (Hugging Face) | `data/download-imagepulsev2.py <Name>` + `data/png2jpg.py` |
 | `seed-data-edit` | 204,408 | AILab-CVC SEED-Data-Edit (Hugging Face) | `data/download-seed-data-edit.py --parts 2` + `data/preprocess-seed-data-edit.py` |
 | `mix` | 285,133 | Open Images images plus synthesized edits | `data/synthesize_overlay.py`, `data/synthesize_crop.py`, `data/synthesize_mix_edit.py` |
-| `tb` | 317,812 | internal collection of re-encoded images | not distributed; use `mix` as a substitute |
 
 The download scripts default to the `hf-mirror.com` mirror; set `HF_ENDPOINT=https://huggingface.co`
 to fetch from the official endpoint instead.
 
-The synthetic Open Images splits used by the controlled experiments are generated with
+The two controlled benchmarks are synthetic Open Images splits generated with
 `data/synthesize_oi_dct.py` (quality drop and overlay) and `data/synthesize_oi_pixel.py`
 (quality drop, crop, rotation and flip). Both accept `--input`, `--output`, `--seed` and
 `--limit`, and the experiment scripts expect them under `${HOME}/data/syn_oi/{dct,pixel}`:
@@ -352,8 +358,8 @@ exp_scripts/iqa.sh -i /tmp/mix_restore -o ~/data/tiny_datasets/mix -m psnr
 - Memory usage of the in-memory feature index is bounded by `ITEM_TABLE_MAX_MEMORY`
   (bytes). `exp_scripts/build.sh` derives it from the machine memory; pass it explicitly
   on machines where `/proc/meminfo` is not representative.
-- The AI compression baselines require model checkpoints (`recompress/models/`) that are
-  downloaded on first use by CompressAI / MLIC++ and are not part of this repository.
+- The MLIC++ recompression baseline requires model checkpoints (`recompress/models/`) that
+  are downloaded on first use and are not part of this repository.
 
 ## Third-party notices
 
@@ -365,8 +371,11 @@ exp_scripts/iqa.sh -i /tmp/mix_restore -o ~/data/tiny_datasets/mix -m psnr
 
 ## Citation
 
-The paper describing this work is currently under review. A BibTeX entry will be added
-here once it is published.
+> **The Compass and the Anchor: Detecting and Compressing Edit-Induced Redundancy across
+> Images**
+
+The paper is currently under review. A BibTeX entry will be added here once it is
+published.
 
 ## License
 
