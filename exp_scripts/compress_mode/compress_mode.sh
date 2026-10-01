@@ -60,7 +60,7 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # ==================== 配置区 ====================
 # pixel-20-seed,mix / auto-5,10,20-seed,mix
 COMPRESS_MODES=(dct pixel auto)       # 依次执行的压缩策略 (方法循环为最外层)
-QUANT_DIVS=(5 10 20)                  # pixel/auto 依次测试的 delta 量化系数
+QUANT_DIVS=(10)                  # pixel/auto 依次测试的 delta 量化系数
 DCT_QUANT_DIV=10                      # dct 为纯无损路径不使用量化, 仅以该值占位编译
 IQA_METHOD=""                         # iqa 方法 psnr|ssim|alex|vgg|squeeze|diff (用户指定)
 
