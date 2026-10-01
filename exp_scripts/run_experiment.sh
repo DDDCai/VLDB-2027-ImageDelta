@@ -32,7 +32,7 @@ RESULTS_DIR="test/output/"
 RESTORE_DIR="test/restore/"
 
 # 压缩策略 (auto|dct|pixel), 透传给二进制的 -m 选项; 空 = 二进制默认 (动态选择)。
-# 仅对 Compass 的双路径分派生效 (见 docs/adaptive_method.md §7.8)。
+# 仅对 Compass 的双路径分派生效。
 COMPRESS_MODE=""
 
 BIN="./bin/image_dedup"

@@ -118,7 +118,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean clangd iqa bench_restore bench_abs_delta bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean iqa bench_restore bench_abs_delta bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -268,42 +268,6 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 
 # 引入头文件依赖 (由 -MMD -MP 生成 .d 文件), 改头文件时自动重编译依赖源文件
 -include $(OBJS:.o=.d)
-
-# 从当前 CFLAGS 生成 clangd 配置文件 (.clangd), 使用绝对路径
-clangd:
-	@{ \
-	  echo "CompileFlags:"; \
-	  echo "  Add:"; \
-	  echo "    - -x"; \
-	  echo "    - c"; \
-	  echo "    - -Wall"; \
-	  echo "    - -Wextra"; \
-	  echo "    - -std=c11"; \
-	  echo "    - -O3"; \
-	  echo "    - -D_DEFAULT_SOURCE"; \
-	  echo "    - -I$(PROJECT_ROOT)/include"; \
-	  echo "    - -I$(PROJECT_ROOT)/$(JPEG_TURBO_DIR)/include"; \
-	  echo "    - -I$(PROJECT_ROOT)/$(JXL_DIR)/include"; \
-	  echo "    - -I$(PROJECT_ROOT)/pxdedup"; \
-	  echo "    - -I$(PROJECT_ROOT)/recompress"; \
-	  echo "    - -I$(PROJECT_ROOT)/xdelta"; \
-	  echo "    - -I$(PROJECT_ROOT)/xdelta/third_party"; \
-	  pkg-config --cflags glib-2.0 2>/dev/null | tr ' ' '\n' | while read -r flag; do \
-	    [ -n "$$flag" ] && echo "    - $$flag"; \
-	  done; \
-	  echo "    - -DMETHOD=$(METHOD)"; \
-	  echo "    - -DDEBUG_DIFF_DISTRIBUTION=$(DEBUG_DIFF_DISTRIBUTION)"; \
-	  echo "    - -DDEBUG_SECTION_SIZE=$(DEBUG_SECTION_SIZE)"; \
-	  echo "    - -DDEBUG_PRINTF=$(DEBUG_PRINTF)"; \
-	  echo "    - -DDELTA_QUANT_DIV=$(DELTA_QUANT_DIV)"; \
-	  echo "    - -DNUM_FEATURES=$(NUM_FEATURES)"; \
-	  echo "    - -DCHAIN_MAX_DEPTH=$(CHAIN_MAX_DEPTH)"; \
-	  echo "    - -DFEATURE_BUCKET_MAX_LEN=$(FEATURE_BUCKET_MAX_LEN)"; \
-	  echo "    - -DITEM_TABLE_HIGH_WATERMARK_PCT=$(ITEM_TABLE_HIGH_WATERMARK_PCT)"; \
-	  echo "    - -DITEM_TABLE_LOW_WATERMARK_PCT=$(ITEM_TABLE_LOW_WATERMARK_PCT)"; \
-	  echo "    - -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\""; \
-	  echo "    - -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)"; \
-	} > .clangd
 
 clean:
 	rm -rf $(OBJ_DIR) $(BIN_DIR)

@@ -7,7 +7,6 @@
 #   exp_scripts/build.sh -c                  # 先 make clean 再全量编译
 #   exp_scripts/build.sh -j <N>              # 并行任务数 (默认: nproc)
 #   exp_scripts/build.sh -t <target>         # 指定 make 目标 (默认 all, 例如 bench_restore)
-#   exp_scripts/build.sh -g                  # 编译后重新生成 .clangd
 #   exp_scripts/build.sh -v                  # 实时显示完整编译输出 (默认静默)
 #   exp_scripts/build.sh METHOD=3 [VAR=v ..] # 透传 make 变量 (METHOD= 会自动先 clean)
 #
@@ -25,12 +24,11 @@ set -euo pipefail
 # ==================== 函数定义 ====================
 
 usage() {
-    echo "用法: $0 [-c] [-j <N>] [-t <target>] [-g] [VAR=value ...]"
+    echo "用法: $0 [-c] [-j <N>] [-t <target>] [VAR=value ...]"
     echo "选项:"
     echo "  -c            先 make clean 再编译"
     echo "  -j <N>        并行编译任务数 (默认: nproc)"
     echo "  -t <target>   make 目标 (默认: all, 可选 bench_restore 等)"
-    echo "  -g            编译后重新生成 .clangd"
     echo "  -v            实时显示完整编译输出 (默认: 静默, 失败时才回显错误尾部)"
     echo "  -h            显示帮助"
     echo "其余参数原样透传给 make (如 METHOD=3 ITEM_TABLE_MAX_MEMORY=...)"
@@ -66,15 +64,13 @@ detect_item_table_max_memory() {
 TARGET="all"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 DO_CLEAN=0
-DO_CLANGD=0
 VERBOSE=0
 
-while getopts "cj:t:gvh" opt; do
+while getopts "cj:t:vh" opt; do
     case $opt in
         c) DO_CLEAN=1 ;;
         j) JOBS="$OPTARG" ;;
         t) TARGET="$OPTARG" ;;
-        g) DO_CLANGD=1 ;;
         v) VERBOSE=1 ;;
         h) usage ;;
         *) usage ;;

@@ -5,12 +5,13 @@ libjpeg-turbo-1.5.2/
 obj/
 .vscode/
 .codebuddy/
+.clangd
+compile_commands.json
 diffdumps/
 diff.png
 libjxl-0.7.2/
 __pycache__/
 models/
-tools/
 output/
 restore/
 compress_results/
