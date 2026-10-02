@@ -31,3 +31,18 @@ charls-2.4.4/
 describe_results.txt
 fea_num/
 compress_mode/
+
+# Experiment results generated under exp_scripts/ (never commit these)
+exp_scripts/abs_delta/mlic_bound_sim/*.csv
+exp_scripts/abs_delta/mlic_bound_sim/*.txt
+exp_scripts/abs_delta/mlic_bound_sim/ref_bounds/
+exp_scripts/abs_delta/mlic_bound_sim/sim_per_image/
+exp_scripts/abs_delta/mlic_bound_sim/sim_restore/
+exp_scripts/abs_delta/statistic/*.csv
+exp_scripts/abs_delta/statistic/*.txt
+exp_scripts/**/compress_results/
+exp_scripts/**/restore_results/
+exp_scripts/**/iqa_results/
+exp_scripts/**/abs_delta_results/
+exp_scripts/**/plot/
+exp_scripts/**/plot_nonbase/
