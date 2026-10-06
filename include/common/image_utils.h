@@ -143,6 +143,18 @@ int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
                                        image_t **image_out);
 
 /**
+ * jpeg_decode_pixels3_from_dct_coeffs - 从 dct_coeff_t 缓冲重建三平面
+ * YCbCr 像素 (含色度, 不上采样; --base-codec jpegls 的 base 往返用)
+ *
+ * 与 jpeg_decode_pixels_from_dct_coeffs 同源 (同一份系数逐块逆量化
+ * +IDCT), 但解码全部分量平面 (y_only=0)。灰度图返回 image 但
+ * chroma_width/height 为 0, 调用方据此回退。
+ */
+int jpeg_decode_pixels3_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                        const dct_coeff_t *dct,
+                                        image_t **image_out);
+
+/**
  * jpeg_decode_dct_from_mem - 从内存 JPEG 数据解码 DCT 系数
  *
  * @data:       JPEG 数据指针

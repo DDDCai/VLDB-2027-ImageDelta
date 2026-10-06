@@ -3,9 +3,13 @@ CC = gcc
 JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install-simd
 # JPEG XL 本地目录 (--jxl-base 的 base 图无损重压缩, 与 recompress 同源)
 JXL_DIR = libjxl-0.7.2/install
-CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include -I$(JXL_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
+# CharLS (JPEG-LS) 本地目录 (--base-codec jpegls 的 base 图近无损压缩,
+# 与 recompress 同源)
+CHARLS_DIR = charls-2.4.4/install
+CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include -I$(JXL_DIR)/include -I$(CHARLS_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
 LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0) \
-          -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' -ljxl -ljxl_threads -lhwy
+          -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' -ljxl -ljxl_threads -lhwy \
+          -L$(CHARLS_DIR)/lib64 -Wl,-rpath,'$$ORIGIN/../$(CHARLS_DIR)/lib64' -lcharls
 
 PROJECT_ROOT ?= $(shell pwd)
 
@@ -68,6 +72,7 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/common/image.c \
        $(SRC_DIR)/common/image_utils.c \
        $(SRC_DIR)/common/jxl_codec.c \
+       $(SRC_DIR)/common/jpegls_codec.c \
        $(SRC_DIR)/common/utils.c \
        $(SRC_DIR)/common/exp_stats.c \
        $(SRC_DIR)/common/selective_common.c \
@@ -203,8 +208,6 @@ xdelta-objs:
 
 # JPEG XL 本地目录 (recompress 方法族链接需要)
 JXL_DIR = libjxl-0.7.2/install
-# CharLS (JPEG-LS) 本地目录 (recompress 方法族链接需要)
-CHARLS_DIR = charls-2.4.4/install
 RC_LDFLAGS = $(LDFLAGS) -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' \
              -ljxl -ljxl_threads -lhwy \
              -L$(CHARLS_DIR)/lib64 -Wl,-rpath,'$$ORIGIN/../$(CHARLS_DIR)/lib64' \

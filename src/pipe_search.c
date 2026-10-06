@@ -34,8 +34,11 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <jpeglib.h>
 #include "image_dedup.h"
 #include "search/search_internal.h"
+#include "common/image_utils.h"
+#include "common/jpegls_codec.h"
 
 #define VOTES_THRESHOLD 2
 
@@ -66,6 +69,134 @@ static void settle_item_locked(pipe_item_t *item)
 }
 
 /**
+ * search_jpegls_base_roundtrip - JPEG-LS base 往返 (--base-codec jpegls)
+ *
+ * 本图已被判定为 base (probe 各 settle 分支), 在锁外完成:
+ *   1. 从 item->dct + jpeg_head 追加色度 IDCT 重建三平面像素
+ *      (item->image 为 y_only, .jls 产物需要 Cb/Cr; 与原 JPEG 解码
+ *      逐位一致, 不经文件重读);
+ *   2. 三平面 CharLS 编码 (Near = DELTA_QUANT_DIV - 1) 组装 JPLS
+ *      容器并缓存 (compress 阶段复用, 避免二次编码且保证产物与
+ *      表内恢复像素逐位对应);
+ *   3. 解码容器取回恢复 Y, 替换 item->image->data —— 表项像素即为
+ *      解码端一致像素 (闭环差量: 子代 base_ref_y = 恢复 Y), 置
+ *      state=LOSSY (子代自动走 SIGNED_QUANT 像素域)。
+ *
+ * 任一环节失败 (缺 head/灰度/编码解码失败/维度不符) 均保持 item
+ * 原样返回: state 维持 LOSSLESS、无位流缓存 → compress/write 走
+ * 原图保留语义 (与 compress_base_jxl 失败路径同口径)。
+ *
+ * 时序 (核心): 本函数在 probe 返回 NEED_SETTLE 后、settle (publish+
+ * store) 前的锁外窗口执行。search+diff 为单线程, 任何子代的 probe
+ * 都晚于本 base 的 settle —— 子代捕获的 base_ref_y 必为恢复像素,
+ * "base 尚未 JPEG-LS 处理完即被子代引用"的竞态被结构性消除, 无需
+ * 任何等待机制 (reload 的 base 经 .jls 重建, 见 search_reload.c)。
+ *
+ * 交换安全: base_jpegls 项的 image=恢复像素 而 dct=原 JPEG 系数,
+ * 构成双参考 —— 角色交换禁止交换出此类 base (settle_matched_locked
+ * 安全门), 故本状态不会被带回差量路径。
+ */
+static void search_jpegls_base_roundtrip(pipe_item_t *item)
+{
+    if (g_base_codec != BASE_CODEC_JPEGLS)
+        return;
+    item->base_jpegls = 0;   /* 每次流转权威化 (防流转残留) */
+
+    if (!item->image || !item->image->y_only || !item->dct ||
+        !item->jpeg_head || item->jpeg_head_len == 0 ||
+        item->ncomp != 3) {
+        DPRINTF("[pipe_search] jpegls base 往返跳过 (缺 head/灰度/无像素), 原图保留: %s\n",
+                item->filepath);
+        return;
+    }
+
+    /* 1. 三平面像素重建 (Y 复用 item->image 同源 IDCT, 追加色度) */
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr         jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, item->jpeg_head, item->jpeg_head_len);
+
+    image_t *full = NULL;
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+        jpeg_decode_pixels3_from_dct_coeffs(&cinfo, item->dct, &full) != 0 ||
+        !full) {
+        jpeg_destroy_decompress(&cinfo);
+        DPRINTF("[pipe_search] jpegls base 三平面重建失败, 原图保留: %s\n",
+                item->filepath);
+        return;
+    }
+    jpeg_destroy_decompress(&cinfo);
+
+    if (full->chroma_width <= 0 || full->chroma_height <= 0) {
+        image_destroy(full);   /* 灰度: CharLS 三平面不适用, 原图保留 */
+        return;
+    }
+
+    int w = full->width, h = full->height;
+    int cw = full->chroma_width, ch = full->chroma_height;
+    size_t y_size = (size_t)w * h;
+    size_t c_size = (size_t)cw * ch;
+
+    /* 2. 三平面 CharLS 编码 (Near = DELTA_QUANT_DIV - 1, 参数化) */
+    uint8_t *jls = NULL;
+    size_t jls_len = 0;
+    int rc = jpegls_encode_tri(full->data, w, h,
+                               full->data + y_size,
+                               full->data + y_size + c_size,
+                               cw, ch,
+                               item->jpeg_head, item->jpeg_head_len,
+                               DELTA_QUANT_DIV - 1,
+                               &jls, &jls_len);
+    image_destroy(full);
+    if (rc != 0) {
+        DPRINTF("[pipe_search] jpegls base 编码失败, 原图保留: %s\n",
+                item->filepath);
+        return;
+    }
+
+    /* 3. 解码取回恢复 Y (malloc 分配, 与 image_create_y 分配器一致) */
+    uint8_t *recon_y = NULL;
+    int rw = 0, rh = 0;
+    if (jpegls_decode_y(jls, jls_len, &recon_y, &rw, &rh) != 0 ||
+        rw != w || rh != h) {
+        free(recon_y);
+        g_free(jls);
+        DPRINTF("[pipe_search] jpegls base 解码失败/维度不符, 原图保留: %s\n",
+                item->filepath);
+        return;
+    }
+
+    /* 4. 表项像素替换为解码端一致恢复 Y + 置有损态 + 缓存位流 */
+    free(item->image->data);
+    item->image->data = recon_y;
+    item->state = ITEM_LOSSY;
+    item->base_jpegls = 1;
+    item->jls_bitstream = jls;
+    item->jls_bitstream_len = jls_len;
+
+    DPRINTF("[pipe_search] jpegls base 往返完成 (恢复像素入表, 位流 %zu bytes, near=%d): %s\n",
+            jls_len, DELTA_QUANT_DIV - 1, item->filepath);
+}
+
+/**
+ * pipe_search_settle_base - NEED_SETTLE 配套入库
+ *
+ * 锁外执行 JPEG-LS base 往返 (编码/解码重活, 不持锁), 随后锁内
+ * settle (publish + store)。非 jpegls 模式下往返为空操作, 行为与
+ * 原 "probe 内立即 settle" 完全一致 (仅 settle 时刻后移到同一线程
+ * 的下一条语句, 无可观测差异)。
+ */
+void pipe_search_settle_base(pipe_item_t *item)
+{
+    if (!item) return;
+    search_jpegls_base_roundtrip(item);
+    g_mutex_lock(&g_search_mutex);
+    settle_item_locked(item);
+    g_mutex_unlock(&g_search_mutex);
+}
+
+/**
  * settle_matched_locked - 匹配成功的处理 (要求持有 g_search_mutex)
  *
  * 1. 持有 base 引用 (held_base, ref_count 已++, 防止 cur 在 diff 前
@@ -82,7 +213,8 @@ static void settle_item_locked(pipe_item_t *item)
  *    —— 入库推迟到 diff 完成后的 commit (入库 ⟺ 已 diff ⟺ 重建就绪,
  *    期间 item 不在索引/表, 不可被匹配/逐出); 其余分支照旧立即入库
  *
- * 返回: TRUE = 差量路径 (调用方执行 diff + commit); FALSE = 已入库。
+ * 返回: TRUE = 差量路径 (调用方执行 diff + commit); FALSE = 已判为
+ * base (调用方经 pipe_search_settle_base 锁外往返后入库)。
  *
  * votes < VOTES_THRESHOLD 或纯 DCT 模式下无损条件不满足时 (以及角色
  * 交换弃用原 base 时), 弃用的 base 引用经 *dropped_base_out 交还调用方,
@@ -121,8 +253,7 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
             item->chain_depth = 1;             /* 原图: 第 1 层 */
             *dropped_base_out = item->held_base;
             item->held_base = NULL;
-            settle_item_locked(item);
-            return FALSE;
+            return FALSE;   /* NEED_SETTLE: 调用方锁外往返后入库 */
         }
     }
 
@@ -181,6 +312,9 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
         item->held_base->chain_depth == 1 &&
         item->held_base->ref_count == 2 &&   /* 表(1)+held(1): 首次 write 已完成 */
         item->held_base->image != NULL && item->image != NULL &&
+        item->held_base->base_jpegls == 0 && /* jpegls base 不交换: 其 image=恢复像素
+                                              * 与 dct=原系数构成双参考, 交换回差量
+                                              * 路径会破坏闭环一致性 */
         search_index_child_count_get(best_filepath) == 0) {
         pipe_item_t *old_base = item->held_base;
         int rot2 = 0, flip2 = 0;
@@ -199,13 +333,13 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
                     item->filepath, (unsigned long)item->lum_quant_sum,
                     (unsigned long)old_base->lum_quant_sum, votes2);
 
-            /* ① cur (高质量) 转为未压缩 base: 原图保留 = 无损链, 第 1 层 */
+            /* ① cur (高质量) 转为未压缩 base: 原图保留 = 无损链, 第 1 层
+             * (入库推迟到 NEED_SETTLE: 锁外 JPEG-LS 往返后 settle) */
             item->match_filepath[0] = '\0';
             item->trans_rot = item->trans_flip = 0;
             item->trans_ox = item->trans_oy = 0;
             item->state = ITEM_LOSSLESS;
             item->chain_depth = 1;
-            settle_item_locked(item);
 
             /* ② 原 base 打回重匹配: 移出索引与表 (保持原图 state/层数
              * 语义), ++ref_count 为打回流转的 pipeline 引用 (remove 后
@@ -254,8 +388,7 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
         item->chain_depth = 1;             /* 原图: 第 1 层 */
         *dropped_base_out = item->held_base;
         item->held_base = NULL;
-        settle_item_locked(item);
-        return FALSE;
+        return FALSE;   /* NEED_SETTLE: 调用方锁外往返后入库 */
     }
 
     if (g_compress_mode == COMPRESS_MODE_PIXEL)
@@ -308,11 +441,13 @@ int pipe_search_init(void)
 /**
  * pipe_search_probe - 锁内探测 (合并 search+diff 线程的第一步)
  *
- * 完成 vote → 分派: 未匹配/否决/交换分支立即入库并返回 SETTLED;
- * 正常差量分支完成预备 (held_base / trans_* / state / chain_depth /
- * base_ref_y / child_count++) 并返回 NEED_DIFF (item 不入库, 由调用方
- * 锁外执行 pipe_diff_process 后锁内 commit); 打回/reload 分支返回
- * CONSUMED (所有权转移)。
+ * 完成 vote → 分派: 未匹配/否决/交换分支完成 base 语义置位 (match
+ * 清空 / state / 层数) 后返回 NEED_SETTLE (由调用方经
+ * pipe_search_settle_base 锁外 JPEG-LS 往返后锁内入库; 非 jpegls
+ * 模式下等价于立即入库); 正常差量分支完成预备 (held_base / trans_* /
+ * state / chain_depth / base_ref_y / child_count++) 并返回 NEED_DIFF
+ * (item 不入库, 由调用方锁外执行 pipe_diff_process 后锁内 commit);
+ * 打回/reload 分支返回 CONSUMED (所有权转移)。
  */
 search_probe_result_t pipe_search_probe(pipe_item_t *item,
                                         pipe_item_t **reinjected_out)
@@ -340,7 +475,9 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
     int best_count = search_index_vote_best(item, best_filepath,
                                             sizeof(best_filepath));
 
-    /* ② 未达阈值: 未匹配, 清空 match, 作为 base 入库 */
+    /* ② 未达阈值: 未匹配, 清空 match, 作为 base 入库。
+     * 不在锁内立即 settle: 返回 NEED_SETTLE 由合并线程锁外完成
+     * JPEG-LS base 往返后再锁内入库 (见 pipe_search_settle_base)。 */
     if (best_count < SEARCH_MATCH_THRESHOLD) {
         item->match_filepath[0] = '\0';
         item->state = ITEM_LOSSLESS;
@@ -348,9 +485,8 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
         item->base_ref_y = NULL;
         DPRINTF("[pipe_search] 当前图: %s → 未找到可靠相似图片 (匹配特征数=%d, 阈值=%d), 作为 base 入库\n",
                item->filepath, best_count, SEARCH_MATCH_THRESHOLD);
-        settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
-        return SEARCH_PROBE_SETTLED;
+        return SEARCH_PROBE_NEED_SETTLE;
     }
 
     strncpy(item->match_filepath, best_filepath, MAX_PATH_LEN - 1);
@@ -368,7 +504,9 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
         g_mutex_unlock(&g_search_mutex);
         if (dropped_base)   /* 弃用的 base 引用, 锁外释放 */
             search_item_table_release(dropped_base);
-        return need_diff ? SEARCH_PROBE_NEED_DIFF : SEARCH_PROBE_SETTLED;
+        /* FALSE 分支 (votes 不足/角色交换转 base/纯 DCT 否决) 均为
+         * "本图成为 base": NEED_SETTLE 锁外往返后入库 */
+        return need_diff ? SEARCH_PROBE_NEED_DIFF : SEARCH_PROBE_NEED_SETTLE;
     }
 
     /* ④ base 曾 reload 失败 (黑名单): 视为未匹配, 按 base 保留 */
@@ -379,9 +517,8 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
         item->state = ITEM_LOSSLESS;
         item->chain_depth = 1;             /* 原图: 第 1 层 (§7.7) */
         item->base_ref_y = NULL;
-        settle_item_locked(item);
         g_mutex_unlock(&g_search_mutex);
-        return SEARCH_PROBE_SETTLED;
+        return SEARCH_PROBE_NEED_SETTLE;
     }
 
     /* ④' reload 前预判 (常驻特征副本, 零 IO 成本): 可压缩性判定所需的
@@ -419,9 +556,8 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
             item->state = ITEM_LOSSLESS;   /* 原图保留: 无损链 */
             item->chain_depth = 1;         /* 原图: 第 1 层 (§7.7) */
             item->base_ref_y = NULL;
-            settle_item_locked(item);
             g_mutex_unlock(&g_search_mutex);
-            return SEARCH_PROBE_SETTLED;
+            return SEARCH_PROBE_NEED_SETTLE;
         }
     }
 
@@ -545,6 +681,12 @@ gpointer pipe_search_stage_thread(gpointer arg)
                 } else {
                     ret = dret;
                 }
+            } else if (pr == SEARCH_PROBE_NEED_SETTLE) {
+                /* base 入库 (锁外 JPEG-LS 往返 → 锁内 settle)。
+                 * search+diff 单线程有序性: 任何子代 probe 都晚于本
+                 * settle —— 子代捕获的 base 参考必为往返后的解码端
+                 * 一致恢复像素, 无需任何等待机制。 */
+                pipe_search_settle_base(item);
             } else if (pr == SEARCH_PROBE_CONSUMED) {
                 ret = PIPE_STAGE_CONSUMED;
             } else if (pr != SEARCH_PROBE_SETTLED) {

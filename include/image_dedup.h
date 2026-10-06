@@ -132,6 +132,21 @@ extern compress_mode_t g_compress_mode;
  * 无需任何开关。 */
 extern int g_compress_base_jxl;
 
+/* base 图压缩编码 (CLI --base-codec; pipeline.c 定义, 派生并同步
+ * g_compress_base_jxl 以控制既有 jxl 分支的爆炸半径)。
+ * jpegls 模式: base 图在 search 阶段判定为 base 的时刻 (settle 前,
+ * 锁外) 就地完成 JPEG-LS 编码→解码往返 (Near = DELTA_QUANT_DIV - 1),
+ * item_table 存放带误差的恢复像素 (闭环: 表项 ⟺ 解码端一致), 编码
+ * 位流缓存随 item 到 compress 复用, write 落盘 .jls。子代一律走
+ * SIGNED_QUANT 像素域差量 (jls base 视为有损态); 反压缩放弃图保留
+ * 原图 (与默认模式一致)。仅支持像素解码方法 (need_pixel_decode=1)。 */
+typedef enum {
+    BASE_CODEC_NONE   = 0,   /* base 原图保留 (默认) */
+    BASE_CODEC_JXL    = 1,   /* base JPEG-XL 无损重压缩 (--jxl-base 等价) */
+    BASE_CODEC_JPEGLS = 2,   /* base JPEG-LS 近无损压缩 (Near=DIV-1) */
+} base_codec_t;
+extern base_codec_t g_base_codec;
+
 /* cmp 文件格式常量 */
 #define CMP_MAGIC       "IDED"
 #define CMP_MAGIC_LEN   4
@@ -145,6 +160,10 @@ extern int g_compress_base_jxl;
 #define CMP_FLAG_COMPASS_ROT_SHIFT  2
 #define CMP_FLAG_COMPASS_FLIP_MASK  0x0030  /* 0/1 = 无/水平翻转 (垂直翻转 = rot=2 + flip=1) */
 #define CMP_FLAG_COMPASS_FLIP_SHIFT 4
+
+/* bit6: kept 数据为 JPEG-LS 三流容器 (KJLS, Near=DELTA_QUANT_DIV-1),
+ * 存于 kept_jpeg 槽位; 未置位 = 旧格式自包含 JPEG。仅 SQ 路径使用 */
+#define CMP_FLAG_KEPT_JLS           0x0040
 
 /* ============================================================
  *  总方法开关 (替代原来的 FEATURE_METHOD / DIFF_METHOD / COMPRESS_METHOD)
@@ -293,8 +312,15 @@ typedef struct {
      * 其他路径这些字段为 NULL/0) */
     uint8_t *kept_bitmap;   /* 位图: 1=该 DCT 块保留原样 (kept_jpeg 原样保存), 0=走像素差量 */
     size_t   kept_bitmap_len;
-    uint8_t *kept_jpeg;     /* 保留区域DCT块的JPEG编码数据 */
+    uint8_t *kept_jpeg;     /* 保留区域数据: 旧格式 = DCT 块 JPEG 编码;
+                             * CMP_FLAG_KEPT_JLS 置位时 = KJLS 容器
+                             * (JPEG-LS 三流, 见 jpegls_codec.h) */
     size_t   kept_jpeg_len;
+    uint8_t *kept_jls;      /* [diff 阶段 KJLS 产码缓存] 编码→解码往返的
+                             * 位流 (diff 产, compress 消费后转移至
+                             * kept_jpeg 槽位; 与 jls_bitstream 同款
+                             * 产码前移模式) */
+    size_t   kept_jls_len;
     int      bmp_cols[3];   /* 各分量块网格列数 (ceil(像素宽/8), 每块 8x8 像素) */
     int      bmp_rows[3];   /* 各分量块网格行数 */
     int      kept_count;    /* 保留块总数 */
@@ -430,6 +456,18 @@ struct pipe_item_s {
      * 防角色交换重注入项残留。 */
     uint8_t   base_jxl;
 
+    /* --base-codec jpegls: 本图已按 JPEG-LS base 处理 (search 阶段
+     * settle 前的往返成功): image->data 已替换为 .jls 解码端一致恢复
+     * Y 像素, state=LOSSY, 常驻特征副本记录 base_jpegls (reload 重建
+     * 与角色交换安全门依据)。jls_bitstream 为往返产出的 .jls 容器
+     * (g_malloc), compress 阶段转移给 diff.compressed (避免二次编码,
+     * 保证产物与表内恢复像素逐位对应); 往返失败两者皆空 → 原图保留。
+     * 角色交换禁止交换出 base_jpegls 项 (其 image=恢复像素 与 dct=原
+     * 系数构成双参考, 见 settle_matched_locked 安全门)。 */
+    uint8_t   base_jpegls;
+    uint8_t  *jls_bitstream;     /* JPLS 容器位流 (g_malloc; compress 转移) */
+    size_t    jls_bitstream_len;
+
     /* 解码端一致 Y 重建 (闭环差量): 仅 LOSSY 差量项 (SIGNED_QUANT 路径)
      * 非空, diff 阶段以「base 的解码端一致像素」为参考算完差量后, 用恢复
      * 端同一批函数回放生成。生命周期: write 成功 → 与原图交换 (image->data
@@ -448,8 +486,13 @@ struct pipe_item_s {
 typedef enum {
     SEARCH_PROBE_SETTLED   = 0,   /* 已入库 (未匹配/否决/交换等), 无需差量 */
     SEARCH_PROBE_NEED_DIFF = 2,   /* 差量路径: held_base/base_ref_y/state 已就绪 */
-    SEARCH_PROBE_CONSUMED  = 1    /* 所有权已转移 (打回/reload 终点),
+    SEARCH_PROBE_CONSUMED  = 1,   /* 所有权已转移 (打回/reload 终点),
                                    * 数值与 PIPE_STAGE_CONSUMED 一致 */
+    SEARCH_PROBE_NEED_SETTLE = 3  /* 已判为 base 但未入库: 调用方锁外执行
+                                   * JPEG-LS base 往返 (仅 jpegls 模式;
+                                   * 其他模式为直接入库) 后锁内 settle。
+                                   * 保证子代 probe 时 base 必已完成往返
+                                   * (表项 ⟺ 解码端一致, 单线程有序性) */
 } search_probe_result_t;
 
 /* ============================================================
@@ -597,9 +640,17 @@ gpointer pipe_search_stage_thread(gpointer arg);
  * RELOAD_CUR), 所有权交还调用方锁外发送 RELOAD_REQ_CUR 打回流水线
  * 头部——不持 g_search_mutex 做队列操作。无交换时置 NULL。
  * 返回 search_probe_result_t: SETTLED (已入库) / NEED_DIFF (差量路径
- * 就绪, 由合并线程执行 pipe_diff_process + 锁内 commit) / CONSUMED。 */
+ * 就绪, 由合并线程执行 pipe_diff_process + 锁内 commit) /
+ * NEED_SETTLE (已判为 base, 由合并线程经 pipe_search_settle_base
+ * 锁外 JPEG-LS 往返后锁内 settle) / CONSUMED。 */
 search_probe_result_t pipe_search_probe(pipe_item_t *item,
                                         pipe_item_t **reinjected_out);
+/* NEED_SETTLE 的配套入库: 锁外执行 --base-codec jpegls 的 base 往返
+ * (编码→解码, item_table 替换为解码端一致恢复像素并缓存 .jls 位流;
+ * 非 jpegls 模式为空操作), 随后锁内 settle (publish + store)。
+ * 单线程有序性保证任何子代 probe 时 base 必已完成往返——结构性消除
+ * "子代把未处理 base 当参考"的竞态。 */
+void pipe_search_settle_base(pipe_item_t *item);
 int pipe_search_init(void);
 void pipe_search_cleanup(void);
 pipe_item_t *pipe_search_get_item(const char *filepath);
@@ -664,6 +715,12 @@ int restore_run(const char *input_dir, const char *output_dir);
  * 加 .jpg>, 自动创建父目录)。恢复主流程与 bench_restore 的 jxl 计时
  * 路径共用。返回 0 成功, -1 失败。 */
 int restore_jxl_entry(const char *jxl_path, const char *rel,
+                      const char *output_dir);
+
+/* 顶层 .jls 恢复 (--base-codec jpegls 模式的 base 图): 三平面 CharLS
+ * 解码, 用容器内保存的原 JPEG head 重编码 jpg 落盘 (<output_dir>/<rel
+ * 去 .jls 加 .jpg>)。返回 0 成功, -1 失败。 */
+int restore_jls_entry(const char *jls_path, const char *rel,
                       const char *output_dir);
 
 /* 取单张 cmp 的解码端一致 Y 平面 (闭环差量: reload 重建用)。

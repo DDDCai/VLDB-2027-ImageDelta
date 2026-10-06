@@ -69,15 +69,19 @@
 #include <sys/stat.h>
 #include "image_dedup.h"
 #include "common/image_utils.h"
+#include "common/jpegls_codec.h"
+#include "common/jxl_codec.h"
 #include "omp_threads.h"
 #include "bench_common.h"
 
 /* ---- 全局配置 (main 解析) ---- */
 static char g_orig_dir[BENCH_PATH_MAX];        /* -i 原图数据集根目录 */
 static char g_restore_dir[BENCH_PATH_MAX * 2]; /* -o 恢复 jpg 输出目录 (空 = 不落盘) */
+static int  g_jls_mode = 0;                    /* -l: 收集并统计 .jls 有损 base */
 
 /* ---- 计数 ---- */
 static size_t g_cmp_total     = 0;  /* 收集到的 cmp 数 */
+static size_t g_jls_total     = 0;  /* 收集到的 .jls 有损 base 数 (-l) */
 static size_t g_restore_ok    = 0;  /* restore_run 成功 */
 static size_t g_restore_fail  = 0;  /* restore_run 失败 */
 static size_t g_compare_ok    = 0;  /* 完成逐像素比较 */
@@ -109,7 +113,7 @@ static double  g_hook_ms     = 0.0;    /* 当前图钩子耗时 (原图解码+�
 
 static void add_restore_sample(double ms)
 {
-    if (!g_restore_ms || g_ns_r >= g_cmp_total)
+    if (!g_restore_ms || g_ns_r >= bench_nents)
         return;
     g_restore_ms[g_ns_r++] = ms;
     g_restore_sum += ms;
@@ -171,7 +175,8 @@ static int resolve_orig_path(const char *rel, char *out, size_t cap)
     char stem[BENCH_PATH_MAX];
     size_t rlen = strlen(rel);
     const char *dot = strrchr(rel, '.');
-    size_t slen = (dot && strcasecmp(dot, ".cmp") == 0)
+    size_t slen = (dot && (strcasecmp(dot, ".cmp") == 0 ||
+                           strcasecmp(dot, ".jls") == 0))
                   ? (size_t)(dot - rel) : rlen;
     if (slen == 0 || slen >= sizeof(stem)) return -1;
     memcpy(stem, rel, slen);
@@ -489,7 +494,8 @@ static int save_summary(const char *path, double wall_s)
     const method_desc_t *m = method_get_current();
     fprintf(f, "# bench_abs_delta 恢复像素绝对差量分布统计\n");
     fprintf(f, "# 口径: 重编码前内存还原像素 vs 原图解码像素, |Δ|∈[0,255] 整数\n");
-    fprintf(f, "#       仅被压缩 cmp 的恢复图 (仅作 base 的未压缩图无差量, 不统计)\n");
+    fprintf(f, "#       仅被压缩图 (非base 口径): cmp 恢复图%s\n",
+            g_jls_mode ? " + .jls 有损 base (三平面冷解码, 同池实测)" : "");
     fprintf(f, "#       DCT_SUB 无损路径 (auto/dct 模式) 直接记全零差量 (字节级无损)\n");
     fprintf(f, "#       Y 平面 = pixel 模式差量作用平面; 全平面 = Y+Cb+Cr (色度\n");
     fprintf(f, "#       来自 kept 原始 DCT, 与原图逐位一致, 作对照)\n");
@@ -498,6 +504,8 @@ static int save_summary(const char *path, double wall_s)
     fprintf(f, "method=%s (ID=%d)\n", m->name, m->method_id);
     fprintf(f, "delta_quant_div=%d\n", DELTA_QUANT_DIV);
     fprintf(f, "cmp_total=%zu\n", g_cmp_total);
+    if (g_jls_mode)
+        fprintf(f, "jls_total=%zu\n", g_jls_total);
     fprintf(f, "restored_ok=%zu\n", g_restore_ok);
     fprintf(f, "restore_fail=%zu\n", g_restore_fail);
     fprintf(f, "compare_ok=%zu\n", g_compare_ok);
@@ -541,11 +549,13 @@ static void print_pix_line(const char *tag, const abs_pix_stats_t *s)
 static void usage(void)
 {
     printf("用法: bin/bench_abs_delta -d <cmp目录|单个.cmp> -i <原图数据集目录>\n"
-           "          [-o <恢复jpg输出目录> [-r <时延summary>]] [-s <summary>]\n"
+           "          [-l] [-o <恢复jpg输出目录> [-r <时延summary>]] [-s <summary>]\n"
            "          [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]\n"
            "  恢复逐 cmp 执行, 在重编码前内存还原像素上统计与原图的 |Δ| 分布\n"
            "  (像素级直方图 + 按图箱线图); 默认跳过重编码与落盘, -o 指定时\n"
-           "  按常规语义重编码落盘恢复 jpg (供 iqa), -r 输出恢复时延统计\n");
+           "  按常规语义重编码落盘恢复 jpg (供 iqa), -r 输出恢复时延统计\n"
+           "  -l 收集 .jls 有损 base (--base-codec jpegls 模式): 三平面 CharLS\n"
+           "  冷解码 vs 原图, |Δ| 与 cmp 同池计入非base 口径分布\n");
     exit(0);
 }
 
@@ -561,6 +571,7 @@ int main(int argc, char *argv[])
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) input = argv[++i];
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) orig = argv[++i];
+        else if (strcmp(argv[i], "-l") == 0) g_jls_mode = 1;
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) restore_out = argv[++i];
         else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) restore_sum = argv[++i];
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) sum = argv[++i];
@@ -594,7 +605,9 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* ---- 收集 cmp (bench_common: mtime 新→旧, rel 保留子目录结构) ---- */
+    /* ---- 收集 cmp (bench_common: mtime 新→旧, rel 保留子目录结构);
+     * -l 模式同时收集 .jls 有损 base (--base-codec jpegls), 与 cmp
+     * 同池进入非base |Δ| 统计 ---- */
     if (S_ISREG(st.st_mode)) {
         if (bench_push_single_file(input, ".cmp") != 0) return 1;
     } else if (S_ISDIR(st.st_mode)) {
@@ -603,22 +616,35 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[bench] 输入既非文件也非目录: %s\n", input);
         return 1;
     }
+    if (g_jls_mode && S_ISDIR(st.st_mode))
+        bench_collect(input, "", ".jls");
     bench_sort_ents();
-    g_cmp_total = bench_nents;
-    if (g_cmp_total == 0) {
-        fprintf(stderr, "[bench] 未找到 .cmp: %s\n", input);
+    for (size_t i = 0; i < bench_nents; i++)
+        g_jls_total += bench_is_ext(bench_ents[i].rel, ".jls") ? 1 : 0;
+    g_cmp_total = bench_nents - g_jls_total;
+    if (bench_nents == 0) {
+        fprintf(stderr, "[bench] 未找到 .cmp%s: %s\n",
+                g_jls_mode ? "/.jls" : "", input);
         return 1;
     }
 
-    /* ---- 链层回溯 (静态读头部, 与统计无关, 失败记 -1) ---- */
-    for (size_t i = 0; i < bench_nents; i++)
-        bench_ents[i].depth = ad_chain_depth_walk(bench_ents[i].abs, 0);
+    /* ---- 链层回溯 (静态读头部, 与统计无关, 失败记 -1);
+     * .jls base 无差量父代, 恒第 1 层 ---- */
+    for (size_t i = 0; i < bench_nents; i++) {
+        if (bench_is_ext(bench_ents[i].rel, ".jls"))
+            bench_ents[i].depth = 1;
+        else
+            bench_ents[i].depth = ad_chain_depth_walk(bench_ents[i].abs, 0);
+    }
 
     const method_desc_t *m = method_get_current();
     printf("[bench] 方法: %s (ID=%d), DELTA_QUANT_DIV=%d\n",
            m->name, m->method_id, DELTA_QUANT_DIV);
     printf("[bench] cmp 数据集: %s (%zu 个), 原图数据集: %s\n",
            input, g_cmp_total, g_orig_dir);
+    if (g_jls_mode)
+        printf("[bench] .jls 有损 base: %zu 个 (三平面冷解码 vs 原图, 同池统计)\n",
+               g_jls_total);
     printf("[bench] 口径: 重编码前内存还原像素 vs 原图 |Δ|; DCT_SUB 无损产物\n"
            "[bench]       (auto/dct 模式) 直接记全零差量\n");
     if (g_restore_dir[0])
@@ -642,18 +668,18 @@ int main(int argc, char *argv[])
         printf("[bench] 预热完成 (%d 遍, cmp + 原图)\n", warm);
     }
 
-    /* ---- 按图样本缓冲 (每 cmp 至多一个样本) ---- */
-    g_s_mean_y   = malloc(g_cmp_total * sizeof(double));
-    g_s_max_y    = malloc(g_cmp_total * sizeof(double));
-    g_s_p99_y    = malloc(g_cmp_total * sizeof(double));
-    g_s_mean_all = malloc(g_cmp_total * sizeof(double));
-    g_s_max_all  = malloc(g_cmp_total * sizeof(double));
+    /* ---- 按图样本缓冲 (每条目至多一个样本; .jls 与 .cmp 同池) ---- */
+    g_s_mean_y   = malloc(bench_nents * sizeof(double));
+    g_s_max_y    = malloc(bench_nents * sizeof(double));
+    g_s_p99_y    = malloc(bench_nents * sizeof(double));
+    g_s_mean_all = malloc(bench_nents * sizeof(double));
+    g_s_max_all  = malloc(bench_nents * sizeof(double));
     if (!g_s_mean_y || !g_s_max_y || !g_s_p99_y || !g_s_mean_all || !g_s_max_all) {
         fprintf(stderr, "[bench] 样本缓冲分配失败\n");
         return 1;
     }
     if (g_restore_dir[0]) {
-        g_restore_ms = malloc(g_cmp_total * sizeof(double));
+        g_restore_ms = malloc(bench_nents * sizeof(double));
         if (!g_restore_ms) {
             fprintf(stderr, "[bench] 时延样本缓冲分配失败\n");
             return 1;
@@ -696,6 +722,56 @@ int main(int argc, char *argv[])
                 continue;
             }
             out_dir = entry_out;
+        }
+
+        /* ---- .jls 有损 base (--base-codec jpegls): 不经差量恢复,
+         * 直接三平面 CharLS 冷解码 (重编码前像素) vs 原图, 与 cmp
+         * 同池计入非base 口径 |Δ| 统计; depth 恒第 1 层 ---- */
+        if (bench_is_ext(bench_ents[i].rel, ".jls")) {
+            size_t jls_len = 0;
+            uint8_t *jls = jxl_read_file(bench_ents[i].abs, &jls_len);
+            if (!jls) {
+                g_restore_fail++;
+                fprintf(stderr, "[bench] .jls 读取失败, 跳过: %s\n",
+                        bench_ents[i].abs);
+                continue;
+            }
+            uint8_t *planes = NULL, *head = NULL;
+            int w = 0, h = 0, cw = 0, ch = 0;
+            size_t head_len = 0;
+            double a = bench_now_ms();
+            int rc = jpegls_decode_tri(jls, jls_len, &planes, &w, &h, &cw, &ch,
+                                       &head, &head_len);
+            g_free(jls);
+            if (rc != 0) {
+                g_restore_fail++;
+                fprintf(stderr, "[bench] .jls 解码失败, 跳过: %s\n",
+                        bench_ents[i].abs);
+                continue;
+            }
+            double decode_ms = bench_now_ms() - a;
+
+            /* 解码平面 → image_t 视图 (钩子按 image 语义比较; data 布局
+             * Y+Cb+Cr 连续, 与 image_create 分配一致) */
+            image_t *img = image_create(w, h, cw, ch);
+            if (!img) {
+                free(planes);
+                g_free(head);
+                g_restore_fail++;
+                fprintf(stderr, "[bench] .jls 像素视图分配失败: %s\n",
+                        bench_ents[i].abs);
+                continue;
+            }
+            memcpy(img->data, planes, (size_t)w * h + 2 * (size_t)cw * ch);
+            free(planes);
+            g_free(head);
+
+            abs_delta_hook(bench_ents[i].rel, img, NULL);
+            image_destroy(img);
+            g_restore_ok++;
+            if (g_restore_ms)
+                add_restore_sample(decode_ms);   /* 时延 = 解码 (比较在钩子, 不计) */
+            continue;
         }
 
         g_hook_ms = 0.0;

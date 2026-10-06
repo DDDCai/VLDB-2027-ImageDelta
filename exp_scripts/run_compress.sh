@@ -23,18 +23,22 @@ INPUT_DIR="test/input/"
 OUT_DIR=""
 COMPRESS_MODE=""
 JXL_BASE=0
+JLS_BASE=0
 BIN="./bin/image_dedup"
 
 # ==================== 函数定义 ====================
 
 usage() {
-    echo "用法: $0 -d <输入目录> -o <输出目录> [-m auto|dct|pixel] [-j] [-b <二进制路径>]"
+    echo "用法: $0 -d <输入目录> -o <输出目录> [-m auto|dct|pixel] [-j] [-l] [-b <二进制路径>]"
     echo "选项:"
     echo "  -d <目录>    输入图片目录 (默认: test/input/)"
     echo "  -o <目录>    压缩输出目录 (必须)"
     echo "  -m <策略>    压缩策略 auto|dct|pixel (默认: 空 = 二进制默认)"
     echo "  -j           开启 base 图 JPEG-XL 压缩 (--jxl-base): base 与反压缩"
     echo "               放弃图退化为 .jxl 落盘, 输出自包含 (默认关闭)"
+    echo "  -l           开启 base 图 JPEG-LS 压缩 (--base-codec jpegls): base 图"
+    echo "               以 .jls 近无损落盘 (Near=DELTA_QUANT_DIV-1), 反压缩放弃图"
+    echo "               保留原图, 输出自包含 (默认关闭; 与 -j 互斥)"
     echo "  -b <路径>    压缩二进制路径 (默认: ./bin/image_dedup)"
     echo "  -h           显示帮助"
     exit 0
@@ -66,6 +70,8 @@ print_compress_stats() {
     cmp_count=$(find "${out_dir}" -name "*.cmp" | wc -l)
     local jxl_count
     jxl_count=$(find "${out_dir}" -name "*.jxl" | wc -l)
+    local jls_count
+    jls_count=$(find "${out_dir}" -name "*.jls" | wc -l)
 
     echo ""
     echo "  ┌───────────────────────────────────────────────┐"
@@ -75,25 +81,36 @@ print_compress_stats() {
     echo "  │ 整体压缩率:   ${overall_ratio:-?}%  (输出/原始, 均含base图)"
     echo "  │ 非base压缩率: ${nonbase_ratio:-?}%  (非base输出/非base原始, 均不含base图)"
     echo "  │ CMP文件数:    ${cmp_count}"
-    echo "  │ JXL文件数:    ${jxl_count}"
+    if [ "${jxl_count}" -gt 0 ]; then
+        echo "  │ JXL文件数:    ${jxl_count}"
+    fi
+    if [ "${jls_count}" -gt 0 ]; then
+        echo "  │ JLS文件数:    ${jls_count}"
+    fi
     echo "  └───────────────────────────────────────────────┘"
     echo ""
 }
 
 # ==================== 主逻辑 ====================
 
-while getopts "d:o:m:jb:h" opt; do
+while getopts "d:o:m:jlb:h" opt; do
     case $opt in
         d) INPUT_DIR="$OPTARG" ;;
         o) OUT_DIR="$OPTARG" ;;
         m) COMPRESS_MODE="$OPTARG" ;;
         j) JXL_BASE=1 ;;
+        l) JLS_BASE=1 ;;
         b) BIN="$OPTARG" ;;
         h) usage ;;
         *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
+
+if [ "${JXL_BASE}" = "1" ] && [ "${JLS_BASE}" = "1" ]; then
+    echo "错误: -j (--jxl-base) 与 -l (--base-codec jpegls) 互斥, 请只用其一"
+    exit 1
+fi
 
 # 脚本位于 exp_scripts/, cd 到项目根目录 (相对路径按项目根解析)
 cd "$(dirname "$0")/.."
@@ -134,10 +151,13 @@ fi
 if [ "${JXL_BASE}" = "1" ]; then
     COMPRESS_CMD+=(--jxl-base)
 fi
+if [ "${JLS_BASE}" = "1" ]; then
+    COMPRESS_CMD+=(--base-codec jpegls)
+fi
 
 echo "输入目录: ${INPUT_DIR}"
 echo "输出目录: ${OUT_DIR}"
-echo "压缩策略: ${COMPRESS_MODE:-auto (二进制默认)}$( [ "${JXL_BASE}" = "1" ] && echo ' + --jxl-base' )"
+echo "压缩策略: ${COMPRESS_MODE:-auto (二进制默认)}$( [ "${JXL_BASE}" = "1" ] && echo ' + --jxl-base' )$( [ "${JLS_BASE}" = "1" ] && echo ' + --base-codec jpegls' )"
 
 # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 config.mk)
 echo "[1/2] 压缩... (日志: ${COMPRESS_LOG})"

@@ -208,7 +208,17 @@ int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
         return 0;
     }
 
-    if (selective_encode_kept_dct(item) != 0) return -1;
+    /* kept 数据: diff 阶段已产 KJLS 位流 (近无损往返, CMP_FLAG_KEPT_JLS
+     * 已置位) → 转移至 kept_jpeg 槽位 (cmp 布局零改动, 恢复端按 flag
+     * 分派解码); 未产成 (CharLS 失败回退) → 走原 JPEG 产码路径。 */
+    if (item->diff.flags & CMP_FLAG_KEPT_JLS) {
+        item->diff.kept_jpeg     = item->diff.kept_jls;
+        item->diff.kept_jpeg_len = item->diff.kept_jls_len;
+        item->diff.kept_jls      = NULL;
+        item->diff.kept_jls_len  = 0;
+    } else if (selective_encode_kept_dct(item) != 0) {
+        return -1;
+    }
 
     /* 仅 Y 差量 (色度已废除: cb/cr 段写 0 长度, 色度全部走 kept_jpeg 原样保存) */
     size_t y_rle_len = 0;
@@ -278,12 +288,15 @@ int compress_adaptive_process(pipe_item_t *item)
     item->base_jxl = 0;
 
     /* base 图 (无差量): 默认不处理 (compressed=NULL, write 按原图保留,
-     * 即 base 直接不计入压缩输出); --jxl-base 开启时 JPEG-XL 无损重
-     * 压缩, write 阶段落盘 .jxl —— 该模式下所有图片要么被 compass
-     * 压缩要么被 JPEG-XL 压缩 */
+     * 即 base 直接不计入压缩输出); --base-codec jxl (--jxl-base) 开启时
+     * JPEG-XL 无损重压缩, --base-codec jpegls 时复用 search 阶段往返
+     * 位流落盘 .jls —— 压缩模式下所有图片都被压缩 */
     if (!item->diff.y_diff || item->diff.y_diff_len == 0) {
+        item->base_jpegls = 0;   /* 每次流转权威化 (防重注入项残留) */
         if (g_compress_base_jxl)
             return compress_base_jxl(item, filename);
+        if (g_base_codec == BASE_CODEC_JPEGLS)
+            return compress_base_jpegls(item, filename);
         item->diff.compressed = NULL;
         item->diff.compressed_len = 0;
         item->output_path[0] = '\0';

@@ -223,3 +223,50 @@ int compress_base_jxl(pipe_item_t *item, const char *filename)
             filename, item->orig_jpg_size, jxl_len);
     return 0;
 }
+
+/**
+ * compress_base_jpegls - base 图 (无差量) 的 JPEG-LS 压缩 (--base-codec jpegls)
+ *
+ * 与 jxl 不同, .jls 位流在 search 阶段的 base 往返中已经产出 (item->
+ * jls_bitstream, 保证产物与 item_table 中的恢复像素逐位对应), 此处仅
+ * 转移所有权并置标记, 不做任何二次编码。往返失败 (缓存为空) 时保持
+ * compressed=NULL, write 按原图保留 (与 compress_base_jxl 失败路径同
+ * 口径)。
+ */
+int compress_base_jpegls(pipe_item_t *item, const char *filename)
+{
+    /* 默认输出形态: 与"base 不处理"一致 (compressed=NULL), 任一环节
+     * 失败即保持该状态, write 阶段按原图保留 */
+    item->diff.compressed = NULL;
+    item->diff.compressed_len = 0;
+    item->output_path[0] = '\0';
+
+    if (!item->jls_bitstream || item->jls_bitstream_len == 0) {
+        DPRINTF("[pipe_compress] base jpegls 位流缺失 (往返失败), 原图保留: %s\n",
+                filename);
+        return 0;
+    }
+
+    /* 所有权转移: 位流缓存 → diff.compressed (pipe_item_destroy 的
+     * jls_bitstream 兜底释放因此不再触发) */
+    item->diff.compressed     = item->jls_bitstream;
+    item->diff.compressed_len = item->jls_bitstream_len;
+    item->jls_bitstream       = NULL;
+    item->jls_bitstream_len   = 0;
+    item->base_jpegls         = 1;
+
+    /* 输出路径: rel_path 扩展名 → .jls (保留子目录结构, 同 .jxl 规则) */
+    {
+        const char *base = (item->rel_path[0] != '\0') ? item->rel_path : filename;
+        size_t blen = strlen(base);
+        const char *dot = strrchr(base, '.');
+        if (dot) blen = (size_t)(dot - base);
+        if (blen > MAX_PATH_LEN - 5) blen = MAX_PATH_LEN - 5;
+        memcpy(item->output_path, base, blen);
+        memcpy(item->output_path + blen, ".jls", 5);  /* 含 '\0' */
+    }
+
+    DPRINTF("[pipe_compress] base JPEG-LS 压缩完成 (复用往返位流): %s (原图 %zu → jls %zu bytes)\n",
+            filename, item->orig_jpg_size, item->diff.compressed_len);
+    return 0;
+}

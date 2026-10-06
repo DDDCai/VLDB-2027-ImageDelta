@@ -425,11 +425,21 @@ int diff_adaptive_signed_quant(pipe_item_t *item, pipe_item_t *base_item,
                                kept_count,
                                y_size);
 
+    /* 8.5 kept JPEG-LS 产码 (KJLS 容器, Near=DELTA_QUANT_DIV-1):
+     * 编码→解码往返, 恢复像素视图作 recon 的 kept 源 (闭环: 解码端
+     * 从同一码流恢复, 逐位一致)。失败 (flag 保持清零) → recon 回退
+     * 原图 kept 源, compress 走 JPEG kept 产码路径 (像素无损,
+     * 闭环同样成立)。位流缓存于 item->diff.kept_jls, compress 消费。 */
+    uint8_t *kept_view = NULL;
+    int kept_view_w = 0, kept_view_h = 0;
+    selective_encode_kept_jls(item, &kept_view, &kept_view_w, &kept_view_h);
+
     /* 9. 编码端闭环: 回放解码端恢复流程生成本图"解码端一致" Y 重建。
      * 参考即本函数用的 base 视图 (调用方已替换为解码端一致像素)。
      * 失败不 fail diff (会丢图): 记错误告警, 该图退化为原图参考
      * (其子代的开环误差至多叠加本图单层量化误差, OOM 级罕见路径)。 */
-    item->recon_y = selective_build_recon_y(item, base_item->image);
+    item->recon_y = selective_build_recon_y(item, base_item->image, kept_view);
+    g_free(kept_view);
     if (!item->recon_y)
         fprintf(stderr, "[diff:adaptive] 解码端一致重建生成失败, 本图退化为原图参考: %s\n",
                 item->filepath);

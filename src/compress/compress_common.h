@@ -44,6 +44,13 @@ const char *compress_name(void);
  * 编码失败回退默认 base 行为 (compressed=NULL → write 按原图保留)。 */
 int compress_base_jxl(pipe_item_t *item, const char *filename);
 
+/* base 图 (无差量) 的 JPEG-LS 压缩 (--base-codec jpegls, 实现在
+ * compress_common.c): 复用 search 阶段 base 往返缓存的 .jls 位流
+ * (item->jls_bitstream → diff.compressed 所有权转移), output_path 置
+ * .jls 并标记 item->base_jpegls, 供 write 阶段落盘。位流缺失 (往返
+ * 失败) 回退默认 base 行为 (compressed=NULL → write 按原图保留)。 */
+int compress_base_jpegls(pipe_item_t *item, const char *filename);
+
 /* 压缩单个平面 (根据当前方法选择) */
 uint8_t *compress_plane(const uint8_t *src, size_t src_len, size_t *dest_len);
 

@@ -387,6 +387,7 @@ void search_index_publish(pipe_item_t *item)
     memcpy(rec->feat_y,   item->feat_y,   sizeof(rec->feat_y));
     rec->state = item->state;
     rec->chain_depth = item->chain_depth;
+    rec->base_jpegls = item->base_jpegls;
     rec->lum_quant_sum = item->lum_quant_sum;
     rec->pixel_count = item_pixel_count(item);
     rec->width  = item->image ? item->image->width  : 0;
@@ -495,6 +496,10 @@ gboolean search_index_record_restore(pipe_item_t *item)
     memcpy(item->feat_y,   rec->feat_y,   sizeof(item->feat_y));
     item->state = rec->state;
     item->chain_depth = rec->chain_depth;
+    /* jpegls base 标志随 state 一并恢复: reload 回来的 base 表项像素
+     * 为 .jls 重建的恢复像素 (image=恢复, dct=原系数双参考), 角色交换
+     * 安全门依赖本标志将其排除 */
+    item->base_jpegls = rec->base_jpegls;
     return TRUE;
 }
 

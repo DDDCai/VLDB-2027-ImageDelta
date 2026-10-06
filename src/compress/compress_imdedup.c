@@ -177,8 +177,10 @@ int compress_imdedup_process(pipe_item_t *item)
         return -1;
     }
 
-    /* base_jxl 每次流转权威化 (防角色交换重注入项残留, 见 compress_adaptive.c) */
+    /* base_jxl/base_jpegls 每次流转权威化 (防角色交换重注入项残留,
+     * 见 compress_adaptive.c) */
     item->base_jxl = 0;
+    item->base_jpegls = 0;   /* jpegls+imdedup 组合在启动时已拒绝, 防御性清零 */
 
     if (!item->diff.commands || item->diff.commands_len == 0) {
         /* base 图 (无差量): 默认不处理; --jxl-base 开启时 JPEG-XL 压缩 */

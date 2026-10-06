@@ -62,6 +62,10 @@
  *               解码恢复时延, 供 JXL 代价归因。
  *               -b 仍可用: jxl 模式下含义 = 回退保留原图张数 (compress
  *               日志的 Base图片数, 通常为 0)。
+ *   -l jls模式: --base-codec jpegls 压缩产物 (cmp + jls + 回退jpg) 的
+ *               恢复时延, 与 -j 完全同构 (收集 .jls、restore_jls_entry
+ *               解码还原 jpg、归因段键名 jls_ 前缀; -j/-l 互斥)。
+ *               .jls 为近无损 base, 解码还原 jpg 与原图有界误差。
  *   -o 指向 /dev/shm 可基本剔除输出写盘的方差
  * 输出保持与数据集一致的相对子目录结构 (<out>/<rel 路径>.jpg)
  */
@@ -82,12 +86,13 @@ typedef struct {
     time_t m_sec;   /* mtime 秒: 处理顺序键 */
     long   m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的链序节点 */
     int    depth;   /* 差量链层数 (0=未统计, -1=未知: 头解析失败/链断裂/成环) */
-    int    is_jxl;  /* 1 = .jxl base 图 (-j 模式收集, 解码还原 jpg) */
+    int    is_jxl;  /* 1 = base 产物图 (-j 收 .jxl / -l 收 .jls, 解码还原 jpg) */
 } cmp_ent_t;
 
 static cmp_ent_t *g_ents  = NULL;
 static size_t     g_nents = 0, g_cap = 0;
 static int        g_jxl_mode = 0;   /* -j: 收集并实测 .jxl base 恢复时延 */
+static int        g_jls_mode = 0;   /* -l: 收集并实测 .jls base 恢复时延 */
 
 static int is_cmp_file(const char *name)
 {
@@ -99,6 +104,12 @@ static int is_jxl_file(const char *name)
 {
     const char *ext = strrchr(name, '.');
     return ext && strcasecmp(ext, ".jxl") == 0;
+}
+
+static int is_jls_file(const char *name)
+{
+    const char *ext = strrchr(name, '.');
+    return ext && strcasecmp(ext, ".jls") == 0;
 }
 
 static int ents_push(const char *abs, const char *rel, const struct stat *st,
@@ -163,6 +174,8 @@ static void collect_cmps(const char *dir, const char *rel_prefix)
         if (is_cmp_file(e->d_name))
             ents_push(full, rel, &st, 0);
         else if (g_jxl_mode && is_jxl_file(e->d_name))
+            ents_push(full, rel, &st, 1);
+        else if (g_jls_mode && is_jls_file(e->d_name))
             ents_push(full, rel, &st, 1);
     }
     closedir(d);
@@ -454,43 +467,50 @@ static int box_save(const char *path, const box_stats_t *b_with,
     return 0;
 }
 
-/* summary 文件 (-j jxl 模式): 与默认模式同构的两段 + 附加归因段。
- * 首段 [含 base] (键名与默认模式一致) = 全体: cmp + jxl 实测样本 +
+/* summary 文件 (-j jxl / -l jls 模式): 与默认模式同构的两段 + 附加归因段。
+ * 首段 [含 base] (键名与默认模式一致) = 全体: cmp + base 产物实测样本 +
  * 回退保留原图 (-b 张数, 0ms 样本); 次段 [不含 base] (nonbase_ 前缀)
- * = 非base: cmp + jxl 全部实测; 尾段 [仅 jxl] (jxl_ 前缀) = 仅 .jxl
- * base 的解码恢复时延, 供 JXL 代价归因。chain_depth 与 total_* 系列
- * 汇总 (含 throughput) 为实测口径 (cmp+jxl), 只写一次 */
+ * = 非base: cmp + base 产物全部实测; 尾段 [仅 jxl/jls] (jxl_/jls_ 前缀)
+ * = 仅 base 产物的解码恢复时延, 供代价归因。chain_depth 与 total_* 系列
+ * 汇总 (含 throughput) 为实测口径 (cmp+base 产物), 只写一次。
+ * jls_mode 选键名前缀与模式标签 (jxl_/jls_、jxl_images/jls_images) */
 static int box_save_jxl(const char *path, const box_stats_t *b_with,
-                        const box_stats_t *b_nonbase, const box_stats_t *b_jxl,
-                        int fail_cmp, int fail_jxl,
-                        size_t ok_cmp, size_t ok_jxl,
-                        size_t base_imgs, double wall_s)
+                        const box_stats_t *b_nonbase, const box_stats_t *b_attr,
+                        int fail_cmp, int fail_attr,
+                        size_t ok_cmp, size_t ok_attr,
+                        size_t base_imgs, double wall_s, int jls_mode)
 {
+    const char *art   = jls_mode ? "jls" : "jxl";
+    const char *apre  = jls_mode ? "jls_" : "jxl_";
+    const char *akey  = jls_mode ? "jls_images" : "jxl_images";
+    const char *model = jls_mode ? "--base-codec jpegls 模式" : "--jxl-base 模式";
+
     FILE *f = fopen(path, "w");
     if (!f) {
         fprintf(stderr, "[bench] summary 打开失败: %s\n", path);
         return -1;
     }
-    fprintf(f, "# bench_restore 箱线图统计 (--jxl-base 模式, 单位: ms,"
-               " 全部按所有样本计算)\n");
-    fprintf(f, "# [含 base] 全体 = cmp + jxl 实测样本 + 回退保留原图"
+    fprintf(f, "# bench_restore 箱线图统计 (%s, 单位: ms,"
+               " 全部按所有样本计算)\n", model);
+    fprintf(f, "# [含 base] 全体 = cmp + %s 实测样本 + 回退保留原图"
                " (计 0ms); chain_depth/total_*/throughput 为实测汇总"
-               " (cmp+jxl, 不含 0ms 样本)\n");
-    box_save_block(f, b_with, "", fail_cmp + fail_jxl, wall_s);
+               " (cmp+%s, 不含 0ms 样本)\n", art, art);
+    box_save_block(f, b_with, "", fail_cmp + fail_attr, wall_s);
     depth_hist_save(f);
     fprintf(f, "total_time_s=%.2f\n", wall_s);
-    fprintf(f, "total_images=%zu\n", ok_cmp + ok_jxl);
+    fprintf(f, "total_images=%zu\n", ok_cmp + ok_attr);
     fprintf(f, "cmp_images=%zu\n", ok_cmp);
-    fprintf(f, "jxl_images=%zu\n", ok_jxl);
+    fprintf(f, "%s=%zu\n", akey, ok_attr);
     fprintf(f, "fallback_images=%zu\n", base_imgs);
     fprintf(f, "throughput_imgs_per_s=%.3f\n",
-            wall_s > 0.0 ? (double)(ok_cmp + ok_jxl) / wall_s : 0.0);
-    fprintf(f, "# [不含 base] 非base 图 (cmp + jxl) 全部实测的单图恢复时延 "
-               "(键名加 nonbase_ 前缀; 链根为 .jxl 的样本含链上 base 解码)\n");
-    box_save_block(f, b_nonbase, "nonbase_", fail_cmp + fail_jxl, wall_s);
-    fprintf(f, "# [仅 jxl] 仅 .jxl base 图的解码恢复时延 (读文件+JXL解码"
-               "+落盘, 键名加 jxl_ 前缀; 归因段)\n");
-    box_save_block(f, b_jxl, "jxl_", fail_jxl, wall_s);
+            wall_s > 0.0 ? (double)(ok_cmp + ok_attr) / wall_s : 0.0);
+    fprintf(f, "# [不含 base] 非base 图 (cmp + %s) 全部实测的单图恢复时延 "
+               "(键名加 nonbase_ 前缀; 链根为 .%s 的样本含链上 base 解码)\n",
+            art, art);
+    box_save_block(f, b_nonbase, "nonbase_", fail_cmp + fail_attr, wall_s);
+    fprintf(f, "# [仅 %s] 仅 .%s base 图的解码恢复时延 (读文件+解码"
+               "+落盘, 键名加 %s 前缀; 归因段)\n", art, art, apre);
+    box_save_block(f, b_attr, apre, fail_attr, wall_s);
     fclose(f);
     return 0;
 }
@@ -511,18 +531,20 @@ int main(int argc, char *argv[])
         else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) warm = atoi(argv[++i]);
         else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) base_imgs = atoi(argv[++i]);
         else if (strcmp(argv[i], "-j") == 0) g_jxl_mode = 1;
+        else if (strcmp(argv[i], "-l") == 0) g_jls_mode = 1;
         else {
             fprintf(stderr, "用法: %s -d <cmp目录|单个.cmp> -o <输出目录>"
                             " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
-                            " [-b base图数] [-j]\n",
+                            " [-b base图数] [-j|-l]\n",
                     argv[0]);
             return 1;
         }
     }
-    if (!input || !out || reps < 1 || base_imgs < 0) {
+    if (!input || !out || reps < 1 || base_imgs < 0 ||
+        (g_jxl_mode && g_jls_mode)) {
         fprintf(stderr, "用法: %s -d <cmp目录|单个.cmp> -o <输出目录>"
                         " [-c csv] [-s summary] [-n 每图重复] [-w 预热遍数]"
-                        " [-b base图数] [-j]\n",
+                        " [-b base图数] [-j|-l 互斥]\n",
                 argv[0]);
         return 1;
     }
@@ -561,18 +583,22 @@ int main(int argc, char *argv[])
         else n_cmp++;
     }
 
+    const char *art = g_jls_mode ? "jls" : "jxl";
     const method_desc_t *m = method_get_current();
     printf("[bench] 方法: %s (ID=%d)\n", m->name, m->method_id);
-    printf("[bench] 数据集: %s (%zu 项 = cmp %zu + jxl %zu), 每图 %d 次,"
+    printf("[bench] 数据集: %s (%zu 项 = cmp %zu + %s %zu), 每图 %d 次,"
            " 预热 %d 遍, 输出: %s\n",
-           input, g_nents, n_cmp, n_jxl, reps, warm, out);
-    if (g_jxl_mode)
-        printf("[bench] jxl 模式: cmp + jxl 全实测 (非base 口径),"
-               " 回退jpg 计 0ms (含 base 口径), 附 [仅 jxl] 归因段\n");
+           input, g_nents, n_cmp, art, n_jxl, reps, warm, out);
+    if (g_jxl_mode || g_jls_mode)
+        printf("[bench] %s 模式: cmp + %s 全实测 (非base 口径),"
+               " 回退jpg 计 0ms (含 base 口径), 附 [仅 %s] 归因段\n",
+               g_jls_mode ? "jls" : "jxl", art, art);
     if (base_imgs > 0)
         printf("[bench] 含 base 口径: 另计 %d 张%s, 各 0ms "
                "(共 %zu 样本)\n", base_imgs,
-               g_jxl_mode ? "回退保留原图 (JXL 编码失败回退)" : "仅作 base 的未压缩图",
+               g_jxl_mode ? "回退保留原图 (JXL 编码失败回退)"
+                          : (g_jls_mode ? "回退保留原图 (JPEG-LS 放弃压缩)"
+                                        : "仅作 base 的未压缩图"),
                (size_t)base_imgs * (size_t)reps);
 
     /* 链层统计: 计时前逐 cmp 静态回溯 base_path 链求层数并累计直方图;
@@ -637,12 +663,17 @@ int main(int argc, char *argv[])
             double a = now_ms();
             int ret;
             if (g_ents[i].is_jxl) {
-                /* .jxl base: 解码还原 jpg (读文件 + JXL 解码 + 落盘),
-                 * 与恢复主流程 restore_jxl_entry 同一路径 */
+                /* base 产物图: 解码还原 jpg (读文件 + 解码 + 落盘),
+                 * 与恢复主流程同一路径 (.jxl→restore_jxl_entry,
+                 * .jls→restore_jls_entry) */
                 const char *bn = strrchr(g_ents[i].rel, '/');
-                ret = restore_jxl_entry(g_ents[i].abs,
-                                        bn ? bn + 1 : g_ents[i].rel,
-                                        entry_out);
+                ret = g_jls_mode
+                      ? restore_jls_entry(g_ents[i].abs,
+                                          bn ? bn + 1 : g_ents[i].rel,
+                                          entry_out)
+                      : restore_jxl_entry(g_ents[i].abs,
+                                          bn ? bn + 1 : g_ents[i].rel,
+                                          entry_out);
             } else {
                 ret = restore_run(g_ents[i].abs, entry_out);
             }
@@ -679,12 +710,12 @@ int main(int argc, char *argv[])
 
     box_stats_t box_with, box_without;
     int rc = 0;
-    if (g_jxl_mode) {
-        /* jxl 模式: 与默认模式同构的两段口径 + 附加归因段
-         *   [含 base]    全体 = cmp + jxl 实测 + 回退jpg 0ms;
-         *   [不含 base]  非base = cmp + jxl 全实测;
-         *   [仅 jxl]     仅 .jxl base 解码恢复 (附加段, 代价归因)。
-         * 空池 (极端: 全部图都是 jxl / 全部都是 cmp) 以全零块占位 */
+    if (g_jxl_mode || g_jls_mode) {
+        /* jxl/jls 模式: 与默认模式同构的两段口径 + 附加归因段
+         *   [含 base]    全体 = cmp + base 产物实测 + 回退jpg 0ms;
+         *   [不含 base]  非base = cmp + base 产物全实测;
+         *   [仅 jxl/jls] 仅 base 产物解码恢复 (附加段, 代价归因)。
+         * 空池 (极端: 全部图都是 base 产物 / 全部都是 cmp) 以全零块占位 */
         box_stats_t box_jxl, box_zero;
         memset(&box_zero, 0, sizeof(box_zero));
         const size_t ns_nb = ns + ns_jxl;   /* 非base 样本数 (cmp+jxl) */
@@ -707,16 +738,21 @@ int main(int argc, char *argv[])
         const box_stats_t *b_jxlp = ns_jxl > 0 ? &box_jxl : &box_zero;
         if (sum && box_save_jxl(sum, &box_with, &box_without, b_jxlp,
                                 fail, fail_jxl, ns, ns_jxl,
-                                (size_t)base_imgs, wall_s) == 0)
-            printf("[bench] 箱线图统计: %s (含 base / 不含 base / 仅 jxl 三段)\n",
-                   sum);
-        box_print("含 base (全体: cmp+jxl+回退jpg)", &box_with,
-                  base_samples, fail + fail_jxl, wall_s);
+                                (size_t)base_imgs, wall_s,
+                                g_jls_mode) == 0)
+            printf("[bench] 箱线图统计: %s (含 base / 不含 base / 仅 %s 三段)\n",
+                   sum, art);
+        box_print(g_jls_mode ? "含 base (全体: cmp+jls+回退jpg)"
+                             : "含 base (全体: cmp+jxl+回退jpg)",
+                  &box_with, base_samples, fail + fail_jxl, wall_s);
         if (ns_nb > 0)
-            box_print("不含 base (非base: cmp+jxl)", &box_without,
-                      0, fail + fail_jxl, wall_s);
+            box_print(g_jls_mode ? "不含 base (非base: cmp+jls)"
+                                 : "不含 base (非base: cmp+jxl)",
+                      &box_without, 0, fail + fail_jxl, wall_s);
         if (ns_jxl > 0)
-            box_print("仅 jxl base (解码还原)", &box_jxl, 0, fail_jxl, wall_s);
+            box_print(g_jls_mode ? "仅 jls base (解码还原)"
+                                 : "仅 jxl base (解码还原)",
+                      &box_jxl, 0, fail_jxl, wall_s);
         box_free(&box_jxl);
         box_free(&box_zero);
         rc = (fail + fail_jxl) > 0 ? 1 : 0;

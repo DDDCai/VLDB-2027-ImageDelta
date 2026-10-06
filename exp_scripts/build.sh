@@ -136,7 +136,7 @@ else
     trap - EXIT
 fi
 
-if [ "${DO_CLANGD}" -eq 1 ]; then
+if [ "${DO_CLANGD:-0}" -eq 1 ]; then
     echo "[build] 重新生成 .clangd"
     make clangd > /dev/null
 fi

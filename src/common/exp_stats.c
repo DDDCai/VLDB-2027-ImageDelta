@@ -283,8 +283,12 @@ void exp_stats_finish(void)
     else
         fprintf(fp, "无损压缩图片数:     %u (DCT_SUB纯链, write口径)\n",
                 g_exp_stats.lossless_images);
-    fprintf(fp, "有损压缩图片数:     %u (SIGNED_QUANT/旋转翻转/有损base)\n",
-            g_exp_stats.lossy_images);
+    if (g_base_codec == BASE_CODEC_JPEGLS)
+        fprintf(fp, "有损压缩图片数:     %u (SIGNED_QUANT/旋转翻转/JPEG-LS base, Near=%d)\n",
+                g_exp_stats.lossy_images, DELTA_QUANT_DIV - 1);
+    else
+        fprintf(fp, "有损压缩图片数:     %u (SIGNED_QUANT/旋转翻转/有损base)\n",
+                g_exp_stats.lossy_images);
     if (g_exp_stats.swap_images > 0) {
         fprintf(fp, "角色交换次数:       %u (cur质量更优时与未引用原图base交换, §7.9)\n",
                 g_exp_stats.swap_images);
@@ -350,6 +354,10 @@ void exp_stats_finish(void)
             g_exp_stats.total_images, g_exp_stats.base_images, g_exp_stats.nonbase_images);
     if (g_compress_base_jxl)
         fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u (含JPEG-XL) / 有损 %u\n",
+                g_exp_stats.base_images,
+                g_exp_stats.lossless_images, g_exp_stats.lossy_images);
+    else if (g_base_codec == BASE_CODEC_JPEGLS)
+        fprintf(stdout, "压缩状态:   未压缩 %u / 无损 %u / 有损 %u (含JPEG-LS base)\n",
                 g_exp_stats.base_images,
                 g_exp_stats.lossless_images, g_exp_stats.lossy_images);
     else
@@ -444,7 +452,7 @@ void exp_stats_finish(void)
         PRINT_SEC("Cb 压缩差量", sec_cb_diff);
         PRINT_SEC("Cr 压缩差量", sec_cr_diff);
         PRINT_SEC("kept_bitmap", sec_kept_bitmap);
-        PRINT_SEC("kept_jpeg", sec_kept_jpeg);
+        PRINT_SEC("kept_jpeg/KJLS", sec_kept_jpeg);
         PRINT_SEC("Y DCT残差", sec_y_dct_res);
         PRINT_SEC("Cb DCT残差", sec_cb_dct_res);
         PRINT_SEC("Cr DCT残差", sec_cr_dct_res);

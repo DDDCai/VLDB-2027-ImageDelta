@@ -24,6 +24,8 @@
 #include <string.h>
 #include "image_dedup.h"
 #include "search_internal.h"
+#include "common/jxl_codec.h"
+#include "common/jpegls_codec.h"
 
 /* 正在 reload 的 base 路径集合 (仅字符串 key, 无 value)。
  * base 请求发出时加入, base 回到 search 重新入库 (或失败拉黑) 时移除。
@@ -120,6 +122,29 @@ void search_reload_inflight_dec(void)
 }
 
 /**
+ * base_rel_path - item 的 base 产物相对路径推导 (剥 input_dir 前缀 +
+ * 去扩展名), 供 cmp/jls 重建定位共用 (locate_base_cmp 同款规则)
+ */
+static void base_rel_path(const pipe_item_t *item, char *rel, size_t cap)
+{
+    snprintf(rel, cap, "%s", item->filepath);
+    if (g_pipeline_input_dir) {
+        size_t ilen = strlen(g_pipeline_input_dir);
+        if (strncmp(item->filepath, g_pipeline_input_dir, ilen) == 0) {
+            const char *p = item->filepath + ilen;
+            while (*p == '/') p++;
+            snprintf(rel, cap, "%s", p);
+        }
+    }
+    size_t rlen = strlen(rel);
+    const char *dot = strrchr(rel, '.');
+    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
+        rlen = (size_t)(dot - rel);
+    if (rlen >= cap) rlen = cap - 1;
+    rel[rlen] = '\0';
+}
+
+/**
  * reload_rebuild_recon - reload 回来的 LOSSY base 重建解码端一致 Y
  *
  * reload 的 base 是全新 jpg 解码 (原图)。闭环差量下, 常驻副本 state 为
@@ -142,23 +167,11 @@ static void reload_rebuild_recon(pipe_item_t *item)
 
     /* rel: filepath 剥 g_pipeline_input_dir 前缀 (locate_base_cmp 同款) */
     char rel[MAX_PATH_LEN];
-    snprintf(rel, sizeof(rel), "%s", item->filepath);
-    if (g_pipeline_input_dir) {
-        size_t ilen = strlen(g_pipeline_input_dir);
-        if (strncmp(item->filepath, g_pipeline_input_dir, ilen) == 0) {
-            const char *p = item->filepath + ilen;
-            while (*p == '/') p++;
-            snprintf(rel, sizeof(rel), "%s", p);
-        }
-    }
-    size_t rlen = strlen(rel);
-    const char *dot = strrchr(rel, '.');
-    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
-        rlen = (size_t)(dot - rel);
+    base_rel_path(item, rel, sizeof(rel));
 
     char cmp_path[MAX_PATH_LEN * 2];
-    int n = snprintf(cmp_path, sizeof(cmp_path), "%s/%.*s.cmp",
-                     g_pipeline_output_dir, (int)rlen, rel);
+    int n = snprintf(cmp_path, sizeof(cmp_path), "%s/%s.cmp",
+                     g_pipeline_output_dir, rel);
     if (n < 0 || (size_t)n >= sizeof(cmp_path)) return;
 
     uint64_t t0 = g_get_monotonic_time();
@@ -185,6 +198,60 @@ static void reload_rebuild_recon(pipe_item_t *item)
 }
 
 /**
+ * reload_rebuild_jls - reload 回来的 JPEG-LS base 重建解码端一致 Y
+ *
+ * --base-codec jpegls: 常驻副本 base_jpegls ⟹ 本图曾被 settle 为
+ * JPEG-LS base (settle 前往返, 表项像素 = .jls 解码恢复像素 ≠ 原图)。
+ * 此处按 pipe_write 的落盘约定定位 .jls, 解码容器取回恢复 Y 并
+ * **替换** item->image->data (宽高不变, y_only 语义保持), 与未逐出时
+ * 逐位一致; item->dct 保持 jpg 解码的原系数 (LOSSY 链的子代走
+ * SIGNED_QUANT 像素域, 不消费 base DCT, 仅作 diff 前置非空检查)。
+ *
+ * 失败 (.jls 缺失/解码失败/维度不匹配): 保留原图并告警计数——该图
+ * 退化为原图参考 (开环, 子代误差以 Near 为界)。
+ *
+ * 锁外执行 (文件 IO + 解码); base 此刻仍在 pending 集合, 打回的 cur
+ * 会持续等待, 无并发风险。
+ */
+static void reload_rebuild_jls(pipe_item_t *item)
+{
+    if (!item->image || !g_pipeline_output_dir) return;
+
+    char rel[MAX_PATH_LEN];
+    base_rel_path(item, rel, sizeof(rel));
+
+    char jls_path[MAX_PATH_LEN * 2];
+    int n = snprintf(jls_path, sizeof(jls_path), "%s/%s.jls",
+                     g_pipeline_output_dir, rel);
+    if (n < 0 || (size_t)n >= sizeof(jls_path)) return;
+
+    uint64_t t0 = g_get_monotonic_time();
+    size_t jls_len = 0;
+    uint8_t *jls = jxl_read_file(jls_path, &jls_len);
+    uint8_t *recon = NULL;
+    int rw = 0, rh = 0;
+    int rc = jls ? jpegls_decode_y(jls, jls_len, &recon, &rw, &rh) : -1;
+    g_free(jls);
+    g_exp_stats.reload_recon_us += g_get_monotonic_time() - t0;
+    g_exp_stats.reload_recon_count++;
+
+    if (rc != 0 || !recon ||
+        rw != item->image->width || rh != item->image->height) {
+        g_exp_stats.reload_recon_fail++;
+        fprintf(stderr, "[pipe_search] reload jls 重建失败, 保留原图参考: %s (jls=%s rc=%d)\n",
+                item->filepath, jls_path, rc);
+        free(recon);   /* rc==0 但维度不匹配时释放 (malloc 分配) */
+        return;
+    }
+
+    /* 替换 jpg 解码的原图 Y (image_create_y 的 malloc 分配器一致) */
+    free(item->image->data);
+    item->image->data = recon;
+    DPRINTF("[pipe_search] reload jls 重建完成 (解码端一致恢复 Y): %s\n",
+            item->filepath);
+}
+
+/**
  * search_reload_handle_base - RELOAD_BASE 分支: base reload 完成
  *
  * base 经 read 重读 + decode 解码后回到 search 阶段:
@@ -196,17 +263,24 @@ static void reload_rebuild_recon(pipe_item_t *item)
  */
 int search_reload_handle_base(pipe_item_t *item)
 {
-    /* 重建预判 (锁内读副本 state): LOSSY ⟹ cmp 存在, 需要取回解码端
-     * 一致像素; LOSSLESS/副本缺失 → jpg 解码像素即解码端像素, 免重建 */
+    /* 重建预判 (锁内读副本): base_jpegls ⟹ .jls base, 解码容器取回
+     * 恢复像素; LOSSY (非 jpegls) ⟹ cmp 存在, 需要取回解码端一致
+     * 像素; LOSSLESS/副本缺失 → jpg 解码像素即解码端像素, 免重建 */
     gboolean need_recon = FALSE;
+    gboolean need_jls   = FALSE;
     g_mutex_lock(&g_search_mutex);
     const item_feature_record_t *rec =
         search_index_record_find(item->filepath);
-    need_recon = (rec && rec->state == ITEM_LOSSY);
+    need_recon = (rec && rec->state == ITEM_LOSSY && !rec->base_jpegls);
+    need_jls   = (rec && rec->base_jpegls);
     g_mutex_unlock(&g_search_mutex);
 
-    if (need_recon)
-        reload_rebuild_recon(item);   /* 锁外 (文件 IO + 递归恢复) */
+    /* 锁外 (文件 IO + 解码/递归恢复; base 仍在 pending 集合, 打回的
+     * cur 持续等待, 无并发窗口) */
+    if (need_jls)
+        reload_rebuild_jls(item);
+    else if (need_recon)
+        reload_rebuild_recon(item);
 
     g_mutex_lock(&g_search_mutex);
 

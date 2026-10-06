@@ -1,8 +1,9 @@
 /**
  * selective_common.c - compass SIGNED_QUANT 路径共享函数实现
  *
- *   - 压缩阶段: kept 块 DCT 编码 (kept_jpeg)
- *   - 恢复阶段: 像素差量还原, kept 块像素回填
+ *   - 压缩阶段: kept 块 DCT 编码 (kept_jpeg, JPEG 回退路径) 或
+ *     kept 数据 JPEG-LS 三流容器产码 (KJLS, 近无损 + 解码往返)
+ *   - 恢复阶段: 像素差量还原, kept 区域填充
  *
  * 位图网格: 每 DCT 块 1 位 (8x8 像素), 三分量 (Y/Cb/Cr) 段依次拼接,
  * 网格尺寸 = ceil(分量像素宽/8) x ceil(分量像素高/8)。
@@ -13,8 +14,100 @@
 #include <jpeglib.h>
 #include "../include/image_dedup.h"
 #include "../include/common/image_utils.h"
+#include "../include/common/jpegls_codec.h"
 #include "../include/common/selective_common.h"
 #include "../restore/restore_common.h"
+
+/* ============================================================
+ *  kept Y 条带平铺/解铺 (KJLS 产码与解码共用)
+ *
+ *  kept 块按位图 raster 序稠密平铺为固定块列宽的条带: 非 kept 块
+ *  零码流成本, JPEG-LS 游程模式作用于真实内容。图像边缘的部分块
+ *  以块尺寸为单位搬运 (条带单元恒为 8x8, 尾部空单元填 0, 解铺端
+ *  按图像边界裁剪回填)。双侧由同一位图确定性推导, 无需额外索引。
+ * ============================================================ */
+
+/* 条带块列数 (条带宽 = 16 块 × 8 = 128 像素) */
+#define KEPT_STRIP_BLOCK_COLS 16
+
+static size_t kept_y_count(const uint8_t *bmp_y, int bmp_cols, int bmp_rows)
+{
+    size_t kept = 0;
+    size_t blocks = (size_t)bmp_cols * bmp_rows;
+    for (size_t b = 0; b < blocks; b++)
+        if (bmp_y[b >> 3] & (1u << (b & 7)))
+            kept++;
+    return kept;
+}
+
+/* 平铺: 返回 malloc 条带 (调用方 free); 尺寸经出参返回。
+ * kept 数为 0 时条带仍占 1 行 (空段不合法 CharLS, 恒给最小容量) */
+static uint8_t *kept_y_tile_strip(const uint8_t *y, int w, int h,
+                                  const uint8_t *bmp_y,
+                                  int bmp_cols, int bmp_rows,
+                                  int *strip_w, int *strip_h)
+{
+    size_t kept = kept_y_count(bmp_y, bmp_cols, bmp_rows);
+    int rows = (int)((kept + KEPT_STRIP_BLOCK_COLS - 1) / KEPT_STRIP_BLOCK_COLS);
+    if (rows == 0) rows = 1;
+
+    *strip_w = KEPT_STRIP_BLOCK_COLS * DCTSIZE;
+    *strip_h = rows * DCTSIZE;
+
+    uint8_t *strip = calloc((size_t)(*strip_w) * (*strip_h), 1);
+    if (!strip) return NULL;
+
+    size_t cell = 0;
+    for (int br = 0; br < bmp_rows; br++) {
+        for (int bc = 0; bc < bmp_cols; bc++) {
+            size_t b = (size_t)br * bmp_cols + bc;
+            if (!(bmp_y[b >> 3] & (1u << (b & 7)))) continue;
+            int sx = (int)(cell % KEPT_STRIP_BLOCK_COLS) * DCTSIZE;
+            int sy = (int)(cell / KEPT_STRIP_BLOCK_COLS) * DCTSIZE;
+            int pw = w - bc * DCTSIZE; if (pw > DCTSIZE) pw = DCTSIZE;
+            int ph = h - br * DCTSIZE; if (ph > DCTSIZE) ph = DCTSIZE;
+            for (int r = 0; r < ph; r++)
+                memcpy(strip + (size_t)(sy + r) * (*strip_w) + sx,
+                       y + (size_t)(br * DCTSIZE + r) * w + (size_t)bc * DCTSIZE,
+                       (size_t)pw);
+            cell++;
+        }
+    }
+    return strip;
+}
+
+/* 解铺: 条带 → 全尺寸 Y (kept 位置回填, 其余位置不写; 调用方保证
+ * 缓冲已清零)。位图 kept 数超过条带容量返回 -1 (码流/位图不一致)。 */
+static int kept_y_untile_strip(const uint8_t *strip, int strip_w, int strip_h,
+                               uint8_t *y, int w, int h,
+                               const uint8_t *bmp_y, int bmp_cols, int bmp_rows)
+{
+    if (strip_w <= 0 || strip_h <= 0 ||
+        (strip_w % DCTSIZE) != 0 || (strip_h % DCTSIZE) != 0)
+        return -1;
+    size_t capacity = (size_t)(strip_w / DCTSIZE) * (size_t)(strip_h / DCTSIZE);
+    if (kept_y_count(bmp_y, bmp_cols, bmp_rows) > capacity)
+        return -1;
+
+    size_t cell = 0;
+    for (int br = 0; br < bmp_rows; br++) {
+        for (int bc = 0; bc < bmp_cols; bc++) {
+            size_t b = (size_t)br * bmp_cols + bc;
+            if (!(bmp_y[b >> 3] & (1u << (b & 7)))) continue;
+            if (cell >= capacity) return -1;
+            int sx = (int)(cell % KEPT_STRIP_BLOCK_COLS) * DCTSIZE;
+            int sy = (int)(cell / KEPT_STRIP_BLOCK_COLS) * DCTSIZE;
+            int pw = w - bc * DCTSIZE; if (pw > DCTSIZE) pw = DCTSIZE;
+            int ph = h - br * DCTSIZE; if (ph > DCTSIZE) ph = DCTSIZE;
+            for (int r = 0; r < ph; r++)
+                memcpy(y + (size_t)(br * DCTSIZE + r) * w + (size_t)bc * DCTSIZE,
+                       strip + (size_t)(sy + r) * strip_w + sx,
+                       (size_t)pw);
+            cell++;
+        }
+    }
+    return 0;
+}
 
 /* ============================================================
  *  压缩阶段共享函数
@@ -53,7 +146,168 @@ int selective_encode_kept_dct(pipe_item_t *item)
     return 0;
 }
 
-uint8_t *selective_build_recon_y(const pipe_item_t *item, const image_t *ref_img)
+/**
+ * selective_encode_kept_jls - kept 数据 JPEG-LS 产码 (KJLS 容器,
+ * diff 阶段 SQ 分支调用; 产码前移模式, compress 消费缓存位流)
+ *
+ * 内容: Y kept 块稠密条带 + Cb/Cr 全平面, 统一 Near = DELTA_QUANT_DIV-1
+ * (与 --base-codec jpegls 同误差界哲学; 色度为纯叶子 —— 不参与任何
+ * 差量参考, 误差仅影响最终 JPEG 重编码前的中间像素)。
+ *
+ * 闭环一致性 (核心): Y 是子代差量的参考源, 近无损解码像素 ≠ 原图,
+ * 故本函数同时执行解码往返, 恢复条带经出参返回 —— 调用方
+ * (diff_adaptive_signed_quant) 将其作为 selective_build_recon_y 的
+ * kept 源, 与解码端从同一码流恢复的像素逐位一致。任一环节失败均
+ * 保持 flag 清零并返回 -1: 调用方 recon 回退原图 kept 源 (像素无损
+ * 等式成立), compress 走 selective_encode_kept_dct 的 JPEG 路径。
+ *
+ * 像素源: item->image 为 y_only (无色度平面), 三平面经
+ * jpeg_decode_pixels3_from_dct_coeffs 从 item->dct + head 重建
+ * (与 --base-codec jpegls 的 base 往返同款, 逐位等于原 JPEG 解码)。
+ *
+ * 成功: 置 CMP_FLAG_KEPT_JLS, 位流缓存于 item->diff.kept_jls
+ * (g_malloc, compress 转移至 kept_jpeg 槽位), 恢复像素全尺寸 Y
+ * 视图 (w*h, g_malloc0, 调用方 g_free) 经 *strip_out 返回。
+ */
+int selective_encode_kept_jls(pipe_item_t *item, uint8_t **strip_out,
+                              int *strip_w_out, int *strip_h_out)
+{
+    *strip_out = NULL;
+    /* 每次流转权威化 (防重注入项残留); 失败路径保持清零 */
+    item->diff.flags &= (uint16_t)~CMP_FLAG_KEPT_JLS;
+    g_free(item->diff.kept_jls);
+    item->diff.kept_jls = NULL;
+    item->diff.kept_jls_len = 0;
+
+    /* A/B 测试钩子: 置位时强制回退 JPEG kept 路径 (旧格式基准/回退
+     * 路径验证; 正常运行不设置, 无开销) */
+    if (getenv("COMPASS_DISABLE_KEPT_JLS")) {
+        DPRINTF("[pipe_diff] kept KJLS 产码跳过 (A/B 钩子)\n");
+        return -1;
+    }
+
+    if (!strip_w_out || !strip_h_out || !item->image || !item->dct ||
+        !item->jpeg_head || item->jpeg_head_len == 0 ||
+        !item->diff.kept_bitmap) {
+        DPRINTF("[pipe_diff] kept KJLS 产码失败: 参数/数据缺失\n");
+        return -1;
+    }
+
+    /* 三平面像素重建 (含色度; 解码失败整体回退) */
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, item->jpeg_head, item->jpeg_head_len);
+
+    image_t *full = NULL;
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+        jpeg_decode_pixels3_from_dct_coeffs(&cinfo, item->dct, &full) != 0 ||
+        !full) {
+        jpeg_destroy_decompress(&cinfo);
+        DPRINTF("[pipe_diff] kept KJLS 产码失败: 三平面像素重建失败\n");
+        return -1;
+    }
+    jpeg_destroy_decompress(&cinfo);
+
+    int w = full->width, h = full->height;
+    int cw = full->chroma_width, ch = full->chroma_height;
+    const int near = DELTA_QUANT_DIV - 1;
+
+    /* Y kept 块稠密条带 */
+    uint8_t *strip = kept_y_tile_strip(full->data, w, h,
+                                       item->diff.kept_bitmap,
+                                       item->diff.bmp_cols[0],
+                                       item->diff.bmp_rows[0],
+                                       strip_w_out, strip_h_out);
+    if (!strip) {
+        image_destroy(full);
+        DPRINTF("[pipe_diff] kept KJLS 产码失败: Y 条带平铺失败\n");
+        return -1;
+    }
+
+    /* 段装配: [Y 条带, Cb, Cr]; 灰度 (ncomp=1) 仅 Y 段 */
+    jpegls_kjls_sec_in_t secs[3];
+    int nsec = 0;
+    secs[nsec].data = strip;
+    secs[nsec].w = *strip_w_out;
+    secs[nsec].h = *strip_h_out;
+    secs[nsec].near = near;
+    nsec++;
+    size_t y_sz = (size_t)w * h;
+    size_t c_sz = (size_t)cw * ch;
+    if (cw > 0 && ch > 0) {
+        secs[nsec].data = full->data + y_sz;
+        secs[nsec].w = cw;  secs[nsec].h = ch;  secs[nsec].near = near;
+        nsec++;
+        secs[nsec].data = full->data + y_sz + c_sz;
+        secs[nsec].w = cw;  secs[nsec].h = ch;  secs[nsec].near = near;
+        nsec++;
+    }
+
+    uint8_t *jls = NULL;
+    size_t jls_len = 0;
+    int rc = jpegls_kjls_encode(secs, nsec, &jls, &jls_len);
+    image_destroy(full);
+    free(strip);
+    if (rc != 0) {
+        DPRINTF("[pipe_diff] kept KJLS 产码失败: 容器编码失败\n");
+        return -1;
+    }
+
+    /* 解码往返: 取回恢复 Y 条带 (recon kept 源); 色度恢复件不留存
+     * (compress/restore 端从缓存位流重新解码, 保证同源) */
+    jpegls_kjls_sec_out_t *rsecs = NULL;
+    int rnsec = 0;
+    rc = jpegls_kjls_decode(jls, jls_len, &rsecs, &rnsec);
+    if (rc != 0 || rnsec != nsec ||
+        rsecs[0].w != *strip_w_out || rsecs[0].h != *strip_h_out) {
+        DPRINTF("[pipe_diff] kept KJLS 产码失败: 解码往返失败/尺寸不符 (rc=%d nsec=%d)\n",
+                rc, rnsec);
+        if (rc == 0) {
+            for (int i = 0; i < rnsec; i++) free(rsecs[i].data);
+            g_free(rsecs);
+        }
+        g_free(jls);
+        return -1;
+    }
+    /* 解铺恢复条带 → 全尺寸 Y 视图 (fill_kept_pixels 按 cur 全尺寸
+     * 索引 kept->y; kept 位置 = 解码端恢复像素, 其余位置清零不读)。
+     * 与恢复端 decode_kept_jls 的解铺完全同构 → 闭环逐位一致 */
+    uint8_t *view = g_malloc0((size_t)w * h);
+    if (!view ||
+        kept_y_untile_strip(rsecs[0].data, rsecs[0].w, rsecs[0].h,
+                            view, w, h,
+                            item->diff.kept_bitmap,
+                            item->diff.bmp_cols[0],
+                            item->diff.bmp_rows[0]) != 0) {
+        free(view);
+        free(rsecs[0].data);
+        for (int i = 1; i < rnsec; i++)
+            free(rsecs[i].data);
+        g_free(rsecs);
+        g_free(jls);
+        DPRINTF("[pipe_diff] kept KJLS 产码失败: 恢复条带解铺失败\n");
+        return -1;
+    }
+    free(rsecs[0].data);
+    for (int i = 1; i < rnsec; i++)
+        free(rsecs[i].data);
+    g_free(rsecs);
+
+    item->diff.kept_jls = jls;
+    item->diff.kept_jls_len = jls_len;
+    item->diff.flags |= CMP_FLAG_KEPT_JLS;
+
+    DPRINTF("[pipe_diff] kept KJLS 产码完成 (Y条带 %dx%d + 色度, %zu bytes, near=%d): %s\n",
+            *strip_w_out, *strip_h_out, jls_len, near,
+            get_filename_from_path(item->filepath));
+    *strip_out = view;
+    return 0;
+}
+
+uint8_t *selective_build_recon_y(const pipe_item_t *item, const image_t *ref_img,
+                                 const uint8_t *kept_y_override)
 {
     if (!item || !item->image || !item->diff.y_diff ||
         !item->diff.kept_bitmap || !ref_img || !ref_img->data)
@@ -107,13 +361,16 @@ uint8_t *selective_build_recon_y(const pipe_item_t *item, const image_t *ref_img
     /* base 参考 + 反量化差量 → 重建 (与恢复端 apply 完全同函数) */
     apply_base_plus_diff_signed(&cmp_view, ref_img, &diff_view, &buf);
 
-    /* kept 块填充: 恢复端同函数 (kept 源 = cur 原图 Y, 位图色度段已清零)。
-     * kept_data_t 视图直接引用 cur 原图 (只读, 无拷贝) */
+    /* kept 块填充: 恢复端同函数 (位图色度段已清零)。
+     * kept 源: kept_y_override 非空 = KJLS 往返恢复条带平铺视图
+     * (近无损, 与解码端逐位一致); 否则 cur 原图 Y (JPEG kept 回退
+     * 路径, 像素无损等式成立)。kept_data_t 视图只读无拷贝 */
     kept_data_t kept_view;
     memset(&kept_view, 0, sizeof(kept_view));
     kept_view.w = w; kept_view.h = h;
     kept_view.cw = 0; kept_view.ch = 0;
-    kept_view.y = (uint8_t *)item->image->data;
+    kept_view.y = (uint8_t *)(kept_y_override ? kept_y_override
+                                              : item->image->data);
     fill_kept_pixels(&cmp_view, &kept_view, &buf);
 
     g_free(dq);
@@ -260,12 +517,113 @@ int apply_base_plus_diff_signed(const cmp_data_t *cmp,
     return 0;
 }
 
+/**
+ * decode_kept_jls - KJLS 容器解码 (CMP_FLAG_KEPT_JLS 置位的 kept 数据)
+ *
+ * 段布局: [Y kept 条带, Cb, Cr] (灰度仅 Y 段)。Y 段按位图解铺回
+ * cur 全尺寸 (kept 位置回填恢复像素, 其余位置留 0 —— fill_kept_pixels
+ * 仅按位图读取 kept 位置); 色度段直取。不产 kept->dct: SQ 恢复路径
+ * 只消费像素 (最终产物从像素整体重编码), 系数域无需精确。
+ * kept->y/cb/cr 使用 g_malloc (与 JPEG 路径及恢复端释放器一致)。
+ */
+static int decode_kept_jls(const cmp_data_t *cmp, kept_data_t *kept)
+{
+    memset(kept, 0, sizeof(*kept));   /* 入口清零: fail 路径安全释放 */
+
+    /* cur 尺寸从 jpeg_head 提取 (容器 Y 段为条带, 非全尺寸) */
+    int w, h, cw, ch;
+    if (!cmp->jpeg_head || cmp->jpeg_head_len == 0 ||
+        get_pixel_dims_from_jpeg_head(cmp->jpeg_head, cmp->jpeg_head_len,
+                                      &w, &h, &cw, &ch) != 0) {
+        fprintf(stderr, "[restore] kept KJLS: head 尺寸提取失败\n");
+        return -1;
+    }
+
+    jpegls_kjls_sec_out_t *secs = NULL;
+    int nsec = 0;
+    if (jpegls_kjls_decode(cmp->kept_jpeg, cmp->kept_jpeg_len, &secs, &nsec) != 0) {
+        fprintf(stderr, "[restore] kept KJLS 容器解码失败\n");
+        return -1;
+    }
+
+    /* 段数与色度存在性一致性 */
+    int has_chroma = (cw > 0 && ch > 0);
+    if ((nsec >= 3) != has_chroma) {
+        fprintf(stderr, "[restore] kept KJLS 段数与 head 分量不符 (nsec=%d)\n", nsec);
+        goto fail;
+    }
+
+    kept->w = w;
+    kept->h = h;
+    kept->cw = has_chroma ? cw : 0;
+    kept->ch = has_chroma ? ch : 0;
+
+    /* Y: 位图解铺 (kept_bitmap 已由 cmp_parse 解为原始位图) */
+    int bmp_cols = (w + DCTSIZE - 1) / DCTSIZE;
+    int bmp_rows = (h + DCTSIZE - 1) / DCTSIZE;
+    size_t bmp_y_len = ((size_t)bmp_cols * bmp_rows + 7) / 8;
+    if (!cmp->kept_bitmap || cmp->kept_bitmap_len < bmp_y_len) {
+        fprintf(stderr, "[restore] kept KJLS: 位图缺失/过短\n");
+        goto fail;
+    }
+    kept->y = g_malloc0((size_t)w * h);
+    if (!kept->y ||
+        kept_y_untile_strip(secs[0].data, secs[0].w, secs[0].h,
+                            kept->y, w, h,
+                            cmp->kept_bitmap, bmp_cols, bmp_rows) != 0) {
+        fprintf(stderr, "[restore] kept KJLS: Y 条带解铺失败\n");
+        goto fail;
+    }
+
+    /* 色度: 全平面直取 */
+    if (has_chroma) {
+        size_t c_sz = (size_t)cw * ch;
+        if ((size_t)secs[1].w * secs[1].h != c_sz ||
+            (size_t)secs[2].w * secs[2].h != c_sz) {
+            fprintf(stderr, "[restore] kept KJLS: 色度段尺寸不符\n");
+            goto fail;
+        }
+        kept->cb = g_malloc(c_sz);
+        kept->cr = g_malloc(c_sz);
+        if (!kept->cb || !kept->cr)
+            goto fail;
+        memcpy(kept->cb, secs[1].data, c_sz);
+        memcpy(kept->cr, secs[2].data, c_sz);
+    }
+
+#if DEBUG_PRINTF
+    int strip_w_log = secs[0].w, strip_h_log = secs[0].h;
+    int strip_near_log = secs[0].near;
+    DPRINTF("[restore] kept KJLS 解码完成: Y %dx%d, CbCr %dx%d (条带 %dx%d, near=%d)\n",
+            w, h, cw, ch, strip_w_log, strip_h_log, strip_near_log);
+#endif
+    for (int i = 0; i < nsec; i++)
+        free(secs[i].data);
+    g_free(secs);
+
+    return 0;
+
+fail:
+    for (int i = 0; i < nsec; i++)
+        free(secs[i].data);
+    g_free(secs);
+    g_free(kept->y);
+    g_free(kept->cb);
+    g_free(kept->cr);
+    memset(kept, 0, sizeof(*kept));
+    return -1;
+}
+
 int decode_kept_jpeg(const cmp_data_t *cmp, kept_data_t *kept)
 {
     if (!cmp->kept_jpeg || cmp->kept_jpeg_len <= 0) {
         memset(kept, 0, sizeof(*kept));
         return 0;
     }
+
+    /* KJLS 容器 (CMP_FLAG_KEPT_JLS): JPEG-LS 三流近无损格式 */
+    if (cmp->flags & CMP_FLAG_KEPT_JLS)
+        return decode_kept_jls(cmp, kept);
 
     /* kept_jpeg 为自包含完整 JPEG (SOI 起头, 含 optimize_coding 生成的
      * DHT), 直接解码。不再与 jpeg_head 拼接: 旧格式 (纯扫描数据) 复用

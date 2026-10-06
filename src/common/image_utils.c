@@ -742,6 +742,27 @@ int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
 }
 
 /**
+ * jpeg_decode_pixels3_from_dct_coeffs - 从 dct_coeff_t 缓冲重建三平面
+ * YCbCr 像素 (含色度, 不上采样)
+ *
+ * 供 --base-codec jpegls 的 base 往返使用: item->image 为 y_only (仅 Y),
+ * .jls 产物需要 Cb/Cr 平面, 从同一份 item->dct 追加色度 IDCT 即得
+ * (与原 JPEG 解码的色度逐位一致, 不经任何文件重读)。
+ *
+ * @cinfo:      JPEG 解码器 (jpeg_create_decompress + jpeg_read_header 后)
+ * @dct:        DCT 系数 (jpeg_read_coefficients 产物)
+ * @image_out:  [输出] YCbCr 像素, y_only=0 (需用 image_destroy 释放)
+ * 返回:        0 成功, -1 失败 (灰度图无色度时返回 image 但 cw/ch=0,
+ *              调用方按 chroma 尺寸判灰度回退)
+ */
+int jpeg_decode_pixels3_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
+                                        const dct_coeff_t *dct,
+                                        image_t **image_out)
+{
+    return jpeg_decode_pixels_impl(cinfo, dct, NULL, 0, image_out);
+}
+
+/**
  * jpeg_decode_dct_and_pixels - 单次熵解码, 同时提取 DCT 系数与 YCbCr 像素
  *
  * 相比分开调用 jpeg_read_dct_coefficients() + 像素解码, 熵解码只执行一次。

@@ -72,6 +72,8 @@ static void diff_clear_all(pipe_item_t *item)
     g_free(item->diff.cr_diff);       item->diff.cr_diff = NULL;
     g_free(item->diff.kept_bitmap);   item->diff.kept_bitmap = NULL;
     g_free(item->diff.kept_jpeg);     item->diff.kept_jpeg = NULL;
+    g_free(item->diff.kept_jls);      item->diff.kept_jls = NULL;
+    item->diff.kept_jls_len = 0;
     g_free(item->diff.y_dct_res);     item->diff.y_dct_res = NULL;
     g_free(item->diff.cb_dct_res);    item->diff.cb_dct_res = NULL;
     g_free(item->diff.cr_dct_res);    item->diff.cr_dct_res = NULL;
@@ -164,20 +166,24 @@ static gboolean locate_base_cmp(pipe_item_t *item, const char *odir,
 }
 
 /**
- * locate_base_artifact - 定位 base 的最终落盘产物 (cmp 或 --jxl-base 的 jxl)
+ * locate_base_artifact - 定位 base 的最终落盘产物 (cmp / .jxl / .jls)
  *
  * 与 locate_base_cmp 相同的 rel 推导; 依次探测 base 的 .cmp 与
- * (--jxl-base 模式下) .jxl。命中返回 TRUE 并把产物绝对路径写入
- * base_artifact, 供 cur 的 base_path 形态改写。
+ * (--base-codec 模式下) .jxl / .jls。命中返回 TRUE 并把产物绝对路径
+ * 写入 base_artifact, 供 cur 的 base_path 形态改写。
  * 仅用于 base_path 改写; 层数权威化 (fix_depth) 必须保持 cmp-only
- * 语义 —— .jxl base 无差量父代, 链层数仍为第 1 层。
+ * 语义 —— .jxl/.jls base 无差量父代, 链层数仍为第 1 层。
  */
 static gboolean locate_base_artifact(pipe_item_t *item, const char *odir,
                                      char *base_artifact, size_t cap)
 {
     if (locate_base_cmp(item, odir, base_artifact, cap))
         return TRUE;
-    if (!g_compress_base_jxl) return FALSE;
+    /* base 产物扩展名按当前压缩模式确定 (单次运行内产物形态一致) */
+    const char *ext = NULL;
+    if (g_compress_base_jxl)                ext = ".jxl";
+    else if (g_base_codec == BASE_CODEC_JPEGLS) ext = ".jls";
+    if (!ext) return FALSE;
     if (item->match_filepath[0] == '\0') return FALSE;
     if (!odir || !g_pipeline_input_dir) return FALSE;
 
@@ -192,7 +198,8 @@ static gboolean locate_base_artifact(pipe_item_t *item, const char *odir,
     const char *dot = strrchr(rel, '.');
     if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0))
         rlen = (size_t)(dot - rel);
-    int n = snprintf(base_artifact, cap, "%s/%.*s.jxl", odir, (int)rlen, rel);
+    int n = snprintf(base_artifact, cap, "%s/%.*s%s",
+                     odir, (int)rlen, rel, ext);
     if (n < 0 || (size_t)n >= cap) return FALSE;
 
     struct stat st;
@@ -285,17 +292,18 @@ static uint64_t remove_stale_base_jxl(pipe_item_t *item, const char *odir)
 }
 
 /**
- * write_base_jxl - 通用 .jxl 落盘 (base/放弃图的 JPEG-XL 产物)
- * @jxl:      JXL 数据 (仅写盘, 不取得所有权)
- * @rel_base: rel_path 或文件名 (扩展名替换为 .jxl)
+ * write_base_file - 通用 base 产物落盘 (.jxl / .jls)
+ * @data:     产物数据 (仅写盘, 不取得所有权)
+ * @rel_base: rel_path 或文件名 (扩展名替换为 @ext)
+ * @ext:      产物扩展名 (".jxl" / ".jls")
  * 返回:      写入字节数, 失败返回 0
  */
-static size_t write_base_jxl(pipe_item_t *item, const uint8_t *jxl,
-                             size_t jxl_len, const char *rel_base,
-                             const char *odir)
+static size_t write_base_file(pipe_item_t *item, const uint8_t *data,
+                              size_t data_len, const char *rel_base,
+                              const char *odir, const char *ext)
 {
     (void)item;   /* 预留: 与 base 分支共用签名, 当前仅用 rel/odir */
-    if (!jxl || jxl_len == 0 || !rel_base || !odir) return 0;
+    if (!data || data_len == 0 || !rel_base || !odir || !ext) return 0;
 
     size_t blen = strlen(rel_base);
     const char *dot = strrchr(rel_base, '.');
@@ -303,8 +311,8 @@ static size_t write_base_jxl(pipe_item_t *item, const uint8_t *jxl,
     if (blen == 0 || blen > MAX_PATH_LEN - 5) return 0;
 
     char out_path[MAX_PATH_LEN * 2];
-    int n = snprintf(out_path, sizeof(out_path), "%s/%.*s.jxl",
-                     odir, (int)blen, rel_base);
+    int n = snprintf(out_path, sizeof(out_path), "%s/%.*s%s",
+                     odir, (int)blen, rel_base, ext);
     if (n < 0 || (size_t)n >= sizeof(out_path)) return 0;
 
     /* 创建父目录 (rel_base 可能含子目录结构) */
@@ -320,18 +328,18 @@ static size_t write_base_jxl(pipe_item_t *item, const uint8_t *jxl,
 
     FILE *fp = fopen(out_path, "wb");
     if (!fp) {
-        fprintf(stderr, "[pipe_write] 无法创建 jxl 文件: %s\n", out_path);
+        fprintf(stderr, "[pipe_write] 无法创建 base 产物文件: %s\n", out_path);
         return 0;
     }
-    size_t written = fwrite(jxl, 1, jxl_len, fp);
+    size_t written = fwrite(data, 1, data_len, fp);
     fclose(fp);
-    if (written != jxl_len) {
-        fprintf(stderr, "[pipe_write] jxl 写入不完整: %s (%zu/%zu)\n",
-                out_path, written, jxl_len);
+    if (written != data_len) {
+        fprintf(stderr, "[pipe_write] base 产物写入不完整: %s (%zu/%zu)\n",
+                out_path, written, data_len);
         return 0;
     }
 
-    DPRINTF("[pipe_write] 已写入 jxl: %s (%zu bytes)\n", out_path, written);
+    DPRINTF("[pipe_write] 已写入 base 产物: %s (%zu bytes)\n", out_path, written);
     return written;
 }
 
@@ -367,7 +375,7 @@ static size_t write_abandon_jxl(pipe_item_t *item, const char *odir)
     const char *rel_base = (item->rel_path[0] != '\0')
                            ? item->rel_path
                            : get_filename_from_path(item->filepath);
-    size_t written = write_base_jxl(item, jxl, jxl_len, rel_base, odir);
+    size_t written = write_base_file(item, jxl, jxl_len, rel_base, odir, ".jxl");
     g_free(jxl);
     return written;
 }
@@ -388,12 +396,12 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
             return -1;
         }
 
-        size_t written = write_base_jxl(item, item->diff.compressed,
+        size_t written = write_base_file(item, item->diff.compressed,
                                         item->diff.compressed_len,
                                         (item->rel_path[0] != '\0')
                                             ? item->rel_path
                                             : get_filename_from_path(item->filepath),
-                                        odir);
+                                        odir, ".jxl");
         if (written == 0) {
             fprintf(stderr, "[pipe_write] base jxl 写盘失败, 回退原图保留: %s\n",
                     item->filepath);
@@ -416,6 +424,57 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
                 /* 已是输出产物, 不记 base_images.txt (该清单语义 = 保留原图) */
             }
             DPRINTF("[pipe_write] base 图片 (jxl): %s\n",
+                    get_filename_from_path(item->filepath));
+            diff_clear_all(item);
+            return 0;
+        }
+    }
+
+    /* --base-codec jpegls: base 图在 search 阶段往返的 .jls 位流
+     * (compress 阶段已转移至 diff.compressed) → 落盘 .jls。
+     * 与 jxl 的差异: base 为有损产物 —— state 保持 LOSSY (settle 时已
+     * 按 LOSSY + base_jpegls 入索引/副本, 子代走 SIGNED_QUANT, 此处不
+     * 经 fallback_publish 重权威化); 统计按非base + 有损口径 (被压缩
+     * 图不计为 base)。角色交换不可能到达此处 (jls base 被交换安全门
+     * 排除, swapped_recompress 恒 0), 双计防御分支保留以对齐 jxl。 */
+    if (item->base_jpegls && item->diff.compressed && item->diff.compressed_len > 0) {
+        const char *odir = output_dir ? output_dir : g_output_dir;
+        if (!odir) odir = item->output_dir;
+        if (!odir) {
+            fprintf(stderr, "[pipe_write] 无输出目录\n");
+            return -1;
+        }
+
+        size_t written = write_base_file(item, item->diff.compressed,
+                                         item->diff.compressed_len,
+                                         (item->rel_path[0] != '\0')
+                                             ? item->rel_path
+                                             : get_filename_from_path(item->filepath),
+                                         odir, ".jls");
+        if (written == 0) {
+            /* 落盘失败回退原图保留: 清 base 标记后交由下方 base 分支
+             * 权威化 (state→LOSSLESS + fallback_publish 刷新副本)。
+             * 已知有界退化: 表项像素仍为恢复像素 (与原图差 <= Near),
+             * 其未来子代的参考误差以 Near 为界; 磁盘故障级场景,
+             * 与 cmp 写失败同级, 不再追加恢复逻辑。 */
+            fprintf(stderr, "[pipe_write] base jls 写盘失败, 回退原图保留: %s\n",
+                    item->filepath);
+            g_free(item->diff.compressed);
+            item->diff.compressed = NULL;
+            item->diff.compressed_len = 0;
+            item->base_jpegls = 0;
+        } else {
+            if (!item->swapped_recompress) {
+                g_exp_stats.orig_total   += item->orig_jpg_size;
+                g_exp_stats.output_total += item->diff.compressed_len;
+                g_exp_stats.nonbase_orig   += item->orig_jpg_size;
+                g_exp_stats.nonbase_output += item->diff.compressed_len;
+                g_exp_stats.nonbase_images++;
+                g_exp_stats.lossy_images++;   /* jpegls base = 有损压缩 */
+                g_exp_stats.total_images++;
+                /* 已是输出产物, 不记 base_images.txt (该清单语义 = 保留原图) */
+            }
+            DPRINTF("[pipe_write] base 图片 (jls): %s\n",
                     get_filename_from_path(item->filepath));
             diff_clear_all(item);
             return 0;

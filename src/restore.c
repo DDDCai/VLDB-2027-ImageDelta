@@ -24,6 +24,7 @@
 #include "image_dedup.h"
 #include "common/image_utils.h"
 #include "common/jxl_codec.h"
+#include "common/jpegls_codec.h"
 #include "restore/restore_common.h"
 #include "restore/restore_methods.h"
 
@@ -61,6 +62,14 @@ static int is_jxl_file(const char *name)
     const char *ext = strrchr(name, '.');
     if (!ext) return 0;
     return (strcasecmp(ext, ".jxl") == 0);
+}
+
+/* .jls 后缀判定 (--base-codec jpegls 模式的 base 落盘形态) */
+static int is_jls_file(const char *name)
+{
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    return (strcasecmp(ext, ".jls") == 0);
 }
 
 /* ============================================================
@@ -210,6 +219,57 @@ static restore_product_t *product_from_jxl_file(const char *path)
     return p;
 }
 
+/* 从 .jls 文件构建内存产物 (--base-codec jpegls 模式的 base):
+ * 三平面 CharLS 解码 (恢复像素即解码端一致像素, 与压缩端 item_table
+ * 表项同源) 构建三平面 img + 原 JPEG head; DCT 不在此构建 —— SQ/旋转
+ * 子层只消费 Y 像素 (restore_base_y_pixels 直取 img), DCT 需求走既有
+ * 按需反演门 (product_derive_dct: 由恢复像素 FDCT+量化, 闭环一致) */
+static restore_product_t *product_from_jls_file(const char *path)
+{
+    restore_product_t *p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
+
+    size_t jls_len = 0;
+    uint8_t *jls = jxl_read_file(path, &jls_len);
+    if (!jls) {
+        fprintf(stderr, "[restore] base jls 读取失败: %s\n", path);
+        free(p);
+        return NULL;
+    }
+
+    uint8_t *planes = NULL;
+    int w, h, cw, ch;
+    uint8_t *head = NULL;
+    size_t head_len = 0;
+    int rc = jpegls_decode_tri(jls, jls_len, &planes, &w, &h, &cw, &ch,
+                               &head, &head_len);
+    g_free(jls);
+    if (rc != 0) {
+        fprintf(stderr, "[restore] base jls 解码失败: %s\n", path);
+        free(p);
+        return NULL;
+    }
+
+    p->img = image_create(w, h, cw, ch);
+    if (!p->img) {
+        fprintf(stderr, "[restore] base jls 像素缓冲分配失败: %s\n", path);
+        free(planes);
+        g_free(head);
+        free(p);
+        return NULL;
+    }
+    memcpy(p->img->data, planes, (size_t)w * h + 2 * (size_t)cw * ch);
+    free(planes);
+
+    p->head = head;
+    p->head_len = head_len;
+    p->ncomp = (uint8_t)jpeg_get_num_components(p->head, p->head_len);
+
+    DPRINTF("[restore] base jls 解码还原成功: %s (%dx%d, 色度 %dx%d)\n",
+            path, w, h, cw, ch);
+    return p;
+}
+
 static void product_free(restore_product_t *p)
 {
     if (!p) return;
@@ -256,12 +316,21 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     /* base 加载: base_path 指 jpg → 文件构建产物; 指 cmp (base 已被压缩,
      * 见 pipe_write.c 的 rewrite_base_path_to_cmp) → 递归恢复取内存产物,
      * 全程不经 "落盘 jpg → 父层重解码" 往返; 指 jxl (--jxl-base 模式,
-     * base 被 JPEG-XL 压缩) → 先解码还原原始 JPEG 字节流再构建产物。
+     * base 被 JPEG-XL 压缩) → 先解码还原原始 JPEG 字节流再构建产物;
+     * 指 jls (--base-codec jpegls 模式, base 被 JPEG-LS 压缩) → 三平面
+     * 解码直接构建像素产物 (恢复像素 = 解码端一致像素)。
      * 无试探: 按指针语义确定, 失败即报错。 */
     restore_product_t *base_prod = NULL;
     if (is_jxl_file(cmp.base_path)) {
         /* --jxl-base: base 落盘为 JPEG-XL, 解码还原后与 jpg base 同构 */
         base_prod = product_from_jxl_file(cmp.base_path);
+        if (!base_prod) {
+            cmp_data_free(&cmp);
+            return -1;
+        }
+    } else if (is_jls_file(cmp.base_path)) {
+        /* --base-codec jpegls: base 落盘为 JPEG-LS 三平面容器 */
+        base_prod = product_from_jls_file(cmp.base_path);
         if (!base_prod) {
             cmp_data_free(&cmp);
             return -1;
@@ -599,13 +668,14 @@ static void rdir_cleanup(void)
     g_rstack_cap = 0;
 }
 
-/* ---- 目录模式收集: 全树 .cmp/.jxl 条目 (先收集, 后按 mtime 新→旧排序处理) ---- */
+/* ---- 目录模式收集: 全树 .cmp/.jxl/.jls 条目 (先收集, 后按 mtime 新→旧排序处理) ---- */
 typedef struct cmp_entry {
     char   *path;    /* 绝对路径 */
     char   *rel;     /* 相对输入根 */
     time_t  m_sec;   /* mtime 秒 */
     long    m_nsec;  /* mtime 纳秒: 区分同一秒内落盘的链序节点 */
-    int     is_jxl;  /* 1 = .jxl 顶层条目 (--jxl-base 模式的 base 图) */
+    int     base_kind; /* 顶层条目形态: 0=.cmp 差量图, 1=.jxl (jxl base),
+                        * 2=.jls (jpegls base) */
 } cmp_entry_t;
 
 static cmp_entry_t *g_ents     = NULL;
@@ -613,7 +683,7 @@ static size_t       g_ents_len = 0;
 static size_t       g_ents_cap = 0;
 
 static int ents_add(const char *full_path, const char *rel,
-                    const struct stat *st, int is_jxl)
+                    const struct stat *st, int base_kind)
 {
     if (g_ents_len == g_ents_cap) {
         size_t ncap = g_ents_cap ? g_ents_cap * 2 : 4096;
@@ -628,7 +698,7 @@ static int ents_add(const char *full_path, const char *rel,
     if (!e->path || !e->rel) { free(e->path); free(e->rel); return -1; }
     e->m_sec  = st->st_mtim.tv_sec;
     e->m_nsec = st->st_mtim.tv_nsec;
-    e->is_jxl = is_jxl;
+    e->base_kind = base_kind;
     g_ents_len++;
     return 0;
 }
@@ -727,6 +797,85 @@ int restore_jxl_entry(const char *jxl_path, const char *rel,
     return 0;
 }
 
+/* 顶层 .jls 恢复 (--base-codec jpegls 模式的 base 图):
+ * 三平面 CharLS 解码 → 用容器内保存的原 JPEG head (量化表+采样因子)
+ * 重编码 jpg 落盘。恢复像素与压缩端表项同源 (闭环一致); 重编码 jpg 的
+ * DCT 量化损失仅影响本图最终呈现 (子代差量链恢复引用内存产物像素,
+ * 不经该重编码)。返回 0 成功, -1 失败。 */
+int restore_jls_entry(const char *jls_path, const char *rel,
+                      const char *output_dir)
+{
+    size_t jls_len = 0;
+    uint8_t *jls = jxl_read_file(jls_path, &jls_len);
+    if (!jls) {
+        fprintf(stderr, "[restore] jls 读取失败: %s\n", jls_path);
+        return -1;
+    }
+
+    uint8_t *planes = NULL;
+    int w, h, cw, ch;
+    uint8_t *head = NULL;
+    size_t head_len = 0;
+    int rc = jpegls_decode_tri(jls, jls_len, &planes, &w, &h, &cw, &ch,
+                               &head, &head_len);
+    g_free(jls);
+    if (rc != 0) {
+        fprintf(stderr, "[restore] jls 解码失败: %s\n", jls_path);
+        return -1;
+    }
+
+    size_t y_size = (size_t)w * h;
+    size_t c_size = (size_t)cw * ch;
+    const uint8_t *y_plane  = planes;
+    const uint8_t *cb_plane = planes + y_size;
+    const uint8_t *cr_plane = planes + y_size + c_size;
+
+    /* 输出路径: rel 的 .jls → .jpg, 保留子目录结构 */
+    char rel_jpg[MAX_PATH_LEN];
+    {
+        size_t rlen = strlen(rel);
+        const char *dot = strrchr(rel, '.');
+        if (dot && strcasecmp(dot, ".jls") == 0)
+            rlen = (size_t)(dot - rel);
+        if (rlen > MAX_PATH_LEN - 5) rlen = MAX_PATH_LEN - 5;
+        memcpy(rel_jpg, rel, rlen);
+        memcpy(rel_jpg + rlen, ".jpg", 5);   /* 含 '\0' */
+    }
+
+    char out_path[MAX_PATH_LEN * 2];
+    int n = snprintf(out_path, sizeof(out_path), "%s/%s", output_dir, rel_jpg);
+    if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "[restore] 输出路径过长: %s/%s\n", output_dir, rel_jpg);
+        free(planes);
+        g_free(head);
+        return -1;
+    }
+
+    {
+        char dir[MAX_PATH_LEN * 2];
+        snprintf(dir, sizeof(dir), "%s", out_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
+
+    /* 用原 JPEG head (量化表) 重编码恢复像素 */
+    rc = encode_jpeg_pixels_with_head_replace(out_path, y_plane, cb_plane,
+                                              cr_plane, w, h, cw, ch,
+                                              head, head_len);
+    free(planes);
+    g_free(head);
+    if (rc != 0) {
+        fprintf(stderr, "[restore] jls 重编码失败: %s\n", out_path);
+        return -1;
+    }
+
+    DPRINTF("[restore] jls 已还原: %s\n", out_path);
+    return 0;
+}
+
 /* 顶层条目统一入口: 恢复 + 计数 (r<0 失败, 0 新恢复, 1 本 run 已恢复跳过) */
 static void restore_run_one(const char *full_path, const char *rel,
                             const char *output_dir,
@@ -762,13 +911,16 @@ int restore_run(const char *input_dir, const char *output_dir)
     int count = 0, skipped = 0, errors = 0;
 
     if (S_ISREG(st.st_mode)) {
-        /* ---- 单文件模式: 输入为一张 .cmp 或 .jxl ---- */
-        if (is_jxl_file(input_dir)) {
-            /* 单个 .jxl (--jxl-base 模式的 base 图): 直接解码还原 jpg */
+        /* ---- 单文件模式: 输入为一张 .cmp / .jxl / .jls ---- */
+        if (is_jxl_file(input_dir) || is_jls_file(input_dir)) {
+            /* 单个 base 产物 (--jxl-base / --base-codec jpegls 模式的
+             * base 图): 直接解码还原 jpg */
             const char *bn = get_filename_from_path(input_dir);
-            DPRINTF("[restore] 恢复模式启动 (单文件 jxl), 输入: %s, 输出: %s\n",
+            DPRINTF("[restore] 恢复模式启动 (单文件 base 产物), 输入: %s, 输出: %s\n",
                     input_dir, output_dir);
-            int r = restore_jxl_entry(input_dir, bn, output_dir);
+            int r = is_jxl_file(input_dir)
+                    ? restore_jxl_entry(input_dir, bn, output_dir)
+                    : restore_jls_entry(input_dir, bn, output_dir);
             if (r < 0) errors++;
             else count++;
             rset_destroy();
@@ -851,9 +1003,10 @@ int restore_run(const char *input_dir, const char *output_dir)
                 }
 
                 if (!S_ISREG(ent_st.st_mode)) continue;
-                /* 收集 .cmp (差量图) 与 .jxl (--jxl-base 模式的 base 图) */
-                int ent_is_jxl = is_jxl_file(entry->d_name);
-                if (!ent_is_jxl && !is_cmp_file(entry->d_name))
+                /* 收集 .cmp (差量图) 与 base 产物 (.jxl / .jls) */
+                int ent_kind = is_jxl_file(entry->d_name) ? 1
+                             : (is_jls_file(entry->d_name) ? 2 : 0);
+                if (ent_kind == 0 && !is_cmp_file(entry->d_name))
                     continue;
 
                 /* 计算相对 input_dir 的路径 (保留子目录结构, 供输出路径使用) */
@@ -864,7 +1017,7 @@ int restore_run(const char *input_dir, const char *output_dir)
                     while (*rel == '/') rel++;
                 }
 
-                if (ents_add(full_path, rel, &ent_st, ent_is_jxl) != 0)
+                if (ents_add(full_path, rel, &ent_st, ent_kind) != 0)
                     fprintf(stderr, "[restore] 条目记录失败, 跳过: %s\n", full_path);
             }
 
@@ -881,10 +1034,14 @@ int restore_run(const char *input_dir, const char *output_dir)
         /* 恢复阶段 */
         for (size_t i = 0; i < g_ents_len; i++) {
             DPRINTF("[restore] 处理: %s\n", g_ents[i].path);
-            if (g_ents[i].is_jxl) {
-                /* --jxl-base 模式: 顶层 base 图直接解码还原 jpg */
-                if (restore_jxl_entry(g_ents[i].path, g_ents[i].rel,
-                                      output_dir) != 0) {
+            if (g_ents[i].base_kind != 0) {
+                /* base 产物模式: 顶层 base 图直接解码还原 jpg */
+                int r = (g_ents[i].base_kind == 1)
+                        ? restore_jxl_entry(g_ents[i].path, g_ents[i].rel,
+                                            output_dir)
+                        : restore_jls_entry(g_ents[i].path, g_ents[i].rel,
+                                            output_dir);
+                if (r != 0) {
                     fprintf(stderr, "[restore] 恢复失败: %s\n", g_ents[i].path);
                     errors++;
                 } else {

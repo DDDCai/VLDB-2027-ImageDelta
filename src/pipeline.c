@@ -39,12 +39,18 @@ void pipe_item_destroy(pipe_item_t *item)
     /* 释放线性变换候选集 (select 阶段消费后置 NULL; 未消费时兜底释放) */
     g_free(item->candidates);
 
+    /* --base-codec jpegls: base 往返位流缓存 (compress 正常流转时已
+     * 所有权转移给 diff.compressed, 此处兜底未走完 compress 的销毁路径) */
+    g_free(item->jls_bitstream);
+    item->jls_bitstream = NULL;
+
     /* 释放 diff 数据 */
     g_free(item->diff.y_diff);
     g_free(item->diff.cb_diff);
     g_free(item->diff.cr_diff);
     g_free(item->diff.kept_bitmap);
     g_free(item->diff.kept_jpeg);
+    g_free(item->diff.kept_jls);
     g_free(item->diff.y_dct_res);
     g_free(item->diff.cb_dct_res);
     g_free(item->diff.cr_dct_res);
@@ -74,6 +80,9 @@ const char *g_pipeline_output_dir = NULL;
 const char *g_pipeline_input_dir = NULL;
 /* 差量压缩策略 (main 解析 CLI -m 设置, 默认动态选择; 见 image_dedup.h) */
 compress_mode_t g_compress_mode = COMPRESS_MODE_AUTO;
+/* base 图压缩编码 (main 解析 CLI --base-codec; --jxl-base 为 jxl 别名;
+ * g_compress_base_jxl 随之派生, 见 image_dedup.h) */
+base_codec_t g_base_codec = BASE_CODEC_NONE;
 /* base 图 JPEG-XL 压缩开关 (main 解析 CLI --jxl-base 设置, 默认关闭) */
 int g_compress_base_jxl = 0;
 

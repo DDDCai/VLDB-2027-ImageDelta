@@ -187,10 +187,10 @@ iqa/bin/iqa                      PSNR / SSIM tool (built on demand by exp_script
 
 ```bash
 # Compress a directory of JPEGs into .cmp delta files
-./bin/image_dedup -c <input_dir> <output_dir> [-m auto|dct|pixel] [--jxl-base]
+./bin/image_dedup -c <input_dir> <output_dir> [-m auto|dct|pixel] [--base-codec none|jxl|jpegls]
 
 # Restore: input may be a whole directory (recursive) or a single .cmp file
-./bin/image_dedup -r <cmp_dir|file.cmp> <restore_dir>
+./bin/image_dedup -r <cmp_dir|file.cmp|base.jxl|base.jls> <restore_dir>
 ```
 
 Compression strategies (`-m`):
@@ -200,8 +200,13 @@ Compression strategies (`-m`):
 - `dct` — only store a DCT delta when it is lossless, otherwise leave the image uncompressed.
 - `pixel` — always store a quantized pixel-domain delta once a match is found.
 
-`--jxl-base` additionally stores base (uncompressed) images as losslessly recompressed
-JPEG XL files, which makes the output self-contained and every image compressed.
+`--base-codec jxl` (alias `--jxl-base`) additionally stores base (uncompressed) images
+as losslessly recompressed JPEG XL files, which makes the output self-contained and
+every image compressed. `--base-codec jpegls` stores bases as near-lossless JPEG-LS
+(three-plane CharLS, error bound `Near = DELTA_QUANT_DIV - 1`; pixel-decoding methods
+only): bases become lossy references, children use the quantized pixel delta, and
+abandoned compressions keep the original file. Restore auto-detects `.jxl`/`.jls`
+bases by extension.
 
 ### Baselines
 

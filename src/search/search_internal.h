@@ -53,6 +53,12 @@ typedef struct {
                                  * (base_path 引用关系已不可回改)。记录在
                                  * 常驻副本 (永不逐出), 供角色交换安全门
                                  * 判定"是否存在子代引用"。 */
+    uint8_t      base_jpegls;    /* --base-codec jpegls: 本图按 JPEG-LS
+                                 * base 处理 (settle 前往返成功, 表项像素
+                                 * = .jls 解码端一致恢复像素)。reload 时
+                                 * 据此从 .jls 产物重建 (而非 .cmp/原图);
+                                 * 随 item->base_jpegls 于 publish 记录,
+                                 * 与 state=LOSSY 组合成判定依据。 */
 } item_feature_record_t;
 
 /* base 候选优劣比较信息 (item 在表中的实时值, 或被逐出者的常驻副本) */
