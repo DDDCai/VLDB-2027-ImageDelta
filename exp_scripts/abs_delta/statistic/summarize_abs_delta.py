@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""summarize_abs_delta.py — abs_delta 实验统计数据汇总 (3 数据集 x 9 方法)
+"""summarize_abs_delta.py — abs_delta 实验统计数据汇总 (3 数据集 x 10 方法)
 
 本脚本自包含: 报告解析与结果发现逻辑全部在本文件内实现 (不 import
 realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
@@ -31,7 +31,8 @@ realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
 
 方法代表设置 (与 plot/plot_abs_delta.py 一致):
     compass q10 / pxdedup q5 / jxl / imdedup / xdelta / jls near9 / mlic q6 / dlpr q5
-    + compass-jxl (compass 的 --jxl-base 变体, 设置同为 q10; 见下方布局说明)
+    + compass-jxl (compass 的 --jxl-base 变体) 与 compass-jls (compass 的 --jls-base
+    变体), 设置同为 q10; 见下方布局说明
 
 abs_delta 目录布局 (各方法结果根: <root>/<数据集>/<方法>/):
     compass-jxl   变体方法 (jxl_base.sh, --jxl-base): 结果根目录名是
@@ -39,6 +40,11 @@ abs_delta 目录布局 (各方法结果根: <root>/<数据集>/<方法>/):
                   (compress_results/q10/<时间戳>+compass+auto.txt,
                   restore_results/q10/summary.txt, iqa_results/q10/psnr/summary.txt,
                   abs_delta_results/q10/hist.csv); 变体映射见 METHOD_RESULT_DIRS
+    compass-jls   变体方法 (jls_base.sh, --base-codec jpegls): 结果根目录名是
+                  <数据集>/jls-base/, 内部布局同 compass-jxl; 区别在 base/放弃压缩图
+                  由 JPEG-LS 近无损 (Near=9) 压缩落盘 .jls —— .jls 本身有损, 故与
+                  .cmp 同池计入非 base 样本 (hist.csv 里 depth=1), 含 base 段的
+                  'base 图按无损' 只指放弃压缩后按原样保留的原图 (通常 0~2000 张)
     compass/jls   量化为一级目录: compress_results/<q10|near9>/*.txt,
                   restore_results/<q10|near9>/summary.txt,
                   iqa_results/<q10|near9>/<指标>/summary.txt
@@ -90,6 +96,7 @@ METHODS: list[tuple[str, int | None]] = [
     ("pxdedup", 5),
     ("compass", 10),
     ("compass-jxl", 10),                     # 变体: 结果目录 jxl-base/ (--jxl-base)
+    ("compass-jls", 10),                     # 变体: 结果目录 jls-base/ (--base-codec jpegls)
     ("jxl", None),
     ("jls", 9),                              # 目录名 near9
     ("dlpr", 5),                             # 文件名 q5.*
@@ -99,8 +106,12 @@ METHODS: list[tuple[str, int | None]] = [
 # 变体方法 (方法名与结果目录名 / 报告工具名不一致时登记):
 #   compass-jxl = compass 的 --jxl-base 变体 (jxl_base.sh), 结果落在 <数据集>/jxl-base/
 #   下 (而非 <数据集>/compass/), 但报告名/量化目录仍沿用基础方法 compass。
-METHOD_RESULT_DIRS = {"compass-jxl": "jxl-base"}     # 方法名 -> 结果根目录名 (缺省 = 方法名)
-METHOD_TOOL_KEYS = {"compass-jxl": "compass"}        # 方法名 -> 报告识别/量化命名的工具名
+#   compass-jls = compass 的 --base-codec jpegls 变体 (jls_base.sh), 同理落在
+#   <数据集>/jls-base/ 下, 报告名/量化目录 (q10) 也沿用 compass。
+METHOD_RESULT_DIRS = {"compass-jxl": "jxl-base",     # 方法名 -> 结果根目录名 (缺省 = 方法名)
+                      "compass-jls": "jls-base"}
+METHOD_TOOL_KEYS = {"compass-jxl": "compass",        # 方法名 -> 报告识别/量化命名的工具名
+                    "compass-jls": "compass"}
 
 # 量化扫描: 各方法在多个量化/质量等级下的 reduction / 平均像素误差 / 带 base psnr 1% 分位
 SWEEP_METHODS: list[tuple[str, list[int]]] = [
@@ -497,7 +508,8 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
     rep_p = find_compress_report(root, ds, key, quant)
     c.paths["compress"] = rep_p
     if rep_p is None:
-        c.notes.append(("data", f"缺少压缩报告: {root / ds / key / COMPRESS_DIRNAME}"))
+        c.notes.append(("data", f"缺少压缩报告: "
+                                f"{root / ds / method_result_dir(key) / COMPRESS_DIRNAME}"))
     elif (rep := parse_compress_report(rep_p)) is None:
         c.notes.append(("data", f"压缩报告解析失败: {rep_p}"))
     else:
@@ -536,7 +548,7 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
     c.paths["restore"] = lat_p
     if lat_p is None:
         c.notes.append(("data", f"缺少恢复时延 summary: "
-                                f"{root / ds / key / RESTORE_DIRNAME}"))
+                                f"{root / ds / method_result_dir(key) / RESTORE_DIRNAME}"))
     else:
         summ = parse_restore_summary(lat_p)
         c.latency_all, c.latency_nonbase = summ["all"], summ["nonbase"]
@@ -557,11 +569,11 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
             c.notes.append(("quality", "psnr 报告无 '非失真统计' (非 base) 段, "
                                        "采用 '含 base 统计' 段"))
     else:
-        diff_p = root / ds / key / IQA_DIRNAME / DIFF_DIRNAME / SUMMARY_NAME
+        diff_p = root / ds / method_result_dir(key) / IQA_DIRNAME / DIFF_DIRNAME / SUMMARY_NAME
         c.diff = parse_diff_summary(diff_p) if diff_p.is_file() else None
         if key not in LOSSLESS_METHODS:
             c.notes.append(("quality", f"缺少 psnr 报告且该方法非无损: "
-                                       f"{root / ds / key / IQA_DIRNAME / QUALITY_METRIC}"))
+                                       f"{root / ds / method_result_dir(key) / IQA_DIRNAME / QUALITY_METRIC}"))
         else:
             # 无损方法: 恢复图与原图做字节校验, 无 psnr 报告, 按无损常量 100 dB 回退
             c.psnr_stats = {k: LOSSLESS_PSNR for k in BOX_KEYS}
@@ -630,7 +642,7 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
         c.notes.append(("error", "无 abs_delta_results (无损), 误差按 0 计"))
     else:
         c.notes.append(("error", f"缺少 abs_delta hist.csv: "
-                                 f"{root / ds / key / ABS_DELTA_DIRNAME}"))
+                                 f"{root / ds / method_result_dir(key) / ABS_DELTA_DIRNAME}"))
 
     # ---- 压缩报告与 restore/iqa 结果的时间一致性 ----
     if rep_p is not None and REPORT_AGE_WARN_DAYS > 0:
@@ -702,12 +714,14 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L: list[str] = []
     W = 118
     L.append("=" * W)
-    L.append("abs_delta 统计数据汇总 (非 base 口径; [7]/[8] 为含 base 口径) — 3 数据集 x 9 方法")
+    L.append("abs_delta 统计数据汇总 (非 base 口径; [7]/[8] 为含 base 口径) — 3 数据集 x 10 方法")
     L.append(f"数据根目录: {root}")
     L.append("方法代表设置: compass q10 / pxdedup q5 / jxl / imdedup / xdelta / "
              "jls near9 / mlic q6 / dlpr q5")
     L.append("            + compass-jxl (ImageDelta+J-XL, compass 的 --jxl-base 变体, 同为 q10; "
              "结果目录 <数据集>/jxl-base/, 口径见 [注意事项] 7)")
+    L.append("            + compass-jls (ImageDelta+J-LS, compass 的 --base-codec jpegls 变体, "
+             "同为 q10; 结果目录 <数据集>/jls-base/, 口径见 [注意事项] 8)")
     L.append("口径: psnr = iqa 非失真统计段 (仅被压缩/恢复图, 不计 base); "
              "含 base 对照见 [7] (base 图按无损计入);")
     L.append("      时延 = bench nonbase 段; 含 base 对照见 [8] (base 图时延计 0 ms);")
@@ -1015,6 +1029,21 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
                  "故含 base 与不含 base 口径相同);")
         L.append("     psnr 的 '含 base' 段把 .jxl base 图按无损 100 dB 计入 (与 compass 口径一致),")
         L.append("     而非 base 段 (.jxl 恢复图也计入) 因而同样含这些 100 dB 样本。")
+    if any(c.method == "compass-jls" for c in cells):
+        L.append("  8. compass-jls (ImageDelta+J-LS) = compass 的 --base-codec jpegls 变体 "
+                 "(jls_base.sh):")
+        L.append("     结果目录为 <数据集>/jls-base/ (不是 <数据集>/compass/), 压缩/量化设置与 "
+                 "compass 相同 (q10, auto);")
+        L.append("     差别在 base/放弃压缩图改由 JPEG-LS 近无损 (Near=9) 压缩落盘 .jls, 与被压缩图 "
+                 "(.cmp) 一并计入")
+        L.append("     输出总大小 —— reduction 与 compass 同口径可比 (输出含全部落盘文件);")
+        L.append("     注意 .jls 是有损 base (|Δ| <= Near=9): 它与 .cmp 同池计入非 base 样本 "
+                 "(hist.csv 里 .jls 行 depth=1),")
+        L.append("     故 [1]/[4]/[5]/[7]/[9] 的非 base 段同样包含这些近无损图, 质量不再像 "
+                 "compass-jxl 那样贴近 100 dB;")
+        L.append("     含 base 段的 'base 图按无损 100 dB 计入' 只覆盖放弃压缩后按原样保留的原图;")
+        L.append("     恢复时延 = .cmp 冷恢复 + .jls 解码实测 (回退保留原图计 0 ms, "
+                 "故两者接近时含 base 与不含 base 口径相同)。")
     L.append("")
 
     # ---- 数据源 ----
