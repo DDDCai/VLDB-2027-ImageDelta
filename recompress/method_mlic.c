@@ -309,7 +309,10 @@ int method_mlic_process(pipe_item_t *item)
     }
 
     int jpeg_q = 75;
-    estimate_jpeg_quality(item->raw_data, item->raw_size, &jpeg_q);
+    /* PNG 模式输入不是 JPEG, estimate_jpeg_quality 里的 libjpeg 头解析
+     * 会触发默认 error_exit 直接杀进程; PNG 无 JPEG 质量可言, 跳过估计 */
+    if (!is_png_bytes(item->raw_data, item->raw_size))
+        estimate_jpeg_quality(item->raw_data, item->raw_size, &jpeg_q);
 
     int w = item->dec_w;
     int h = item->dec_h;

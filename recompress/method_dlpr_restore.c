@@ -260,6 +260,7 @@ static void dlpr_restore_teardown(int force_kill)
     if (g_dlpr_shm) { munmap(g_dlpr_shm, DLPR_SHM_SIZE); g_dlpr_shm = NULL; }
     if (g_dlpr_shm_fd >= 0) { close(g_dlpr_shm_fd); g_dlpr_shm_fd = -1; }
     g_dlpr_variant = 0;
+    method_dlpr_restore_set_raw_mode(0);   /* 释放保留的还原 RGB (若开启) */
     printf("[dlpr_restore] Python 子进程已终止\n");
 }
 
@@ -277,6 +278,33 @@ static int dlpr_restore_abort(const char *path, const char *why)
     return -1;
 }
 
+/* ---- 免编码 raw 模式 (restore+IQA 合并 bench 用) ----
+ * 开启后解出 RGB 不再 JPEG 编码, crop 到原始尺寸保留在模块缓冲,
+ * 经 method_dlpr_restore_get_raw_rgb 取出 (与 mlic_restore 同款 API)。 */
+static int      g_raw_mode = 0;
+static uint8_t *g_raw_rgb  = NULL;   /* orig_w * orig_h * 3 */
+static int      g_raw_w = 0, g_raw_h = 0;
+
+void method_dlpr_restore_set_raw_mode(int on)
+{
+    g_raw_mode = on ? 1 : 0;
+    if (!g_raw_mode && g_raw_rgb) {
+        g_free(g_raw_rgb);
+        g_raw_rgb = NULL;
+        g_raw_w   = 0;
+        g_raw_h   = 0;
+    }
+}
+
+int method_dlpr_restore_get_raw_rgb(const uint8_t **rgb, int *w, int *h)
+{
+    if (!g_raw_mode || !g_raw_rgb) return -1;
+    if (rgb) *rgb = g_raw_rgb;
+    if (w)   *w   = g_raw_w;
+    if (h)   *h   = g_raw_h;
+    return 0;
+}
+
 int method_dlpr_restore_process(pipe_item_t *item)
 {
     if (!item) return -1;
@@ -291,9 +319,9 @@ int method_dlpr_restore_process(pipe_item_t *item)
     uint32_t magic;
     memcpy(&magic, data, 4);
     if (magic != DLPR_MAGIC) {
-        /* 回退透传: compress 端反压缩回退保留的原 JPEG (SOI 魔数, 非
+        /* 回退透传: compress 端反压缩回退保留的原 JPEG/PNG (魔数识别, 非
          * .dlpr 码流), 原样透传到输出 (cmp_data 独立拷贝, 与 raw_data
-         * 各自释放; 输出 <原名>.jpg, 回退图 = 原图, 无重建损失) */
+         * 各自释放; 输出 <原名>.jpg/.png, 回退图 = 原图, 无重建损失) */
         if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
             DPRINTF("[dlpr_restore] 回退透传原 JPEG: %s (%zu bytes)\n",
                     item->filepath, size);
@@ -304,6 +332,18 @@ int method_dlpr_restore_process(pipe_item_t *item)
             }
             item->cmp_len = item->raw_size;
             set_output_path_ext(item, ".jpg");
+            return 0;
+        }
+        if (is_png_bytes(data, size)) {
+            DPRINTF("[dlpr_restore] 回退透传原 PNG: %s (%zu bytes)\n",
+                    item->filepath, size);
+            item->cmp_data = g_memdup(item->raw_data, item->raw_size);
+            if (!item->cmp_data) {
+                fprintf(stderr, "[dlpr_restore] 透传拷贝失败: %s\n", item->filepath);
+                return -1;
+            }
+            item->cmp_len = item->raw_size;
+            set_output_path_ext(item, ".png");
             return 0;
         }
         fprintf(stderr, "[dlpr_restore] 无效 magic: 0x%08x\n", magic);
@@ -409,6 +449,26 @@ int method_dlpr_restore_process(pipe_item_t *item)
     }
 
     pthread_mutex_unlock(&g_dlpr_mutex);
+
+    /* 免编码 raw 模式: crop 到原始尺寸保留在模块缓冲, 跳过 JPEG 编码
+     * (restore+IQA 合并 bench 在此直接取还原像素算 IQA, 不落盘 jpg) */
+    if (g_raw_mode) {
+        uint8_t *cropped = NULL;
+        if (crop_rgb(rgb_full, (int)w_full, (int)h_full,
+                     (int)orig_w, (int)orig_h, &cropped) != 0 || !cropped) {
+            g_free(rgb_full);
+            fprintf(stderr, "[dlpr_restore] raw 模式 crop 失败: %s\n", item->filepath);
+            return -1;
+        }
+        g_free(rgb_full);
+        g_free(g_raw_rgb);
+        g_raw_rgb = cropped;
+        g_raw_w   = (int)orig_w;
+        g_raw_h   = (int)orig_h;
+        item->cmp_data = NULL;   /* 无编码产物, bench 经 get_raw_rgb 取像素 */
+        item->cmp_len  = 0;
+        return 0;
+    }
 
     /* JPEG 重编码: 优先使用文件尾部附带的原始 JPEG 头 (量化表/采样因子/
      * Huffman 与原图一致, 解码像素逐位还原), 无头时回退估计质量编码 */

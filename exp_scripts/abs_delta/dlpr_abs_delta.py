@@ -88,8 +88,9 @@ MODELS_DIR = os.path.join(RECOMPRESS_DIR, "models", "DLPR")
 DLPR_MAGIC = b"DLPR"
 DLPR_HEADER_SIZE = 17
 DLPR_EXT = ".dlpr"
-# 原图后缀回退顺序 (与 bench_abs_delta resolve_orig_path / iqa.sh 一致)
-ORIG_EXTS = (".jpg", ".jpeg", ".JPG", ".JPEG")
+# 原图后缀回退顺序 (与 bench_abs_delta resolve_orig_path / iqa.sh 一致;
+# .png 供 PNG 模式 (--png) 数据集使用)
+ORIG_EXTS = (".jpg", ".jpeg", ".JPG", ".JPEG", ".png", ".PNG")
 
 HIST_LEN = 256
 PLANES = ("y", "cb", "cr")
@@ -507,14 +508,15 @@ def main():
         print(f"[abs_delta] 未找到 {DLPR_EXT}: {args.input}", file=sys.stderr)
         return 1
 
-    # 回退统计: compress 目录里反压缩回退保留的原 JPEG (.jpg/.jpeg, 与
-    # .dlpr 混布)。这些图未经过 DLPR 解码, 不参与 |Δ| 统计 (否则会把
-    # 无损副本混入条件分布), 仅计数供解读 dlpr_total 与数据集规模的差
+    # 回退统计: compress 目录里反压缩回退保留的原 JPEG/PNG (与
+    # .dlpr 混布; .png 供 PNG 模式数据集)。这些图未经过 DLPR 解码,
+    # 不参与 |Δ| 统计 (否则会把无损副本混入条件分布), 仅计数供解读
+    # dlpr_total 与数据集规模的差
     n_fallback = 0
     if os.path.isdir(args.input):
         for root, dirs, files in os.walk(args.input):
             for name in files:
-                if name.lower().endswith((".jpg", ".jpeg")):
+                if name.lower().endswith((".jpg", ".jpeg", ".png")):
                     n_fallback += 1
 
     if torch.cuda.is_available():

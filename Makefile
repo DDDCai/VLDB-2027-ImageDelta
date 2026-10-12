@@ -193,7 +193,8 @@ PXD_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_fp.c pipe_dedup.c \
 PXD_OBJS = $(addprefix pxdedup/obj/,$(PXD_SRCS:.c=.o))
 
 RC_SRCS = pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
-          jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c \
+          jpeg_utils.c png_utils.c \
+          method_naive.c method_jxl.c method_jxl_restore.c \
           method_cheng.c method_cheng_restore.c method_mlic.c \
           method_mlic_restore.c method_dlpr.c method_dlpr_restore.c \
           method_jpegls.c method_jpegls_restore.c exp_stats.c
@@ -226,10 +227,15 @@ xdelta-objs:
 
 # JPEG XL 本地目录 (recompress 方法族链接需要)
 JXL_DIR = libjxl-0.7.2/install
+# PNG 解码 (recompress --png 与 bench 内置 IQA 原图解码用)
 RC_LDFLAGS = $(LDFLAGS) -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' \
              -ljxl -ljxl_threads -lhwy \
              -L$(CHARLS_DIR)/lib64 -Wl,-rpath,'$$ORIGIN/../$(CHARLS_DIR)/lib64' \
-             -lcharls -lpthread
+             -lcharls -lpthread $(shell pkg-config --libs libpng)
+
+# LPIPS IQA 持久子进程 (bench_restore_recompress 合并模式 alex/vgg/squeeze 用):
+# 解释器可用环境变量 IQA_PYTHON 覆盖, 编译期宏仅为默认值
+IQA_PYTHON ?= python3
 
 BENCH_PXD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
                    -Iinclude -Ipxdedup -I$(JPEG_TURBO_DIR)/include \
@@ -238,7 +244,10 @@ BENCH_PXD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
 BENCH_RC_CFLAGS  = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
                    -Iinclude -Irecompress -I$(JPEG_TURBO_DIR)/include \
                    -I$(JXL_DIR)/include -I$(CHARLS_DIR)/include \
-                   $(shell pkg-config --cflags glib-2.0)
+                   -DIQA_LPIPS_SCRIPT=\"$(PROJECT_ROOT)/recompress/iqa_lpips_helper.py\" \
+                   -DIQA_PYTHON_BIN=\"$(IQA_PYTHON)\" \
+                   $(shell pkg-config --cflags glib-2.0) \
+                   $(shell pkg-config --cflags libpng)
 
 bench_restore_pxdedup: bench/bench_restore_pxdedup.c pxdedup-objs | dirs
 	$(CC) $(BENCH_PXD_CFLAGS) -o $(BIN_DIR)/$@ \
@@ -257,9 +266,13 @@ bench_abs_delta_pxdedup: bench/bench_abs_delta_pxdedup.c iqa/iqa_psnr.c \
 	      bench/bench_abs_delta_pxdedup.c iqa/iqa_psnr.c iqa/iqa_ssim.c \
 	      $(PXD_OBJS) $(LDFLAGS)
 
+# bench_restore_recompress 额外链入 iqa/ 的 PSNR/SSIM (合并模式内置 IQA
+# 与 iqa 二进制逐位一致; 两文件自包含, 直接随链接编译)
 bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dirs
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
-	      bench/bench_restore_recompress.c $(RC_OBJS) $(RC_LDFLAGS)
+	      bench/bench_restore_recompress.c \
+	      iqa/iqa_psnr.c iqa/iqa_ssim.c \
+	      $(RC_OBJS) $(RC_LDFLAGS)
 
 # 恢复像素绝对差量统计 bench (JPEG-LS abs_delta 实验): 同 bench_restore_recompress
 # 链接子项目对象, 逐 .jls 三平面 JPEG-LS 解码, 跳过原 JPEG head 重编码

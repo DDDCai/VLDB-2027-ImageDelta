@@ -328,7 +328,10 @@ int method_dlpr_process(pipe_item_t *item)
     }
 
     int jpeg_q = 75;
-    estimate_jpeg_quality(item->raw_data, item->raw_size, &jpeg_q);
+    /* PNG 模式输入不是 JPEG, estimate_jpeg_quality 里的 libjpeg 头解析
+     * 会触发默认 error_exit 直接杀进程; PNG 无 JPEG 质量可言, 跳过估计 */
+    if (!is_png_bytes(item->raw_data, item->raw_size))
+        estimate_jpeg_quality(item->raw_data, item->raw_size, &jpeg_q);
 
     int w = item->dec_w;
     int h = item->dec_h;
@@ -427,12 +430,15 @@ int method_dlpr_process(pipe_item_t *item)
      *  output_total 记原大小; 与 naive/jxl 的"未减小则回退"口径一致)。
      * 恢复端对应: method_dlpr_restore 对 JPEG 魔数输入直接透传 */
     if (total >= item->orig_size) {
-        DPRINTF("[dlpr] %s: 反压缩 (%zu bytes >= 原图 %zu bytes), 回退保留原 JPEG\n",
-                item->filepath, total, item->orig_size);
+        DPRINTF("[dlpr] %s: 反压缩 (%zu bytes >= 原图 %zu bytes), 回退保留原%s\n",
+                item->filepath, total, item->orig_size,
+                is_png_bytes(item->raw_data, item->raw_size) ? "PNG" : "JPEG");
         g_free(dlpr_data);
         item->cmp_data = NULL;
         item->cmp_len  = 0;
-        set_output_path_ext(item, ".jpg");
+        /* 回退保留原文件: JPEG 输入保留 .jpg, PNG 模式输入保留 .png */
+        set_output_path_ext(item,
+                is_png_bytes(item->raw_data, item->raw_size) ? ".png" : ".jpg");
         return 0;
     }
 

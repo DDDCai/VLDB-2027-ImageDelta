@@ -269,6 +269,7 @@ static void mlic_restore_teardown(int force_kill)
     if (g_mlic_shm_fd >= 0) { close(g_mlic_shm_fd); g_mlic_shm_fd = -1; }
     /* 静态初始化的 mutex 无需 destroy; 若 fini 后再次 init, destroy 会导致后续 lock 为 UB */
     method_mlic_restore_set_keep_rgb(0);   /* 释放保留的还原 RGB (若开启) */
+    method_mlic_restore_set_raw_mode(0);   /* 释放保留的还原 RGB (若开启) */
     printf("[mlic_restore] Python 子进程已终止\n");
 }
 
@@ -316,6 +317,33 @@ int method_mlic_restore_get_kept_rgb(const uint8_t **rgb_full,
     return 0;
 }
 
+/* ---- 免编码 raw 模式 (restore+IQA 合并 bench 用) ----
+ * 开启后解出 RGB 不再 JPEG 编码, crop 到原始尺寸保留在模块缓冲,
+ * 经 method_mlic_restore_get_raw_rgb 取出 (与 dlpr_restore 同款 API)。 */
+static int      g_raw_mode = 0;
+static uint8_t *g_raw_rgb  = NULL;   /* orig_w * orig_h * 3 */
+static int      g_raw_w = 0, g_raw_h = 0;
+
+void method_mlic_restore_set_raw_mode(int on)
+{
+    g_raw_mode = on ? 1 : 0;
+    if (!g_raw_mode && g_raw_rgb) {
+        g_free(g_raw_rgb);
+        g_raw_rgb = NULL;
+        g_raw_w   = 0;
+        g_raw_h   = 0;
+    }
+}
+
+int method_mlic_restore_get_raw_rgb(const uint8_t **rgb, int *w, int *h)
+{
+    if (!g_raw_mode || !g_raw_rgb) return -1;
+    if (rgb) *rgb = g_raw_rgb;
+    if (w)   *w   = g_raw_w;
+    if (h)   *h   = g_raw_h;
+    return 0;
+}
+
 int method_mlic_restore_process(pipe_item_t *item)
 {
     if (!item) return -1;
@@ -338,8 +366,19 @@ int method_mlic_restore_process(pipe_item_t *item)
     uint8_t  model_q = data[4];
     uint8_t  jpeg_q  = data[8];
 
-    /* 自动检测: 如果未指定 -q, 从文件 header 读取 model_q 并加载 */
+    /* 按文件 header 加载/切换模型质量:
+     * - 未加载 (未指定 -q 的自动检测): 加载文件对应质量;
+     * - 已加载但质量不一致: 重启子进程切换 —— 不同质量的模型不可混用,
+     *   错配会把码流解成垃圾 (与 dlpr_restore 的 variant 自动切换同款) */
     if (g_mlic_pid == 0) {
+        if (mlic_restore_start_python((int)model_q) != 0) {
+            fprintf(stderr, "[mlic_restore] 自动加载模型 (q=%d) 失败\n", model_q);
+            return -1;
+        }
+    } else if (g_mlic_quality != (int)model_q) {
+        fprintf(stderr, "[mlic_restore] 警告: 文件质量 q=%d 与已加载模型 q=%d "
+                        "不一致, 自动切换\n", (int)model_q, g_mlic_quality);
+        mlic_restore_teardown(1);
         if (mlic_restore_start_python((int)model_q) != 0) {
             fprintf(stderr, "[mlic_restore] 自动加载模型 (q=%d) 失败\n", model_q);
             return -1;
@@ -438,6 +477,26 @@ int method_mlic_restore_process(pipe_item_t *item)
         g_last_rgb   = rgb_full;
         g_last_rgb_w = (int)w_full;
         g_last_rgb_h = (int)h_full;
+    }
+
+    /* 免编码 raw 模式: crop 到原始尺寸保留在模块缓冲, 跳过 JPEG 编码
+     * (restore+IQA 合并 bench 在此直接取还原像素算 IQA, 不落盘 jpg) */
+    if (g_raw_mode) {
+        uint8_t *cropped = NULL;
+        if (crop_rgb(rgb_full, (int)w_full, (int)h_full,
+                     (int)orig_w, (int)orig_h, &cropped) != 0 || !cropped) {
+            if (!g_keep_rgb) g_free(rgb_full);
+            fprintf(stderr, "[mlic_restore] raw 模式 crop 失败: %s\n", item->filepath);
+            return -1;
+        }
+        if (!g_keep_rgb) g_free(rgb_full);
+        g_free(g_raw_rgb);
+        g_raw_rgb = cropped;
+        g_raw_w   = (int)orig_w;
+        g_raw_h   = (int)orig_h;
+        item->cmp_data = NULL;   /* 无编码产物, bench 经 get_raw_rgb 取像素 */
+        item->cmp_len  = 0;
+        return 0;
     }
 
     /* Crop 到原始尺寸再 JPEG 编码 */

@@ -20,11 +20,14 @@ CFLAGS   = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
            -DDLPR_MODELS_DIR=\"$(CURDIR)/models/DLPR\" \
            -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" \
            -DDEBUG_PRINTF=$(DEBUG_PRINTF) \
-           -I. -I$(JPEG_TURBO_DIR)/include $(shell pkg-config --cflags glib-2.0)
+           -I. -I$(JPEG_TURBO_DIR)/include \
+           $(shell pkg-config --cflags glib-2.0) \
+           $(shell pkg-config --cflags libpng)
 
 LDFLAGS  = -L$(JPEG_TURBO_DIR)/lib \
            -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' \
            $(shell pkg-config --libs glib-2.0) \
+           $(shell pkg-config --libs libpng) \
            -ljpeg -lz -lm -lpthread
 
 # JPEG XL 本地目录: ../libjxl-0.7.2/install
@@ -42,7 +45,8 @@ LDFLAGS += -L$(CHARLS_DIR)/lib64 \
            -lcharls
 
 SRCS = main.c pipeline.c pipe_read.c pipe_decode.c pipe_recompress.c pipe_write.c \
-       jpeg_utils.c method_naive.c method_jxl.c method_jxl_restore.c method_cheng.c method_cheng_restore.c \
+       jpeg_utils.c png_utils.c \
+       method_naive.c method_jxl.c method_jxl_restore.c method_cheng.c method_cheng_restore.c \
        method_mlic.c method_mlic_restore.c method_dlpr.c method_dlpr_restore.c \
        method_jpegls.c method_jpegls_restore.c exp_stats.c
 OBJS = $(SRCS:%.c=obj/%.o)

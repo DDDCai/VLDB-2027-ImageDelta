@@ -11,7 +11,8 @@
 
 static void print_usage(const char *prog)
 {
-    fprintf(stderr, "用法: %s -m <method> [-q <quality>] -i <input_dir> -o <output_dir>\n", prog);
+    fprintf(stderr, "用法: %s -m <method> [-q <quality>] -i <input_dir> -o <output_dir> [--png]\n", prog);
+    fprintf(stderr, "  --png: PNG 模式, 只处理 .png 图片 (解码 RGB 后直接送模型压缩)\n");
     fprintf(stderr, "\n可用方法:\n");
     const recompress_method_t *methods = get_method_registry(NULL);
     int count;
@@ -30,6 +31,7 @@ int main(int argc, char *argv[])
     char *input_dir  = NULL;
     char *output_dir = NULL;
     int   quality    = 6;   /* cheng/mlic 质量等级 1-6 (restore 时 0=自动检测) */
+    int   png_mode   = 0;   /* --png: 只处理 .png (解码 RGB 直送模型) */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
@@ -41,6 +43,8 @@ int main(int argc, char *argv[])
             input_dir = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             output_dir = argv[++i];
+        } else if (strcmp(argv[i], "--png") == 0) {
+            png_mode = 1;
         } else {
             fprintf(stderr, "未知参数: %s\n", argv[i]);
             print_usage(argv[0]);
@@ -72,13 +76,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    printf("[recompress] 方法: %s, 质量: %d, 输入: %s, 输出: %s\n",
-           method, quality, input_dir, output_dir);
+    printf("[recompress] 方法: %s, 质量: %d, 输入: %s, 输出: %s%s\n",
+           method, quality, input_dir, output_dir, png_mode ? " (PNG 模式)" : "");
 
     rc_stats_init(input_dir, output_dir, argv[0], selected->name, quality);
 
     /* 创建并运行流水线 */
-    pipeline_t *pl = pipeline_create(input_dir, output_dir, selected, quality);
+    pipeline_t *pl = pipeline_create(input_dir, output_dir, selected, quality, png_mode);
     if (!pl) {
         fprintf(stderr, "[recompress] 流水线创建失败\n");
         return 1;

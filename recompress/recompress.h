@@ -134,7 +134,8 @@ typedef struct {
 pipe_item_t *pipe_item_create(void);
 void         pipe_item_destroy(pipe_item_t *item);
 pipeline_t  *pipeline_create(const char *input_dir, const char *output_dir,
-                             const recompress_method_t *method, int quality);
+                             const recompress_method_t *method, int quality,
+                             int png_mode);
 int          pipeline_run(pipeline_t *pl);
 void         pipeline_destroy(pipeline_t *pl);
 
@@ -165,6 +166,21 @@ void pipe_write_cleanup(void);
 int  jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_out);
 int  jpeg_decode_to_rgb(const uint8_t *data, size_t data_len,
                         uint8_t **rgb_out, int *w_out, int *h_out);
+/* 从全尺寸 (可能 padded) RGB 缓冲 crop 出左上 crop_w x crop_h 区域
+ * (新分配 *dst_out, 调用者释放; 恢复端免编码模式取原始尺寸像素用) */
+int  crop_rgb(const uint8_t *src, int src_w, int src_h,
+              int crop_w, int crop_h, uint8_t **dst_out);
+/* PNG 解码 (png_utils.c, libpng): 任意 PNG (灰度/RGB/调色板/带 alpha,
+ * 8/16-bit, 含 interlace) 解码为 8-bit RGB (w*h*3, 调用者释放) */
+int  png_decode_to_rgb(const uint8_t *data, size_t data_len,
+                       uint8_t **rgb_out, int *w_out, int *h_out);
+/* PNG 文件魔数 (137 'P' 'N' 'G' \r \n \x1a \n) */
+static inline int is_png_bytes(const uint8_t *d, size_t n)
+{
+    return n >= 8 && d[0] == 0x89 && d[1] == 0x50 && d[2] == 0x4E &&
+           d[3] == 0x47 && d[4] == 0x0D && d[5] == 0x0A &&
+           d[6] == 0x1A && d[7] == 0x0A;
+}
 int  estimate_jpeg_quality(const uint8_t *raw_data, size_t raw_size, int *q_out);
 int  jpeg_extract_head(const uint8_t *data, size_t data_len,
                        uint8_t **head_out, size_t *head_len_out);
@@ -189,6 +205,12 @@ int  jpeg_decode_rgb_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
 int  jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
                                 const dct_coeff_t *dct, int new_Q,
                                 uint8_t **out_data, size_t *out_len);
+
+/* PNG 模式 (recompress --png): 只读 .png, 解码为 RGB 像素后直接送模型压缩
+ * (DLPR/MLIC 的模型输入本就是 RGB, 与 JPEG 路径共用同一套压缩/恢复协议;
+ * 由 pipeline_create 设置, pipe_read/pipe_decode/pipe_write/方法查询) */
+void recompress_set_png_mode(int on);
+int  recompress_png_mode(void);
 
 /* 方法声明 */
 int method_naive_process(pipe_item_t *item);
@@ -230,6 +252,16 @@ int method_jpegls_restore_process(pipe_item_t *item);
 void method_mlic_restore_set_keep_rgb(int on);
 int  method_mlic_restore_get_kept_rgb(const uint8_t **rgb_full,
                                       int *w_full, int *h_full);
+
+/* ---- 恢复端 "免编码" raw 模式 (restore+IQA 合并 bench 用) ----
+ * 开启后 restore_process 解出 RGB 后不再 JPEG 编码/不产出 cmp_data,
+ * 而是 crop 到原始尺寸保留在模块缓冲, 经 get_raw_rgb 取出 (crop 后的
+ * 原始尺寸 RGB; 指针在下次 restore_process / set_raw_mode(0) / fini 前有效)。
+ * 与 keep_rgb (保留 padded 全尺寸) 互不影响。 */
+void method_dlpr_restore_set_raw_mode(int on);
+int  method_dlpr_restore_get_raw_rgb(const uint8_t **rgb, int *w, int *h);
+void method_mlic_restore_set_raw_mode(int on);
+int  method_mlic_restore_get_raw_rgb(const uint8_t **rgb, int *w, int *h);
 
 /* 工具函数 */
 int  ensure_dir_exists(const char *dir_path);

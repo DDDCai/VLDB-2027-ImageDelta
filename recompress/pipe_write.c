@@ -29,10 +29,11 @@ int pipe_write_process(pipe_item_t *item)
     ensure_dir_exists(odir);
 
     /* 上游 (recompress) 失败时 output_path 未设置, 在拼接 out_path 前
-     * 先补全为 .jpg (回退保留原始 JPEG) */
+     * 先补全扩展名 (回退保留原始文件: PNG 模式保留 .png, 否则 .jpg) */
     if ((!item->cmp_data || item->cmp_len == 0) && item->output_path[0] == '\0') {
-        set_output_path_ext(item, ".jpg");
-        DPRINTF("[pipe_write] 上游失败, 回退保留原 JPEG: %s\n", item->filepath);
+        set_output_path_ext(item, recompress_png_mode() ? ".png" : ".jpg");
+        DPRINTF("[pipe_write] 上游失败, 回退保留原%s: %s\n",
+                recompress_png_mode() ? "PNG" : "JPEG", item->filepath);
     }
 
     char out_path[MAX_PATH_LEN];

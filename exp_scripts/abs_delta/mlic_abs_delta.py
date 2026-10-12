@@ -80,8 +80,9 @@ MODELS_DIR = os.path.join(RECOMPRESS_DIR, "models")
 MLIC_MAGIC = b"MLIC"
 MLIC_HEADER_SIZE = 17
 MLIC_EXT = ".mlic"
-# 原图后缀回退顺序 (与 bench_abs_delta resolve_orig_path / iqa.sh 一致)
-ORIG_EXTS = (".jpg", ".jpeg", ".JPG", ".JPEG")
+# 原图后缀回退顺序 (与 bench_abs_delta resolve_orig_path / iqa.sh 一致;
+# .png 供 PNG 模式 (--png) 数据集使用)
+ORIG_EXTS = (".jpg", ".jpeg", ".JPG", ".JPEG", ".png", ".PNG")
 
 HIST_LEN = 256
 PLANES = ("y", "cb", "cr")

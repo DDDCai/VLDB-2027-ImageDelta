@@ -214,6 +214,30 @@ int jpeg_decode_to_rgb(const uint8_t *data, size_t data_len,
 }
 
 /* ============================================================
+ *  RGB crop: 从全尺寸 (可能 padded) 缓冲取左上 crop_w x crop_h
+ *  (恢复端免编码 raw 模式取原始尺寸像素用; 行间连续拷贝)
+ * ============================================================ */
+
+int crop_rgb(const uint8_t *src, int src_w, int src_h,
+             int crop_w, int crop_h, uint8_t **dst_out)
+{
+    if (!src || !dst_out || src_w <= 0 || src_h <= 0 ||
+        crop_w <= 0 || crop_h <= 0 || crop_w > src_w || crop_h > src_h)
+        return -1;
+
+    uint8_t *dst = g_malloc((size_t)crop_w * crop_h * 3);
+    if (!dst) return -1;
+
+    for (int y = 0; y < crop_h; y++)
+        memcpy(dst + (size_t)y * crop_w * 3,
+               src + (size_t)y * src_w * 3,
+               (size_t)crop_w * 3);
+
+    *dst_out = dst;
+    return 0;
+}
+
+/* ============================================================
  *  JPEG 头部提取 (SOI ~ SOS 标记数据结束, 含 SOS 标记本身)
  *  (从 pxdedup/jpeg_utils.c 引入: decode 拆分后 pixel 阶段
  *   需用头部重建 cinfo 做像素重建)

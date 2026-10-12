@@ -89,6 +89,21 @@ void pipe_item_destroy(pipe_item_t *item)
 }
 
 /* ============================================================
+ *  PNG 模式全局开关 (recompress --png)
+ * ============================================================ */
+static int g_png_mode = 0;
+
+void recompress_set_png_mode(int on)
+{
+    g_png_mode = on ? 1 : 0;
+}
+
+int recompress_png_mode(void)
+{
+    return g_png_mode;
+}
+
+/* ============================================================
  *  3级流水线框架
  * ============================================================ */
 
@@ -182,7 +197,8 @@ static void *stage_thread_func(void *arg)
 }
 
 pipeline_t *pipeline_create(const char *input_dir, const char *output_dir,
-                            const recompress_method_t *method, int quality)
+                            const recompress_method_t *method, int quality,
+                            int png_mode)
 {
     pipeline_t *pl = calloc(1, sizeof(pipeline_t));
     if (!pl) return NULL;
@@ -191,6 +207,10 @@ pipeline_t *pipeline_create(const char *input_dir, const char *output_dir,
     pl->output_dir = output_dir;
     pl->method     = method;
     pl->quality    = quality;
+
+    /* PNG 模式 (recompress --png): pipe_read/pipe_decode/pipe_write 经
+     * recompress_png_mode() 查询, 只读 .png 并解码为 RGB 直送模型 */
+    recompress_set_png_mode(png_mode);
 
     /* 注册 5 个管道阶段: read → dct_decode → pixel_decode → recompress → write
      * (decode 拆分与主项目 src/pipeline.c 阶段粒度一致, 熵解码与像素

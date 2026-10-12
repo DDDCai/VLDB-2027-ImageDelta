@@ -54,6 +54,30 @@ int pipe_decode_dct_process(pipe_item_t *item)
         return 0;
     }
 
+    /* ---- PNG 模式 (--png): PNG 直接解码为 8-bit RGB, 不经 JPEG/DCT ----
+     * 模型压缩输入本就是 RGB (dec_data), 压缩/恢复协议不变;
+     * jpeg_head 不存在 (PNG 无 JPEG 头), 恢复端免编码/IQA 用不到 */
+    if (recompress_png_mode()) {
+        item->dec_dct  = NULL;
+        item->dec_data = NULL;
+        item->dec_w    = 0;
+        item->dec_h    = 0;
+        item->jpeg_head     = NULL;
+        item->jpeg_head_len = 0;
+
+        if (is_png_bytes(item->raw_data, item->raw_size) &&
+            png_decode_to_rgb(item->raw_data, item->raw_size,
+                              &item->dec_data, &item->dec_w, &item->dec_h) == 0 &&
+            item->dec_data) {
+            DPRINTF("[pipe_decode] 已解码 (PNG->RGB): %s (%dx%d)\n",
+                    item->filepath, item->dec_w, item->dec_h);
+        } else {
+            DPRINTF("[pipe_decode] PNG 解码失败或非 PNG 数据, 跳过: %s\n",
+                    item->filepath);
+        }
+        return 0;
+    }
+
     /* 非 JPEG 数据跳过解码 (例如 restore 的输入是 .jxl) */
     if (item->raw_size < 2 || item->raw_data[0] != 0xFF || item->raw_data[1] != 0xD8) {
         DPRINTF("[pipe_decode] 非 JPEG 数据, 跳过: %s\n", item->filepath);

@@ -24,6 +24,9 @@ static int is_supported_file(const char *name)
 {
     const char *ext = strrchr(name, '.');
     if (!ext) return 0;
+    /* PNG 模式 (--png): 只处理 .png 图片 (解码 RGB 后直送模型压缩) */
+    if (recompress_png_mode())
+        return strcasecmp(ext, ".png") == 0;
     return (strcasecmp(ext, ".jpg")   == 0 ||
             strcasecmp(ext, ".jpeg")  == 0 ||
             strcasecmp(ext, ".jxl")   == 0 ||
