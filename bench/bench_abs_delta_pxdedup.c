@@ -36,11 +36,24 @@
  *               去重, 含回退为原图的 jpg 源), 未知为 -1)
  *   -g csv:     直方图 "abs_diff,count_y,count_all" (0..255 全行, 供画
  *               分布图; 两口径聚合全部成功比较图)
+ *   -r summary: 恢复时延箱线图统计 (文件格式与 bench_restore_pxdedup
+ *               一致: 含 base / 不含 base 两段 + chain_depth_* +
+ *               total_*), 时延口径 = 钩子入口时刻 - 单图恢复起始时刻,
+ *               即 "得到重编码前内存还原像素" 为止 —— 不含原图解码 /
+ *               |Δ| 统计 / iqa, 无重编码与落盘 (旧流程先重编码落盘再
+ *               统计时延, 时延含 JPEG 编码与写盘; 新口径到此为止)
+ *   -Q iqa:     逐方法 iqa 输出 (文件格式与 iqa.sh 汇总一致: 头部说明 +
+ *               均值/质量分段 + 两节箱线图数据), 在重编码前还原像素
+ *               Y 平面与原图解码 Y 平面上直接计算 (iqa 工具同款实现:
+ *               JPEG 灰度解码输出即 Y 平面样本), 免去重编码/落盘/再
+ *               解码 —— 重压缩的二次像素损失不再进入 iqa 口径
  *
  * 用法:
  *   bin/bench_abs_delta_pxdedup -d <cmp数据集根目录|单个.cmp> \
  *       -i <原图数据集目录> [-s <summary>] [-c <逐图csv>] \
- *       [-g <直方图csv>] [-w <预热遍数>]
+ *       [-g <直方图csv>] [-w <预热遍数>] \
+ *       [-r <时延summary>] [-b <base图数>] \
+ *       [-q <iqa方法>[,<iqa方法>]] [-Q <iqa输出路径模板>] [-t <总图片数>]
  *
  *   数据集根目录: 压缩端 pxdedup -c 的输出目录 (fp_index_*.dat, .cmp 与
  *   回退保留的原图 jpg 均在其下; 源文件按相对该根的路径解析, 与
@@ -48,6 +61,13 @@
  *
  *   -w 预热: 把 cmp 目录与原图目录全部文件读入 page cache (统计吞吐
  *            口径含原图解码, 两边都预热才剔得净冷盘噪声; 默认 0 不预热)
+ *   -r/-b:   -r 输出恢复时延统计 (路径); -b 仅作 base 的未压缩图张数
+ *            (压缩报告 "保留原 JPEG 数", 恢复时延恒 0, 计入含 base 口径)
+ *   -q/-Q/-t: -q iqa 方法 (仅 psnr|ssim; alex/vgg/squeeze 需落盘恢复图
+ *            + torch, 与像素级直评流程不兼容); -Q 输出路径模板 (%s =
+ *            方法名代入, 如 ".../iqa_results/%s/q5.txt"); -t 数据集总
+ *            图片数 (iqa 含 base 口径: base = 总图片数 - 恢复图片数,
+ *            按无损计入, 同 iqa.sh -b 语义)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,9 +79,18 @@
 #include "restore.h"
 #include "../include/omp_threads.h"
 #include "bench_common.h"
+#include <math.h>
+
+/* iqa 工具的像素级 PSNR/SSIM (iqa/iqa_psnr.c, iqa/iqa_ssim.c, 链入本
+ * bench, 见 Makefile): 与 bin/iqa 同一实现。iqa 对恢复 jpg/原图 jpg 做
+ * 灰度 (JCS_GRAYSCALE) 解码后逐像素计算 —— JPEG 灰度解码输出即 Y 平面
+ * 样本, 故直接传入还原像素 / 原图解码像素的 Y 平面, 口径一致 */
+extern double iqa_psnr(const uint8_t *a, const uint8_t *b, int w, int h);
+extern double iqa_ssim(const uint8_t *a, const uint8_t *b, int w, int h);
 
 /* ---- 全局配置 (main 解析) ---- */
 static char g_orig_dir[BENCH_PATH_MAX];   /* -i 原图数据集根目录 */
+static char g_cmp_dir[BENCH_PATH_MAX];    /* cmp 数据集根目录 (iqa 输出说明用) */
 
 /* ---- 计数 ---- */
 static size_t g_cmp_total    = 0;  /* 收集到的 cmp 数 */
@@ -96,6 +125,36 @@ static const char *g_cur_rel = NULL;
 
 /* 逐图明细 CSV (main 打开, 钩子内逐图追加) */
 static FILE *g_csvf = NULL;
+
+/* ============================================================
+ *  恢复时延 (-r) 与内联 iqa (-q/-Q/-b/-t)
+ *
+ *  时延: 钩子入口时刻 - 单图恢复起始时刻 (g_img_t0) = "得到重编码前
+ *        内存还原像素" 为止 (cmp 读取 + 指纹查询 + kept 整帧解码 +
+ *        non-kept 源区域解码回填); 采样是钩子第一件事, 钩子自身开销
+ *        (原图解码 / |Δ| 统计 / iqa) 不计入。
+ *  base: 仅作 base 的未压缩图 (压缩端保留原 JPEG) 无恢复动作, 按 0ms
+ *        样本计入含 base 口径 (与 bench_restore_pxdedup 一致)。
+ * ============================================================ */
+static double g_img_t0 = 0.0;              /* main 每图恢复前设置 (采样基准) */
+static int    g_lat_on = 0;                /* -r 给出时启用时延采样 */
+static double *g_lat   = NULL;             /* 时延样本 (ms), 每成功恢复图一个 */
+static size_t g_lat_ns = 0;
+static long   g_base_imgs    = 0;          /* -b 仅作 base 的未压缩图张数 */
+static const char *g_lat_sum_path = NULL;  /* -r 时延 summary 路径 */
+
+/* 链深度直方图 (时延 summary 的 chain_depth_* 段, 与 bench_restore_pxdedup
+ * 同款: [0]=未知 (cmp 解析失败), [d+1]=引用 d 个文件) */
+#define PXD_REF_MAX_SLOTS 513
+static size_t g_depth_hist[PXD_REF_MAX_SLOTS];
+
+/* ---- 内联 iqa ---- */
+#define IQA_NMETHODS 2                            /* [0]=psnr [1]=ssim */
+static int    g_iqa_on[IQA_NMETHODS]      = {0, 0};
+static double *g_iqa_scores[IQA_NMETHODS] = {NULL, NULL};  /* 每图分值 */
+static size_t g_iqa_ns[IQA_NMETHODS]      = {0, 0};
+static long   g_total_imgs = 0;              /* -t 数据集总图片数 */
+static char   g_iqa_tpl[BENCH_PATH_MAX * 2] = "";  /* -Q 输出路径模板 */
 
 /* ============================================================
  *  原图路径解析
@@ -206,6 +265,15 @@ static void abs_delta_hook(const char *rel_path, const image_t *img)
         return;
     }
 
+    /* 时延采样 (钩子第一件事): 此刻 = 得到重编码前内存还原像素的时刻,
+     * 减去 main 在 restore_run_single 前记录的起始时刻即为单图恢复时延;
+     * 之后的原图解码 / |Δ| 统计 / iqa 均不计入 */
+    if (g_lat_on) {
+        if (g_lat_ns < g_cmp_total)
+            g_lat[g_lat_ns] = bench_now_ms() - g_img_t0;
+        g_lat_ns++;
+    }
+
     char orig_path[BENCH_PATH_MAX * 2];
     if (resolve_orig_path(rel, orig_path, sizeof(orig_path)) != 0) {
         g_compare_fail++;
@@ -302,6 +370,19 @@ static void abs_delta_hook(const char *rel_path, const image_t *img)
     g_zero_y   += zero_y;
     g_zero_all += zero_all;
     g_compare_ok++;
+
+    /* ---- 内联 iqa (-q): 重编码前还原像素 Y 平面 vs 原图解码 Y 平面 ----
+     * iqa 工具对恢复 jpg / 原图 jpg 做灰度解码后逐像素计算, 灰度解码
+     * 输出即 Y 平面样本; 此处在还原像素上直接计算 (实现与工具同码),
+     * 免去重编码/落盘/再解码 —— 重压缩的二次像素损失不进入 iqa 口径。
+     * 原图缺失/解码失败/维度不匹配已在前方返回, 不产生 iqa 样本 */
+    for (int m = 0; m < IQA_NMETHODS; m++) {
+        if (!g_iqa_on[m] || g_iqa_ns[m] >= g_cmp_total) continue;
+        g_iqa_scores[m][g_iqa_ns[m]] =
+            (m == 0) ? iqa_psnr(orig->data, img->data, orig->width, orig->height)
+                     : iqa_ssim(orig->data, img->data, orig->width, orig->height);
+        g_iqa_ns[m]++;
+    }
 
     image_destroy(orig);
 }
@@ -407,13 +488,320 @@ static void print_pix_line(const char *tag, const abs_pix_stats_t *s)
            s->median, s->q3, s->p99, s->vmax, s->zero_ratio);
 }
 
+/* ============================================================
+ *  恢复时延 summary (-r): 文件格式与 bench_restore_pxdedup 一致
+ *  (含 base / 不含 base 两段 + chain_depth_* + total_*); 差异仅在
+ *  时延口径: 止于得到重编码前内存还原像素 (无重编码与落盘)。
+ * ============================================================ */
+static void depth_hist_add(int depth)
+{
+    if (depth < 0) { g_depth_hist[0]++; return; }
+    size_t slot = (size_t)depth + 1;
+    if (slot >= PXD_REF_MAX_SLOTS) slot = PXD_REF_MAX_SLOTS - 1;
+    g_depth_hist[slot]++;
+}
+
+static void depth_hist_save(FILE *f)
+{
+    fprintf(f, "chain_depth_unknown=%zu\n", g_depth_hist[0]);
+    for (int d = 0; d < PXD_REF_MAX_SLOTS - 1; d++)
+        if (g_depth_hist[d + 1])
+            fprintf(f, "chain_depth_%d=%zu\n", d, g_depth_hist[d + 1]);
+}
+
+static int save_latency_summary(const char *path, double wall_s, int fail)
+{
+    const size_t base_samples =
+        (g_base_imgs > 0) ? (size_t)g_base_imgs : 0;
+    if (g_lat_ns == 0) {
+        fprintf(stderr, "[bench] 时延统计失败 (无成功恢复样本)\n");
+        return -1;
+    }
+
+    /* base 0ms 样本 (分配时已预留容量): 先回填, 再算两口径 */
+    for (size_t i = 0; i < base_samples; i++)
+        g_lat[g_lat_ns + i] = 0.0;
+
+    bench_box_t box_with, box_without;
+    if (bench_box_compute(g_lat, g_lat_ns + base_samples, &box_with) != 0 ||
+        bench_box_compute(g_lat, g_lat_ns, &box_without) != 0) {
+        fprintf(stderr, "[bench] 时延统计失败\n");
+        return -1;
+    }
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[bench] 时延 summary 打开失败: %s\n", path);
+        bench_box_free(&box_with);
+        bench_box_free(&box_without);
+        return -1;
+    }
+    fprintf(f, "# bench_abs_delta_pxdedup 恢复时延箱线图统计 (单位: ms, 全部按所有样本计算)\n");
+    fprintf(f, "# [含 base] 时延分位含仅作 base 的未压缩图 (保留原 JPEG, 计 0ms); 时延口径:\n");
+    fprintf(f, "#           止于得到重编码前内存还原像素 (无重编码与落盘, 不含原图解码 /\n");
+    fprintf(f, "#           |Δ| 统计 / iqa); chain_depth/total_*/throughput 为实测汇总\n");
+    fprintf(f, "#           (仅被压缩 cmp; wall_s/总耗时含统计与 iqa 开销)\n");
+    bench_box_save_block(f, &box_with, "", fail, wall_s);
+    depth_hist_save(f);
+    fprintf(f, "total_time_s=%.2f\n", wall_s);
+    fprintf(f, "total_images=%zu\n", g_lat_ns);
+    fprintf(f, "throughput_imgs_per_s=%.3f\n",
+            wall_s > 0.0 ? (double)g_lat_ns / wall_s : 0.0);
+    fprintf(f, "# [不含 base] 仅被压缩 cmp 的单图恢复时延 "
+               "(旧版口径, 键名加 nonbase_ 前缀)\n");
+    bench_box_save_block(f, &box_without, "nonbase_", fail, wall_s);
+    fclose(f);
+
+    bench_box_print_tag("含 base", &box_with, base_samples, fail, wall_s);
+    bench_box_print_tag("不含 base", &box_without, 0, fail, wall_s);
+    bench_box_free(&box_with);
+    bench_box_free(&box_without);
+    return 0;
+}
+
+/* ============================================================
+ *  内联 iqa 输出 (-q): 文件格式与 iqa.sh 汇总一致
+ *  阈值/分段/完美值与 iqa 工具及 iqa.sh 完全一致:
+ *    psnr: 失真 < 20 dB; 较差 < 30, 中等 [30,40), 达标 >= 40; 完美 100 (封顶)
+ *    ssim: 失真 < 0.8;   较差 < 0.9, 中等 [0.9,0.95), 达标 >= 0.95; 完美 1
+ *  两节箱线图: 口径一仅被压缩 (非base) 图; 口径二并入 base 图无损常量
+ *  (base = 总图片数 - 恢复图片数, 同 iqa.sh -b 反推; 未给 -t 按 0 张计)
+ * ============================================================ */
+typedef struct {
+    const char *name;
+    double      distort_thr;       /* 失真阈值 (低于即失真, 不入箱线图) */
+    const char *distort_disp;      /* 阈值显示文本 (与 iqa.sh 输出一致) */
+    double      mid_thr, good_thr; /* 质量分段界 */
+    double      perfect;           /* 完全一致分值 (= 含 base 口径无损常量) */
+    const char *perfect_disp;      /* 完美值显示 (注: 行用) */
+    const char *unit;
+} iqa_meta_t;
+static const iqa_meta_t IQA_META[IQA_NMETHODS] = {
+    { "psnr", 20.0, "20 dB", 30.0, 40.0, 100.0, "100 dB", " dB" },
+    { "ssim",  0.8, "0.8",   0.9,  0.95,  1.0, "1",      ""    },
+};
+
+/* 线性插值分位数 (升序数组; 与 numpy type-7 / iqa.sh awk 一致) */
+static double iqa_arr_pct(const double *v, size_t n, double q)
+{
+    if (n == 0) return 0.0;
+    if (n == 1) return v[0];
+    double pos = (double)(n - 1) * q;
+    size_t i = (size_t)pos;
+    if (i + 1 >= n) return v[n - 1];
+    double frac = pos - (double)i;
+    return v[i] + frac * (v[i + 1] - v[i]);
+}
+
+/* 非失真统计一段 (v 升序; nb>0 时并入 nb 个无损常量 bv 后统计) */
+static void iqa_stats_block(FILE *f, const double *v, size_t n,
+                            long nb, double bv, const char *unit,
+                            const char *label)
+{
+    size_t nt = n + (nb > 0 ? (size_t)nb : 0);
+    fprintf(f, "%s\n", label);
+    if (nt == 0) {
+        fprintf(f, "  无非失真样本, 无法计算箱线图统计\n");
+        return;
+    }
+    double *m = NULL;
+    if (nb > 0) {
+        m = malloc(nt * sizeof(double));
+        if (!m) {
+            fprintf(f, "    (内存分配失败, 略)\n");
+            return;
+        }
+        memcpy(m, v, n * sizeof(double));
+        for (long i = 0; i < nb; i++) m[n + (size_t)i] = bv;
+        qsort(m, nt, sizeof(double), bench_dbl_cmp);
+        v = m;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < nt; i++) sum += v[i];
+    fprintf(f, "    最大值    : %.4f%s\n", v[nt - 1], unit);
+    fprintf(f, "    最小值    : %.4f%s\n", v[0], unit);
+    fprintf(f, "    1%%分位    : %.4f%s\n", iqa_arr_pct(v, nt, 0.01), unit);
+    fprintf(f, "    10%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.10), unit);
+    fprintf(f, "    25%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.25), unit);
+    fprintf(f, "    中位值    : %.4f%s\n", iqa_arr_pct(v, nt, 0.50), unit);
+    fprintf(f, "    75%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.75), unit);
+    fprintf(f, "    90%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.90), unit);
+    fprintf(f, "    99%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.99), unit);
+    fprintf(f, "    平均值    : %.4f%s\n", sum / (double)nt, unit);
+    free(m);
+}
+
+static int save_iqa_file(const char *path, int mi, double wall_s)
+{
+    const iqa_meta_t *md = &IQA_META[mi];
+    const size_t ns = g_iqa_ns[mi];
+    if (ns == 0) {
+        fprintf(stderr, "[bench] iqa (%s): 无成功比较样本, 不输出 %s\n",
+                md->name, path);
+        return -1;
+    }
+
+    /* base 图数 (含 base 口径): 总图片数 - 恢复图片数 (同 iqa.sh -b 反推) */
+    long base_n = 0;
+    if (g_total_imgs > 0) {
+        long b = g_total_imgs - (long)g_restore_ok;
+        base_n = b > 0 ? b : 0;
+    }
+
+    /* 升序副本 (psnr > 100 dB 封顶为 100, 与 iqa.sh 一致); 失真样本恒为
+     * 前缀段 (封顶只影响 >100 的值, 不落入失真区间), 失真值明细直接取之 */
+    double *sorted = malloc(ns * sizeof(double));
+    if (!sorted) {
+        fprintf(stderr, "[bench] iqa (%s): 内存分配失败\n", md->name);
+        return -1;
+    }
+    for (size_t i = 0; i < ns; i++) {
+        double s = g_iqa_scores[mi][i];
+        sorted[i] = (mi == 0 && s > 100.0) ? 100.0 : s;
+    }
+    qsort(sorted, ns, sizeof(double), bench_dbl_cmp);
+    size_t k = 0;                       /* 失真样本数 (sorted 前缀段) */
+    while (k < ns && sorted[k] < md->distort_thr) k++;
+    const size_t nd = ns - k;           /* 非失真样本数 (口径一) */
+
+    /* 汇总计数 (原值口径, 与 iqa 工具一致): 均值/质量分段/完全一致 */
+    double sum_all = 0.0, sum_np = 0.0;
+    size_t np_cnt = 0, bad = 0, mid_cnt = 0, good_cnt = 0, perfect_cnt = 0;
+    for (size_t i = 0; i < ns; i++) {
+        double s = g_iqa_scores[mi][i];
+        sum_all += s;
+        if (s < md->mid_thr)            bad++;
+        else if (s < md->good_thr)      mid_cnt++;
+        else                            good_cnt++;
+        if (s >= md->perfect - 1e-9 && s <= md->perfect + 1e-9) perfect_cnt++;
+        else { sum_np += s; np_cnt++; }
+    }
+
+    /* 输出父目录不存在则创建 (调用方通常已建, 此处兜底) */
+    {
+        char dir[BENCH_PATH_MAX * 2];
+        snprintf(dir, sizeof(dir), "%s", path);
+        char *slash = strrchr(dir, '/');
+        if (slash && slash != dir) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[bench] iqa (%s) 输出打开失败: %s\n", md->name, path);
+        free(sorted);
+        return -1;
+    }
+
+    fprintf(f, "\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  IQA 评估 (重编码前还原像素直评, 不落盘恢复图)\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  方法:        %s\n", md->name);
+    fprintf(f, "  input 目录:  %s (cmp 数据集; 恢复像素直接评估)\n", g_cmp_dir);
+    fprintf(f, "  original 目录: %s\n", g_orig_dir);
+    fprintf(f, "  文件数量:    %zu\n", g_restore_ok);
+    if (g_total_imgs > 0) {
+        fprintf(f, "  base 图数:   %ld (仅作 base 的未压缩图, 按无损计入含 base 口径;\n",
+                base_n);
+        fprintf(f, "               来源: -t %ld (总图片数) - %zu (恢复图片数) = %ld)\n",
+                g_total_imgs, g_restore_ok, base_n);
+    } else {
+        fprintf(f, "  base 图数:   未指定总图片数 (-t), 按 base 0 张计 (两节箱线图数据相同)\n");
+    }
+    fprintf(f, "============================================================\n");
+    fprintf(f, "\n\n");
+    fprintf(f, "  均值 (全部 %zu 文件): %.4f%s\n", ns, sum_all / (double)ns, md->unit);
+    if (np_cnt > 0)
+        fprintf(f, "  均值 (排除 %zu 张完全一致, %zu 文件): %.4f%s\n",
+                perfect_cnt, np_cnt, sum_np / (double)np_cnt, md->unit);
+    else
+        fprintf(f, "  排除完全一致后无差异样本\n");
+    fprintf(f, "  质量分段:\n");
+    fprintf(f, "    较差 (%s < %.2f)          : %zu 张\n", md->name, md->mid_thr, bad);
+    fprintf(f, "    中等 (%.2f ≤ %s < %.2f) : %zu 张\n",
+            md->mid_thr, md->name, md->good_thr, mid_cnt);
+    fprintf(f, "    达标 (%s ≥ %.2f)         : %zu 张\n", md->name, md->good_thr, good_cnt);
+    fprintf(f, "  完全一致 (等于 %.2f): %zu 张\n", md->perfect, perfect_cnt);
+
+    /* ---- 口径一: 仅被压缩 (非base) 图 ---- */
+    fprintf(f, "\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  箱线图数据 (失真区域按固定阈值划分, 非离群点算法)\n");
+    fprintf(f, "============================================================\n");
+    if (mi == 0)
+        fprintf(f, "  注: psnr > 100 dB 的样本按 100 dB 计入统计\n");
+    fprintf(f, "  失真值 (%s < %s) : %zu 张\n", md->name, md->distort_disp, k);
+    if (k > 0) {
+        fprintf(f, "  失真值明细 (共 %zu 张, 升序, 供作图标记):\n", k);
+        for (size_t i = 0; i < k; i++)
+            fprintf(f, "    %.4f\n", sorted[i]);
+    } else {
+        fprintf(f, "  失真值明细: 无\n");
+    }
+    if (nd > 0) {
+        fprintf(f, "  非失真样本: %zu 张\n", nd);
+        iqa_stats_block(f, sorted + k, nd, 0, 0.0, md->unit, "  非失真统计:");
+    } else {
+        fprintf(f, "  无非失真样本, 无法计算箱线图统计\n");
+    }
+
+    /* ---- 口径二: 另计 base 图 (base 完全无损, 按无损常量计入) ---- */
+    fprintf(f, "\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  箱线图数据 (含 base 口径: base 图按无损计入)\n");
+    fprintf(f, "============================================================\n");
+    if (base_n > 0) {
+        if (mi == 0)
+            fprintf(f, "  注: psnr > 100 dB 的样本按 100 dB 计入统计 (base 图无损, 不受影响)\n");
+        fprintf(f, "  注: base 图 %ld 张按无损计入: %s = %s\n",
+                base_n, md->name, md->perfect_disp);
+    } else {
+        fprintf(f, "  注: base 图 0 张, 本节统计与上一节相同\n");
+    }
+    if (g_total_imgs > 0)
+        fprintf(f, "  base 图数来源: -t %ld (总图片数) - %zu (恢复图片数) = %ld\n",
+                g_total_imgs, g_restore_ok, base_n);
+    else
+        fprintf(f, "  base 图数来源: 未指定总图片数 (-t), 按 base 0 张计\n");
+    fprintf(f, "  失真值 (%s < %s) : %zu 张 (与上一节相同, base 无损不计失真)\n",
+            md->name, md->distort_disp, k);
+    if (nd + (size_t)base_n > 0) {
+        fprintf(f, "  非失真样本: %zu 张 (非base %zu 张 + base %ld 张)\n",
+                nd + (size_t)base_n, nd, base_n);
+        iqa_stats_block(f, sorted + k, nd, base_n, md->perfect, md->unit,
+                        "  含 base 统计:");
+    } else {
+        fprintf(f, "  无非失真样本, 无法计算箱线图统计\n");
+    }
+
+    /* ---- 总运行时间 (iqa.sh 尾段格式) ---- */
+    fprintf(f, "\n");
+    if (wall_s < 60.0)
+        fprintf(f, "  总运行时间  : %.2f 秒\n", wall_s);
+    else
+        fprintf(f, "  总运行时间  : %d 分 %.1f 秒\n",
+                (int)(wall_s / 60.0), fmod(wall_s, 60.0));
+    fprintf(f, "\n");
+
+    free(sorted);
+    fclose(f);
+    return 0;
+}
+
 static void usage(void)
 {
     printf("用法: bin/bench_abs_delta_pxdedup -d <cmp数据集根目录|单个.cmp> "
            "-i <原图数据集目录>\n"
            "          [-s <summary>] [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]\n"
+           "          [-r <时延summary>] [-b <base图数>]\n"
+           "          [-q <iqa方法>[,...]] [-Q <iqa输出路径模板>] [-t <总图片数>]\n"
            "  逐 cmp 冷恢复 (指纹索引常驻, 跳过重编码与落盘), 在重编码前内存\n"
-           "  还原像素上统计与原图的 |Δ| 分布 (像素级直方图 + 按图箱线图)\n");
+           "  还原像素上统计与原图的 |Δ| 分布 (像素级直方图 + 按图箱线图);\n"
+           "  -r 另输出恢复时延统计 (止于得到还原像素), -q 在还原像素 Y 平面\n"
+           "  与原图解码 Y 平面上直接计算 iqa (仅 psnr|ssim, 不落盘恢复图)\n");
     exit(0);
 }
 
@@ -423,6 +811,7 @@ int main(int argc, char *argv[])
 
     const char *input = NULL, *orig = NULL;
     const char *sum = NULL, *csv = NULL, *hist = NULL;
+    const char *iqa_raw = NULL, *iqa_tpl = NULL;
     int warm = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -432,9 +821,45 @@ int main(int argc, char *argv[])
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) csv = argv[++i];
         else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) hist = argv[++i];
         else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) warm = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) g_lat_sum_path = argv[++i];
+        else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) g_base_imgs = atol(argv[++i]);
+        else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) g_total_imgs = atol(argv[++i]);
+        else if (strcmp(argv[i], "-q") == 0 && i + 1 < argc) iqa_raw = argv[++i];
+        else if (strcmp(argv[i], "-Q") == 0 && i + 1 < argc) iqa_tpl = argv[++i];
         else usage();
     }
-    if (!input || !orig || warm < 0) usage();
+    if (!input || !orig || warm < 0 || g_base_imgs < 0 || g_total_imgs < 0) usage();
+
+    /* 解析 -q iqa 方法 (仅 psnr|ssim) */
+    if (iqa_raw) {
+        char buf[BENCH_PATH_MAX];
+        snprintf(buf, sizeof(buf), "%s", iqa_raw);
+        for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+            int known = 0;
+            for (int m = 0; m < IQA_NMETHODS; m++) {
+                if (strcasecmp(tok, IQA_META[m].name) == 0) {
+                    g_iqa_on[m] = 1;
+                    known = 1;
+                    break;
+                }
+            }
+            if (!known) {
+                fprintf(stderr, "[bench] 不支持的 iqa 方法 '%s' (仅 psnr|ssim: "
+                                "alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级"
+                                "直评流程不兼容)\n", tok);
+                return 1;
+            }
+        }
+    }
+    if (g_iqa_on[0] || g_iqa_on[1]) {
+        if (!iqa_tpl || !strstr(iqa_tpl, "%s")) {
+            fprintf(stderr, "[bench] 指定 -q 时必须给 -Q <输出路径模板> "
+                            "(含 %%s, 以方法名代入)\n");
+            return 1;
+        }
+        snprintf(g_iqa_tpl, sizeof(g_iqa_tpl), "%s", iqa_tpl);
+    }
+    g_lat_on = (g_lat_sum_path != NULL);
 
     struct stat st;
     if (stat(input, &st) != 0) {
@@ -471,6 +896,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[bench] 未找到 .cmp: %s\n", input);
         return 1;
     }
+    snprintf(g_cmp_dir, sizeof(g_cmp_dir), "%s", input_root);
 
     /* ---- 指纹索引: 整个 bench 生命周期常驻 (恢复与引用数统计共用) ---- */
     fp_index_init();
@@ -480,14 +906,26 @@ int main(int argc, char *argv[])
                 input_root);
 
     /* ---- 链深度 (引用文件数) 回溯: 静态读 cmp + 索引, 与统计无关 ---- */
-    for (size_t i = 0; i < bench_nents; i++)
+    for (size_t i = 0; i < bench_nents; i++) {
         bench_ents[i].depth = restore_count_refs(bench_ents[i].rel, input_root);
+        depth_hist_add(bench_ents[i].depth);
+    }
 
     printf("[bench] 方法: PXDedup (像素块指纹去重), 块指纹量化系数 "
            "PXDEDUP_QUANT_DIV=%d\n", PXDEDUP_QUANT_DIV);
     printf("[bench] cmp 数据集: %s (%zu 个), 原图数据集: %s\n",
            input, g_cmp_total, g_orig_dir);
     printf("[bench] 口径: 重编码前内存还原像素 (跳过重编码与落盘) vs 原图 |Δ|\n");
+    if (g_lat_on)
+        printf("[bench] 恢复时延: 止于得到重编码前内存还原像素 (无重编码与落盘, "
+               "不含原图解码/统计/iqa), base %ld 张按 0ms 计入含 base 口径\n",
+               g_base_imgs);
+    if (g_iqa_on[0] || g_iqa_on[1])
+        printf("[bench] 内联 iqa (%s%s%s): 重编码前还原像素 Y 平面 vs 原图解码 "
+               "Y 平面, 不落盘恢复图\n",
+               g_iqa_on[0] ? "psnr" : "",
+               (g_iqa_on[0] && g_iqa_on[1]) ? "+" : "",
+               g_iqa_on[1] ? "ssim" : "");
 
     {
         size_t unk = 0;
@@ -516,6 +954,26 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    /* ---- 时延样本缓冲 (含 base 0ms 样本预留) 与 iqa 每图分值缓冲 ---- */
+    if (g_lat_on) {
+        size_t cap = g_cmp_total +
+                     ((g_base_imgs > 0) ? (size_t)g_base_imgs : 0);
+        g_lat = malloc(cap * sizeof(double));
+        if (!g_lat) {
+            fprintf(stderr, "[bench] 时延样本缓冲分配失败\n");
+            return 1;
+        }
+    }
+    for (int m = 0; m < IQA_NMETHODS; m++) {
+        if (!g_iqa_on[m]) continue;
+        g_iqa_scores[m] = malloc(g_cmp_total * sizeof(double));
+        if (!g_iqa_scores[m]) {
+            fprintf(stderr, "[bench] iqa (%s) 分值缓冲分配失败\n",
+                    IQA_META[m].name);
+            return 1;
+        }
+    }
+
     FILE *csvf = NULL;
     if (csv) {
         csvf = fopen(csv, "w");
@@ -536,6 +994,8 @@ int main(int argc, char *argv[])
     for (size_t i = 0; i < bench_nents; i++) {
         g_cur_depth = bench_ents[i].depth;
         g_cur_rel   = bench_ents[i].rel;
+        /* 时延采样基准: 钩子入口时刻 - 本时刻 = "得到像素"为止的时延 */
+        g_img_t0    = bench_now_ms();
         /* 单图入口: output_dir 仅在编码落盘时使用, 本 bench 已关闭 */
         int ret = restore_run_single(bench_ents[i].rel, input_root, ".");
         if (ret != 0) {
@@ -575,9 +1035,31 @@ int main(int argc, char *argv[])
            g_restore_ok, g_restore_fail, g_compare_ok, g_compare_fail,
            g_no_pixels, wall_s);
 
+    /* ---- 恢复时延 summary (-r): 样本 = 钩子入口采样 (得到像素为止) ---- */
+    int rc = 0;
+    if (g_lat_on) {
+        if (save_latency_summary(g_lat_sum_path, wall_s,
+                                 (int)g_restore_fail) == 0)
+            printf("[bench] 恢复时延统计 (得到像素为止, 含/不含 base 两段): %s\n",
+                   g_lat_sum_path);
+        else
+            rc = 1;
+    }
+
+    /* ---- 内联 iqa 输出 (-q): 逐方法一份, 路径模板 %s = 方法名 ---- */
+    for (int m = 0; m < IQA_NMETHODS; m++) {
+        if (!g_iqa_on[m]) continue;
+        char path[BENCH_PATH_MAX * 2];
+        snprintf(path, sizeof(path), g_iqa_tpl, IQA_META[m].name);
+        if (save_iqa_file(path, m, wall_s) == 0)
+            printf("[bench] iqa (%s): %zu 图, 输出 %s\n",
+                   IQA_META[m].name, g_iqa_ns[m], path);
+        else
+            rc = 1;
+    }
+
     /* ---- 汇总输出 ---- */
     abs_pix_stats_t sy, sall;
-    int rc = 0;
     if (abs_pix_stats_from_hist(g_hist_y, g_n_y, g_zero_y, g_sum_y, &sy) == 0) {
         print_pix_line("Y 平面", &sy);
     } else {
@@ -605,6 +1087,8 @@ int main(int argc, char *argv[])
 
     free(g_s_mean_y); free(g_s_max_y); free(g_s_p99_y);
     free(g_s_mean_all); free(g_s_max_all);
+    free(g_lat);
+    for (int m = 0; m < IQA_NMETHODS; m++) free(g_iqa_scores[m]);
     /* 恢复失败 / 无有效统计样本时以非 0 退出 (实验脚本 set -e 感知) */
     return (rc != 0 || g_restore_fail > 0) ? 1 : 0;
 }

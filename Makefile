@@ -148,15 +148,17 @@ $(OBJ_DIR)/bench_restore.o: $(BENCH_SRC) $(BUILD_FLAGS_STAMP)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # 恢复像素绝对差量统计 bench (compass pixel 模式 abs_delta 实验):
-# 同 bench_restore 复用主程序全部对象, 仅替换 main。默认顶层恢复跳过
+# 同 bench_restore 复用主程序全部对象, 仅替换 main。顶层恢复跳过
 # 重编码与落盘 (g_restore_write_top=0), 统计在重编码前的内存还原
-# 像素上完成 (restore_stats_hook 回调), 免去编码/写盘开销; 指定 -o 时
-# 改为常规恢复语义 (顶层重编码落盘恢复 jpg 供 iqa), -r 同次输出恢复
-# 时延统计 (口径与 bench_restore 一致)
+# 像素上完成 (restore_stats_hook 回调), 免去编码/写盘开销; -r 输出
+# 恢复时延统计 (止于得到还原像素), -q 链入 iqa/iqa_psnr.c +
+# iqa/iqa_ssim.c (与 bin/iqa 同一实现) 在还原像素 Y 平面与原图解码
+# Y 平面上直接计算 iqa (psnr/ssim), 不落盘恢复图
 BENCH_AD_SRC = bench/bench_abs_delta.c
 BENCH_AD_OBJ = $(OBJ_DIR)/bench_abs_delta.o
 
-bench_abs_delta: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_AD_OBJ) | dirs
+bench_abs_delta: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_AD_OBJ) \
+                 iqa/iqa_psnr.c iqa/iqa_ssim.c | dirs
 	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
 
 $(OBJ_DIR)/bench_abs_delta.o: $(BENCH_AD_SRC) $(BUILD_FLAGS_STAMP)
@@ -229,10 +231,15 @@ bench_restore_pxdedup: bench/bench_restore_pxdedup.c pxdedup-objs | dirs
 # 恢复像素绝对差量统计 bench (PXDedup abs_delta 实验): 同 bench_restore_pxdedup
 # 链接子项目对象, 逐 cmp 冷恢复 (指纹索引常驻), 但顶层跳过重编码与落盘
 # (g_restore_write_top=0), 统计在重编码前的内存还原像素上完成
-# (restore_stats_hook 回调), 免去编码/写盘开销
-bench_abs_delta_pxdedup: bench/bench_abs_delta_pxdedup.c pxdedup-objs | dirs
+# (restore_stats_hook 回调), 免去编码/写盘开销; -r 另输出恢复时延统计
+# (止于得到还原像素), -q 链入 iqa/iqa_psnr.c + iqa/iqa_ssim.c (与 bin/iqa
+# 同一实现) 在还原像素 Y 平面与原图解码 Y 平面上直接计算 iqa (psnr/ssim),
+# 不落盘恢复图
+bench_abs_delta_pxdedup: bench/bench_abs_delta_pxdedup.c iqa/iqa_psnr.c \
+                         iqa/iqa_ssim.c pxdedup-objs | dirs
 	$(CC) $(BENCH_PXD_CFLAGS) -o $(BIN_DIR)/$@ \
-	      bench/bench_abs_delta_pxdedup.c $(PXD_OBJS) $(LDFLAGS)
+	      bench/bench_abs_delta_pxdedup.c iqa/iqa_psnr.c iqa/iqa_ssim.c \
+	      $(PXD_OBJS) $(LDFLAGS)
 
 bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dirs
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
