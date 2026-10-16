@@ -10,23 +10,21 @@
 #     无损重压缩落盘 .jxl, 输出目录自包含 (不再依赖输入目录保留原图)
 #   - 统计口径: 被压缩的图 (cmp 与 jxl) 一律计入非base, 只有保留原图
 #     的才计入 base (base_images.txt 为空 = 全部图均在输出中)
-#   - 恢复/|Δ| 统计仍用 bin/bench_abs_delta: 只收集 .cmp 逐图冷恢复,
-#     .jxl 为解码逐字节等于原图的 base (|Δ| ≡ 0), 不参与统计; cmp 链
-#     根为 .jxl 时恢复端自动先解码 base 再恢复 (restore 端免开关)
-#   - 恢复时延用 bin/bench_restore -j: 同时收集并实测 .jxl base 的解码
-#     恢复时延 (读文件+JXL解码+落盘), 口径与默认模式同构的两段 + 归因段:
-#       [含 base]    全体 = cmp + jxl 实测样本 + 回退jpg (计 0ms, -b auto
-#                    从 compress.log 的 Base图片数 解析, 通常为 0);
+#   - 单次恢复内联完成三件事 (bin/bench_abs_delta -j, 跳过重编码与落盘):
+#     每解码一个条目 (cmp 或 .jxl) 得到还原产物, 立刻 (1) 统计与原图的
+#     像素差量绝对值 |Δ| 分布 (仅 .cmp; .jxl 为解码逐字节等于原图的
+#     base, |Δ| ≡ 0, 不参与统计), (2) 直接计算 iqa (.jxl 按无损常量
+#     精确计入), (3) 采样恢复时延 ("得到还原产物" 为止, 不含原图解码
+#     /统计/iqa, 无重编码与落盘); 时延 summary 三段口径 (同旧
+#     bench_restore -j 结构):
+#       [含 base]    全体 = cmp + jxl 实测样本 + 回退jpg (计 0ms, -b 从
+#                    compress.log 的 Base图片数 解析, 通常为 0);
 #       [不含 base]  非base = cmp + jxl 全部实测 (nonbase_ 前缀);
 #       [仅 jxl]     仅 .jxl base 的解码时延 (jxl_ 前缀, 归因段)
+#   - 旧流程 (已废弃): bench_restore -j 重编码落盘恢复 jpg (时延含编码
+#     与落盘) -> iqa.sh 对落盘 jpg 评分 (含二次损失)
 #   - 压缩吞吐代价直接读 compress.log: 总耗时 (time 输出) 与 exp 报告的
 #     各 pipe 耗时 (compress 阶段含 JXL 编码), 与默认模式同参数对照
-#   - iqa 可选 (-q <iqa方法>[,<iqa方法>], 语义与 abs_delta/compass.sh 相同):
-#     恢复 jpg 由 bench_restore -j 落盘 (cmp + jxl 全部恢复图, jxl 恢复图
-#     与原图逐字节一致按满分计), iqa.sh 以 -b 数据集总图片数反推 base
-#     (回退保留原图) 按无损计入含 base 口径 —— 与默认模式的 iqa 口径同构:
-#       口径一 (非base) = cmp + jxl 恢复图的实测分值;
-#       口径二 (含 base) = 另计回退jpg (通常为 0) 按无损分值计入
 #
 # 用法:
 #   exp_scripts/abs_delta/jxl_base.sh [-q <iqa方法>[,<iqa方法>]] \
@@ -46,12 +44,12 @@
 #                     + 按图箱线图 (mean/max/P99 各一组) (key=value)
 #     per_image.csv   逐图明细 (rel,depth,pixels,mean/max/p99/非零率)
 #     hist.csv        |Δ| 直方图 (abs_diff,count_y,count_all, 0..255 全行, 供画分布图)
-#   <数据集>/jxl-base/restore/                      bench_restore 落盘的恢复 jpg
-#                                                   (时延口径含恢复落盘, 运行前清空)
 #   <数据集>/jxl-base/restore_results/q10/
-#     summary.txt       恢复时延箱线图统计 (含 base/不含 base/仅 jxl 三段)
-#     bench_samples.csv 逐样本明细 (rel,depth,rep,ms)
-#   <数据集>/jxl-base/iqa_results/q10/<方法>/summary.txt  iqa 评估输出 (仅 -q)
+#     summary.txt       恢复时延箱线图统计 (含 base/不含 base/仅 jxl 三段;
+#                       时延止于得到还原产物, 无重编码与落盘, 无恢复 jpg)
+#     bench_samples.csv 逐样本明细 (cmp,depth,rep,ms)
+#   <数据集>/jxl-base/iqa_results/q10/<方法>/summary.txt  iqa 评估输出 (仅 -q;
+#                       bench 内联直评, 格式与 iqa.sh 汇总一致)
 #   (results 统计结果之上套一层变体目录 jxl-base/, 与 compass/ 的结果并列互不覆盖)
 #
 # 编译参数 (与 compass.sh 一致, 仅量化固定):
@@ -98,7 +96,7 @@ BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=32 DELTA_QUANT_DIV=10
 # bench_abs_delta.o 并链接 (参数与 BUILD_FIXED_ARGS 保持一致, 不扰动编译戳)
 BENCH_BUILD_ARGS=(CHAIN_MAX_DEPTH=8 NUM_FEATURES=32 DELTA_QUANT_DIV=10)
 # bench 目标清单 (补编 + 产物存在性检查)
-BENCH_TARGETS=(bench_abs_delta bench_restore)
+BENCH_TARGETS=(bench_abs_delta)
 
 # 数据集注册表: 名称 -> 路径 (顺序即执行顺序)
 DATASET_NAMES=(mix seed-data-edit imagepulsev2)
@@ -124,14 +122,13 @@ usage() {
     echo "      方法 METHOD=10 (Compass), 压缩策略 ${COMPRESS_MODE},"
     echo "      CHAIN_MAX_DEPTH=8, NUM_FEATURES=32, DELTA_QUANT_DIV=${QUANT_DIV}"
     echo "      对每个数据集执行 compress (-m ${COMPRESS_MODE} --jxl-base) ->"
-    echo "      bench_abs_delta (|Δ| 分布统计) -> bench_restore -j (恢复时延"
-    echo "      口径与默认模式同构: 含 base=全体 / 不含 base=非base(cmp+jxl),"
-    echo "      另附仅 jxl 归因段); 指定 -q 时 bench_restore 落盘的恢复 jpg"
-    echo "      (cmp+jxl) 供逐方法 iqa"
+    echo "      bench_abs_delta -j (单次解码内联: |Δ| 分布统计 + 恢复时延采样"
+    echo "      (得到像素为止, 含 base/不含 base/仅 jxl 三段) + 内联 iqa;"
+    echo "      跳过重编码与落盘, 不产出恢复 jpg)"
     echo "选项:"
-    echo "  -q <方法>     IQA 方法 psnr|ssim|alex|vgg|squeeze|diff (可选),"
-    echo "                逗号分隔可多个; 指定后每个数据集逐方法各跑一次 iqa"
-    echo "                (iqa.sh -b 总图片数, base=回退jpg 按无损计入含 base 口径)"
+    echo "  -q <方法>     IQA 方法 psnr|ssim (可选, 仅此两种), 逗号分隔可多个;"
+    echo "                指定后同一次解码 (bench) 内联完成 |Δ| 统计 + iqa +"
+    echo "                恢复时延采样; 不指定则仅 |Δ| 分布实验"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (顺序即执行顺序;"
     echo "                默认: ${DATASET_NAMES[*]}), 可选:"
     for ds in "${DATASET_NAMES[@]}"; do
@@ -155,10 +152,22 @@ while getopts "d:q:h" opt; do
 done
 shift $((OPTIND - 1))
 
-# 解析 -q: 逗号分隔展开为数组 (可选; 非空时启用 iqa)
+# 解析 -q: 逗号分隔展开为数组 (可选; 非空时启用内联 iqa);
+# bench 内联直评仅支持 psnr|ssim
 if [ -n "${IQA_METHOD}" ]; then
     IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHOD}"
+    for im in "${IQA_METHODS[@]}"; do
+        case "${im}" in
+            psnr|ssim) ;;
+            *)
+                echo "错误: 不支持的 iqa 方法 '${im}' (bench 内联直评仅支持 psnr|ssim;"
+                echo "      alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级直评流程不兼容)"
+                exit 1
+                ;;
+        esac
+    done
 fi
+IQA_CSV="$(IFS=','; echo "${IQA_METHODS[*]}")"
 
 # 解析 -d: 逗号分隔展开为数组; 空 = 默认三个 (按注册表顺序)
 SELECTED_DATASETS=()
@@ -203,7 +212,7 @@ echo ""
 echo "############################################################"
 echo "#  编译 (METHOD=10 Compass, CHAIN_MAX_DEPTH=8, NUM_FEATURES=32, DELTA_QUANT_DIV=${QUANT_DIV})"
 echo "############################################################"
-echo "[build] image_dedup + bench_abs_delta + bench_restore..."
+echo "[build] image_dedup + bench_abs_delta..."
 "${EXP_SCRIPTS}/build.sh" "${BUILD_FIXED_ARGS[@]}"
 # 补编 bench 目标 (见 BENCH_BUILD_ARGS 注释)
 for t in "${BENCH_TARGETS[@]}"; do
@@ -214,23 +223,25 @@ for t in "${BENCH_TARGETS[@]}"; do
     fi
 done
 
-# ---- [2/2] 数据集循环 (compress -> abs_delta -> restore/iqa, 结果落数据集专门目录) ----
+# ---- [2/2] 数据集循环 (compress -> bench_abs_delta -j 单次内联
+#      |Δ|+时延+iqa, 结果落数据集专门目录) ----
 for ds in "${SELECTED_DATASETS[@]}"; do
     DS_PATH="${DATASET_PATH_ABS[$ds]}"
     DS_DIR="${EXP_DIR}/${ds}"
 
     # 各数据集专门目录: 压缩输出落 <数据集>/compress (运行前清空上一轮
     # 产物); results 统计结果之上套变体目录 jxl-base/ (与 compass/ 并列
-    # 互不覆盖), 内部按量化系数分一级 (固定 q10)
+    # 互不覆盖), 内部按量化系数分一级 (固定 q10); 无 restore/ 目录
+    # (不落盘恢复 jpg)
     COMPRESS_OUT="${DS_DIR}/compress"
     COMPRESS_RESULTS="${DS_DIR}/jxl-base/compress_results/q${QUANT_DIV}"
     RESULTS="${DS_DIR}/jxl-base/abs_delta_results/q${QUANT_DIV}"
-    RESTORE_OUT="${DS_DIR}/jxl-base/restore"
     RESTORE_RESULTS="${DS_DIR}/jxl-base/restore_results/q${QUANT_DIV}"
     IQA_RESULTS="${DS_DIR}/jxl-base/iqa_results/q${QUANT_DIV}"
     rm -rf "${COMPRESS_OUT}"
     mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" "${RESULTS}"
     if [ ${#IQA_METHODS[@]} -gt 0 ]; then
+        mkdir -p "${RESTORE_RESULTS}"
         for im in "${IQA_METHODS[@]}"; do mkdir -p "${IQA_RESULTS}/${im}"; done
     fi
 
@@ -247,49 +258,41 @@ for ds in "${SELECTED_DATASETS[@]}"; do
         "${EXP_SCRIPTS}/run_compress.sh" -d "${DS_PATH}" -o "${COMPRESS_OUT}" \
         -m "${COMPRESS_MODE}" -j
 
-    # [恢复/统计] bench_abs_delta 逐 cmp 冷恢复, 统计重编码前内存还原
-    # 像素 vs 原图的 |Δ| 分布 (只收集 .cmp, .jxl base 不参与); 恢复失败
-    # 以非 0 退出, set -e 直接终止流水线
+    # [恢复/统计/时延/iqa] bench_abs_delta -j 单次解码内联完成 (跳过重编码
+    # 与落盘, 不产出恢复 jpg):
+    #   - |Δ| 分布: 仅 .cmp 逐图冷恢复 (.jxl 为解码逐字节等于原图的 base,
+    #     |Δ| ≡ 0, 不参与统计)
+    #   - 恢复时延: 每条目 (cmp + jxl) "得到还原产物" 为止采样; summary
+    #     三段 (含 base / 不含 base / 仅 jxl 归因段), -b 从 compress.log
+    #     的 Base图片数 解析 (回退保留原图数, 通常为 0, 按 0ms 计入含
+    #     base 口径); bench_samples.csv 逐样本明细 (cmp,depth,rep,ms)
+    #   - 内联 iqa (仅 -q): cmp 还原像素 Y 平面 vs 原图解码 Y 平面, .jxl
+    #     按无损常量精确计入; -t 传数据集总图片数 (base = 总数 - 恢复数,
+    #     同旧流程 iqa.sh -b 语义)
+    # 恢复失败以非 0 退出, set -e 直接终止流水线
     echo "[restore/abs_delta] ${ds} (量化: ${QUANT_DIV})"
-    (cd "${PROJECT_ROOT}" && ./bin/bench_abs_delta \
+    mkdir -p "${RESTORE_RESULTS}"
+    bench_or=()
+    if [ ${#IQA_METHODS[@]} -gt 0 ]; then
+        bench_or=(-q "${IQA_CSV}" \
+                  -Q "${IQA_RESULTS}/%s/summary.txt" \
+                  -t "${DATASET_TOTAL_IMGS[$ds]:-0}")
+    fi
+    (cd "${PROJECT_ROOT}" && ./bin/bench_abs_delta -j \
         -d "${COMPRESS_OUT}" \
         -i "${DS_PATH}" \
+        -b "$(grep -oP '^Base图片数:\s*\K[0-9]+' "${COMPRESS_OUT}/compress.log" 2>/dev/null || echo 0)" \
+        -r "${RESTORE_RESULTS}/summary.txt" \
+        -C "${RESTORE_RESULTS}/bench_samples.csv" \
+        ${bench_or[@]+"${bench_or[@]}"} \
         -s "${RESULTS}/summary.txt" \
         -c "${RESULTS}/per_image.csv" \
         -g "${RESULTS}/hist.csv")
     echo "  结果: ${RESULTS}/summary.txt, per_image.csv, hist.csv"
-
-    # [恢复时延] bench_restore -j 逐条目 (cmp + jxl) 冷恢复并计时,
-    #   恢复 jpg 落 <数据集>/jxl-base/restore/ (运行前清空):
-    #   含 base 口径 = 全体 (cmp+jxl 实测 + 回退jpg 计 0ms, -b auto 从
-    #   compress.log 解析, 通常为 0);
-    #   不含 base 口径 = 非base (cmp+jxl 全实测);
-    #   另附仅 jxl 段供 JXL 代价归因。
-    #   恢复 jpg 同时供 -q 指定的 iqa (jxl 恢复图与原图逐字节一致)
-    echo "[restore/bench] ${ds} (jxl 模式三段口径)"
-    rm -rf "${RESTORE_OUT}"
-    mkdir -p "${RESTORE_OUT}" "${RESTORE_RESULTS}"
-    (cd "${PROJECT_ROOT}" && ./bin/bench_restore \
-        -d "${COMPRESS_OUT}" \
-        -o "${RESTORE_OUT}" \
-        -j \
-        -c "${RESTORE_RESULTS}/bench_samples.csv" \
-        -s "${RESTORE_RESULTS}/summary.txt")
-    echo "  结果: ${RESTORE_RESULTS}/summary.txt, bench_samples.csv"
-
-    # [iqa] 仅 -q 指定时执行: 恢复 jpg (cmp + jxl, bench_restore 落盘)
-    # vs 原始数据集, 每个指定方法各跑一次; -b 传数据集总图片数, iqa.sh
-    # 据此反推 base 图数 (= 回退保留原图张数, 按无损计入含 base 口径)
+    echo "  结果: ${RESTORE_RESULTS}/summary.txt, bench_samples.csv (恢复时延, 得到像素为止)"
     if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-        iqa_b=()
-        if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
-            iqa_b=(-b "${DATASET_TOTAL_IMGS[$ds]}")
-        fi
         for im in "${IQA_METHODS[@]}"; do
-            echo "[iqa/${im}] ${ds}"
-            "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                ${iqa_b[@]+"${iqa_b[@]}"} > "${IQA_RESULTS}/${im}/summary.txt" 2>&1
-            echo "  结果: ${IQA_RESULTS}/${im}/summary.txt"
+            echo "  结果: ${IQA_RESULTS}/${im}/summary.txt (iqa/${im}, 还原像素直评)"
         done
     fi
 done

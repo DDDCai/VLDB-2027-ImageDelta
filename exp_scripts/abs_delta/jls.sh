@@ -20,12 +20,16 @@
 #     与落盘 (统计完成即结束, 不产出恢复 jpg), 大幅加速实验; 压缩端未
 #     减小而回退保留原 JPEG 字节的 .jls 恢复与原图逐位一致, 按全零差量
 #     纳入分布 (张数见 summary 的 fallback_count)
-#   - iqa 可选 (-q <iqa方法>[,<iqa方法>], 语义与 realworld/jls.sh 相同):
-#     指定后 bench_abs_delta_jpegls 以 -o 额外落盘恢复 jpg 并以 -r 输出
-#     恢复时延统计 (含 base / 不含 base 两段口径) —— 同一次解码同时产出
-#     |Δ| 统计 + 恢复 jpg + 时延, 不再单独跑恢复 bench; 恢复 jpg 仅落
-#     盘被压缩 (JPLS) 图, 回退文件 (内容即原 JPEG 字节, 恢复 = 直接使用
-#     原文件) 不落盘透传; 不指定则纯 |Δ| 分布实验, 不落盘恢复 jpg
+#   - iqa 可选 (-q <iqa方法>[,<iqa方法>], 仅 psnr|ssim): 指定后同一次解码
+#     内联完成三件事 —— 每解码一个 .jls 得到还原像素, 立刻 (1) 统计与原图
+#     的像素差量绝对值 |Δ| 分布, (2) 在解码还原像素 Y 平面 vs 原图解码
+#     Y 平面上直接计算 iqa (iqa 工具同款实现: JPEG 灰度解码输出即 Y 平面,
+#     免去重编码/落盘/再解码), (3) 采样恢复时延 (解码完成时刻 - 读取起始
+#     = "得到还原像素" 为止, 不含原图解码/统计/iqa, 无重编码与落盘;
+#     回退文件不实测, 按 0ms 计入含 base 口径); 不指定则纯 |Δ| 分布实验
+#   - 旧流程 (已废弃): 指定 -q 时先重编码 jpg 落盘 (-o) -> 全部解码完成后
+#     iqa.sh 对落盘 jpg 评分 (含重编码二次损失); 新流程单次解码同时产出
+#     |Δ| 统计 + 时延 + iqa, 三者口径全部止于重编码前像素
 #
 # NEAR 在配置区 NEAR_LOSSLESS 数组中逐个给出 (如 9 4 19), 每个 NEAR 对
 # 所有数据集重压 + 重统计; 其中 NEAR=9 与 compass pixel 模式
@@ -35,9 +39,10 @@
 # 用法:
 #   exp_scripts/abs_delta/jls.sh [-q <iqa方法>[,<iqa方法>]] \
 #                                [-d <数据集名>[,<数据集名>...]] [-k]
-#   -q 可选, 指定后 bench 额外落盘恢复 jpg (同一次解码) 并输出恢复
-#   时延统计, 随后逐方法 iqa —— 一次运行产出 compress_results /
-#   restore_results / iqa_results / abs_delta_results 四份结果
+#   -q 可选, 仅 psnr|ssim (alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级
+#   直评流程不兼容); 指定后同一次解码额外输出恢复时延统计 (得到像素为止)
+#   与逐方法 iqa —— 一次运行产出 compress_results / restore_results /
+#   iqa_results / abs_delta_results 四份结果
 #   -k 跳过压缩, 复用 <数据集>/jls/compress 下已有压缩产物 (重跑统计用)
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
@@ -50,15 +55,14 @@
 #
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
 #   <数据集>/jls/compress/                  压缩输出 (.jls, 逐 NEAR 轮清空重建)
-#   <数据集>/jls/restore/                   bench 落盘的恢复 jpg (仅 -q 时;
-#                                           同一次解码的重编码产物, 供 iqa;
-#                                           仅被压缩 JPLS 图 —— 回退文件不
-#                                           落盘, 逐 NEAR 轮清空重建)
 #   <数据集>/jls/compress_results/near<near>/   压缩实验日志 (自 exp_results 拷贝)
 #   <数据集>/jls/restore_results/near<near>/summary.txt  bench 恢复时延统计
 #                                           (仅 -q; 含 base / 不含 base 两段,
-#                                           口径与 bench_restore_pxdedup 一致)
-#   <数据集>/jls/iqa_results/near<near>/<方法>/summary.txt  iqa 评估输出 (仅 -q)
+#                                           止于得到解码还原像素, 无重编码
+#                                           与落盘, 无恢复 jpg)
+#   <数据集>/jls/iqa_results/near<near>/<方法>/summary.txt  iqa 评估输出
+#                                           (仅 -q; bench 内联直评,
+#                                           格式与 iqa.sh 汇总一致)
 #   <数据集>/jls/abs_delta_results/near<near>/
 #     summary.txt     |Δ| 分布统计: 计数 + 像素级 (Y 平面 / 全平面) 分位数
 #                     + 按图箱线图 (mean/max/P99 各一组) (key=value)
@@ -67,15 +71,16 @@
 #     hist.csv        |Δ| 直方图 (abs_diff,count_y,count_all, 0..255 全行,
 #                     供画分布图)
 #   (results 统计结果之上套一层方法目录 jls/, 与 compass / pxdedup 等
-#    其他方法并列, 互不覆盖; 内部按 NEAR 分一级, 互不覆盖; restore/
-#    目录仅在 -q 指定 iqa 时产生)
+#    其他方法并列, 互不覆盖; 内部按 NEAR 分一级, 互不覆盖; 无 restore/
+#    目录 —— 不落盘恢复 jpg; restore_results/ 与 iqa_results/ 仅在 -q
+#    指定 iqa 时产生)
 
 set -euo pipefail
 
 # 任一子步骤失败时显式报错 (避免 set -e 下静默退出):
 # compress 的 stderr 被重定向进 run.log, 错误详情需查看该日志;
-# iqa 的输出被重定向进结果文件, 错误详情需查看对应 iqa_results 下的 summary.txt
-trap 'rc=$?; echo ""; echo "[错误] jls.sh (abs_delta) 步骤失败 (exit=${rc}, 脚本第 ${LINENO} 行附近), 流水线终止" >&2; echo "  提示: 若失败发生在 compress 步骤, 错误详情见 <数据集>/jls/compress 下的 run.log; 若发生在 iqa 步骤, 见对应 <数据集>/jls/iqa_results 下的 summary.txt" >&2' ERR
+# bench (含内联 iqa) 失败的错误详情见其 stderr 输出
+trap 'rc=$?; echo ""; echo "[错误] jls.sh (abs_delta) 步骤失败 (exit=${rc}, 脚本第 ${LINENO} 行附近), 流水线终止" >&2; echo "  提示: 若失败发生在 compress 步骤, 错误详情见 <数据集>/jls/compress 下的 run.log" >&2' ERR
 
 # 脚本位于 exp_scripts/abs_delta/, 同级实验脚本在 exp_scripts/ 下
 EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -92,7 +97,7 @@ IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|
 
 # 二进制与文件路径
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"        # 压缩端二进制
-BENCH_BIN="${PROJECT_ROOT}/bin/bench_abs_delta_jpegls"    # 统计端二进制 (-q 时兼恢复落盘)
+BENCH_BIN="${PROJECT_ROOT}/bin/bench_abs_delta_jpegls"    # 统计端二进制 (-q 时兼内联 iqa/时延)
 # recompress 统计报告 (exp_stats) 固定写在项目根 exp_results/ 下, 压缩后
 # 拷贝最新一份 (recompress 不支持 EXP_STATS_DIR 重定向)
 EXP_REPORT_DIR="${PROJECT_ROOT}/exp_results"
@@ -157,12 +162,11 @@ copy_newest_stats() {
 usage() {
     echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]] [-k]"
     echo "选项:"
-    echo "  -q <方法>     IQA 方法 psnr|ssim|alex|vgg|squeeze|diff (可选),"
-    echo "                逗号分隔可多个; 指定后每个 (NEAR, 数据集) 组合的"
-    echo "                bench 以 -o 额外落盘恢复 jpg (同一次解码, 仅被压缩"
-    echo "                图, 回退文件不落盘) 并以 -r 输出恢复时延统计 (含"
-    echo "                base / 不含 base 两段), 随后每个方法各跑一次 iqa"
-    echo "                (-b 数据集总图片数反推 base, base 按无损计入)"
+    echo "  -q <方法>     IQA 方法 psnr|ssim (可选, 仅此两种), 逗号分隔可多个;"
+    echo "                指定后同一次解码 (bench) 内联完成: 每解码一个 .jls 得到"
+    echo "                还原像素即统计 |Δ| 分布 + 直接计算 iqa + 采样恢复时延"
+    echo "                (得到像素为止), 不再 JPEG 重编码与落盘恢复 jpg;"
+    echo "                不指定则仅 |Δ| 分布实验"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: ${DEFAULT_DATASETS[*]}),"
     echo "                all = 全部, 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
@@ -174,8 +178,8 @@ usage() {
     echo "      ${NEAR_LOSSLESS[*]} (见脚本配置区 NEAR_LOSSLESS 数组, 0 = 无损,"
     echo "      >0 = 近无损容差, 运行时参数无需重编), 逐 NEAR 对每个数据集执行"
     echo "      compress -> bench_abs_delta_jpegls (重编码前解码还原像素 vs 原图"
-    echo "      的 |Δ| 分布统计; 指定 -q 时同一次解码额外落盘恢复 jpg 供"
-    echo "      iqa (仅被压缩图, 回退文件不落盘), 不再单独跑恢复 bench);"
+    echo "      的 |Δ| 分布统计, 跳过重编码与落盘; 指定 -q 时同一次解码额外输出"
+    echo "      恢复时延统计与逐方法 iqa, 均不落盘恢复 jpg);"
     echo "      结果输出到 EXP_DIR 下该数据集"
     echo "      专门目录 <数据集>/jls/, 内部按 near<n> 分级"
     echo "环境变量:"
@@ -200,10 +204,22 @@ shift $((OPTIND - 1))
 # 结果根目录: 默认当前工作目录 (可用环境变量 EXP_DIR 覆盖)
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
 
-# 解析 -q: 逗号分隔展开为数组 (可选; 非空时启用 restore -> iqa)
+# 解析 -q: 逗号分隔展开为数组 (可选; 非空时启用时延 + 内联 iqa);
+# bench 内联直评仅支持 psnr|ssim
 if [ -n "${IQA_METHOD}" ]; then
     IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHOD}"
+    for im in "${IQA_METHODS[@]}"; do
+        case "${im}" in
+            psnr|ssim) ;;
+            *)
+                echo "错误: 不支持的 iqa 方法 '${im}' (bench 内联直评仅支持 psnr|ssim;"
+                echo "      alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级直评流程不兼容)"
+                exit 1
+                ;;
+        esac
+    done
 fi
+IQA_CSV="$(IFS=','; echo "${IQA_METHODS[*]}")"
 
 # 解析 -d: 逗号分隔展开为数组; 空 = 默认三个, "all" = 全部
 SELECTED_DATASETS=()
@@ -234,7 +250,7 @@ mkdir -p "${EXP_DIR}"
 
 echo "方法:     JPEG-LS (recompress -m jpegls, YCbCr 三平面独立编码)"
 echo "NEAR:     ${NEAR_LOSSLESS[*]} (0 = 无损, >0 = 近无损容差)"
-echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]}" || echo '未指定 (-q 不跑 iqa)' )"
+echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评, 不落盘恢复图)" || echo '未指定 (-q 不跑 iqa)' )"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 echo "压缩:     $( [ "${SKIP_COMPRESS}" = true ] && echo '跳过 (-k, 复用已有产物)' || echo 'recompress -m jpegls' )"
@@ -255,8 +271,8 @@ if [ ! -x "${BENCH_BIN}" ]; then
     exit 1
 fi
 
-# [2/2] 外层 NEAR x 内层数据集: 压缩 -> |Δ|统计 (指定 -q 时 bench 以
-# -o 兼落盘恢复 jpg, 随后逐方法 iqa), 结果落数据集专门目录
+# [2/2] 外层 NEAR x 内层数据集: 压缩 -> |Δ|统计 (指定 -q 时 bench 同次
+# 内联恢复时延采样与逐方法 iqa), 结果落数据集专门目录
 for near in "${NEAR_LOSSLESS[@]}"; do
     echo ""
     echo "############################################################"
@@ -269,11 +285,10 @@ for near in "${NEAR_LOSSLESS[@]}"; do
 
         # 方法目录: 压缩产物、压缩日志与统计结果都并列放 <数据集>/jls/ 下
         # (与主项目 compass 的 <数据集>/compress 分开, 两种格式互不覆盖),
-        # 内部按 near<n> 分级互不覆盖
+        # 内部按 near<n> 分级互不覆盖; 无 restore/ 目录 (不落盘恢复 jpg)
         COMPRESS_OUT="${DS_DIR}/jls/compress"
         COMPRESS_RESULTS="${DS_DIR}/jls/compress_results/near${near}"
         RESULTS="${DS_DIR}/jls/abs_delta_results/near${near}"
-        RESTORE_OUT="${DS_DIR}/jls/restore"
         RESTORE_RESULTS="${DS_DIR}/jls/restore_results/near${near}"
         IQA_RESULTS="${DS_DIR}/jls/iqa_results/near${near}"
         mkdir -p "${COMPRESS_RESULTS}" "${RESULTS}"
@@ -317,19 +332,27 @@ for near in "${NEAR_LOSSLESS[@]}"; do
             echo "[compress] 跳过 (-k), 复用 ${COMPRESS_OUT}"
         fi
 
-        # [restore/abs_delta] bench_abs_delta_jpegls 逐 .jls 冷解码, 统计
-        # 重编码前解码还原像素 vs 原图的 |Δ| 分布; 指定 -q 时以 -o 让
-        # bench 用同一次解码重编码落盘恢复 jpg (仅被压缩 JPLS 图, 回退
-        # 文件不落盘, 供 iqa)、以 -r 输出恢复时延统计 (含 base / 不含
-        # base 两段口径, 免去单独的恢复 bench —— |Δ| 统计口径仍取重编
-        # 码之前解码像素, 不受落盘影响); 解码/落盘失败以非 0 退出,
-        # set -e 直接终止流水线
+        # [restore/abs_delta] bench_abs_delta_jpegls 逐 .jls 冷解码, 单次解码
+        # 在重编码前解码还原像素上完成: |Δ| 分布统计 (始终) + 恢复时延采样
+        # (得到像素为止) + 内联 iqa (仅 -q); 不进行 JPEG 重编码与落盘, 不产出
+        # 恢复 jpg。解码失败以非 0 退出, set -e 直接终止流水线
+        #
+        # -q 附加参数:
+        #   -r restore_results/near<n>/summary.txt  时延统计 (含 base / 不含
+        #                                           base 两段, 回退文件按
+        #                                           0ms 计入含 base 口径)
+        #   -t <数据集总图片数>  iqa 含 base 口径 (base = 总数 - JPLS 恢复数,
+        #                        同旧流程 iqa.sh -b 语义)
+        #   -q <方法列表> -Q <输出模板>  逐方法 iqa 输出
+        #                                iqa_results/near<n>/<方法>/summary.txt
         echo "[restore/abs_delta] ${ds} (NEAR: ${near})"
         bench_or=()
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-            rm -rf "${RESTORE_OUT}"
-            mkdir -p "${RESTORE_OUT}"
-            bench_or=(-o "${RESTORE_OUT}" -r "${RESTORE_RESULTS}/summary.txt")
+            N_TOTAL_IMGS="$(find "${DS_PATH}" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)"
+            bench_or=(-r "${RESTORE_RESULTS}/summary.txt" \
+                      -t "${N_TOTAL_IMGS}" \
+                      -q "${IQA_CSV}" \
+                      -Q "${IQA_RESULTS}/%s/summary.txt")
         fi
         (cd "${PROJECT_ROOT}" && "${BENCH_BIN}" \
             -d "${COMPRESS_OUT}" \
@@ -339,18 +362,10 @@ for near in "${NEAR_LOSSLESS[@]}"; do
             -c "${RESULTS}/per_image.csv" \
             -g "${RESULTS}/hist.csv")
         echo "  结果: ${RESULTS}/summary.txt, per_image.csv, hist.csv"
-
-        # [iqa] 仅 -q 指定时执行: 恢复 jpg (bench 落盘, 仅被压缩 JPLS 图)
-        # vs 原始数据集, 每个指定方法各跑一次; -b 数据集总图片数: base
-        # 图数 = 总图片数 - 恢复图片数 (回退文件不在恢复目录), base 按
-        # 无损计入 "含 base" 口径, 恢复目录打分本身即 "不含 base" 口径
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-            N_TOTAL_IMGS="$(find "${DS_PATH}" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)"
+            echo "  结果: ${RESTORE_RESULTS}/summary.txt (恢复时延, 得到像素为止)"
             for im in "${IQA_METHODS[@]}"; do
-                echo "[iqa/${im}] ${ds} (NEAR: ${near})"
-                "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                    -b "${N_TOTAL_IMGS}" > "${IQA_RESULTS}/${im}/summary.txt" 2>&1
-                echo "  结果: ${IQA_RESULTS}/${im}/summary.txt"
+                echo "  结果: ${IQA_RESULTS}/${im}/summary.txt (iqa/${im}, 还原像素直评)"
             done
         fi
     done
@@ -360,5 +375,5 @@ echo ""
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/jls/"
 echo "  (compress_results/ abs_delta_results/ 逐 near<n> 分级;"
-echo "   指定 -q 时另有 restore/ restore_results/ iqa_results/)"
+echo "   指定 -q 时另有 restore_results/ iqa_results/)"
 echo "============================================================"

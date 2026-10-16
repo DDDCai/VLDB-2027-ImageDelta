@@ -249,10 +249,15 @@ bench_restore_recompress: bench/bench_restore_recompress.c recompress-objs | dir
 # 链接子项目对象, 逐 .jls 三平面 JPEG-LS 解码, 跳过原 JPEG head 重编码
 # 与落盘, 在解码还原像素上统计与原图 raw YCbCr 解码像素的 |Δ| 分布
 # (重编码会造成像素二次损失, 统计绝不能在重编码后的图上做); 回退文件
-# (保留原 JPEG 字节) 恢复与原图逐位一致, 按全零差量纳入分布
-bench_abs_delta_jpegls: bench/bench_abs_delta_jpegls.c recompress-objs | dirs
+# (保留原 JPEG 字节) 恢复与原图逐位一致, 按全零差量纳入分布; -r 输出
+# 恢复时延统计 (止于得到解码还原像素), -q 链入 iqa/iqa_psnr.c +
+# iqa/iqa_ssim.c (与 bin/iqa 同一实现) 在解码还原像素 Y 平面上直接计算
+# iqa (psnr/ssim), 不落盘恢复图
+bench_abs_delta_jpegls: bench/bench_abs_delta_jpegls.c iqa/iqa_psnr.c \
+                        iqa/iqa_ssim.c recompress-objs | dirs
 	$(CC) $(BENCH_RC_CFLAGS) -o $(BIN_DIR)/$@ \
-	      bench/bench_abs_delta_jpegls.c $(RC_OBJS) $(RC_LDFLAGS)
+	      bench/bench_abs_delta_jpegls.c iqa/iqa_psnr.c iqa/iqa_ssim.c \
+	      $(RC_OBJS) $(RC_LDFLAGS)
 
 # ------------------------------------------------------------
 #  xdelta (传统文件级差量压缩基线): 单图恢复时延 bench

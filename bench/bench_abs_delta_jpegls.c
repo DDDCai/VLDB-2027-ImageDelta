@@ -4,19 +4,18 @@
  * 语义: 逐 .jls 冷解码 (三平面 JPEG-LS 解码, 与 method_jpegls_restore
  *       同款解析), 在 "原 JPEG head 重编码之前" 的解码还原像素上与原图
  *       比较 |Δ| —— 重编码 (用原 JPEG head 重压缩) 会造成像素二次损失,
- *       统计绝不能在重编码后的图上做。
+ *       统计绝不能在重编码后的图上做。iqa 亦在得到解码还原像素的当下
+ *       直接计算 (iqa 工具同款实现, 还原像素 Y 平面 vs 原图解码 Y 平面),
+ *       免去重编码/落盘/再解码 —— 重编码的二次像素损失不进入 iqa 口径。
  *
- *   -o 恢复输出目录 (可选): 指定后在 |Δ| 统计之外将恢复 jpg 落盘,
- *       与统计共用同一次解码 (实验脚本在需要 iqa 时传入, 免去再跑一遍
- *       恢复 bench)。JPLS 产物用头部保存的原 JPEG head (量化表 + 采样
- *       因子) 与 jpeg_q 重编码, 与 method_jpegls_restore 端到端产物一致
- *       (重编码的像素二次损失只影响落盘 jpg, |Δ| 统计始终取重编码之前
- *       的解码像素); 回退文件内容即原 JPEG 字节, 原样透传为 .jpg。
- *   -r 恢复时延 summary (可选, 须配 -o): 逐图计时样本 = (读取 + 解析 +
- *       三平面解码) 与 (重编码 + 落盘) 两段之和 —— 与 bench_restore_
- *       recompress 口径一致 (其计时含压缩文件读取), 原图解码与 |Δ|
- *       比较不在计时内, 保证时延与纯恢复 bench 可比; summary 格式与
- *       bench_restore_recompress 相同 (bench_box_save)。
+ *   -r 恢复时延 summary (可选): 逐图计时样本 = 读取 + 解析 + 三平面解码,
+ *       即 "得到重编码前解码还原像素" 为止 —— 不含原图解码 / |Δ| 统计 /
+ *       iqa, 无重编码与落盘 (旧口径为解码与重编码落盘两段之和); summary
+ *       格式不变 (与 bench_restore_pxdedup 相同: 含 base / 不含 base 两段)。
+ *   -q/-Q/-t 内联 iqa (可选): 每解码一个 .jls 得到还原像素, 立刻计算该图
+ *       各方法分值; 回退文件 (内容为原 JPEG 字节, 恢复 = 直接使用原文件)
+ *       与原图逐位一致, 不进入 iqa 打分样本, 在含 base 口径按无损计入
+ *       (base = 总图片数 - JPLS 恢复图片数, 同旧流程 iqa.sh -b 反推)。
  *
  * 口径:
  *   - JPLS 文件 (magic 匹配): Y/Cb/Cr 三平面分别 JPEG-LS 解码, 与原图
@@ -49,12 +48,22 @@
  *               JPEG-LS 逐图独立重压缩, 无引用链)
  *   -g csv:     直方图 "abs_diff,count_y,count_all" (0..255 全行, 供画
  *               分布图; 两口径聚合全部成功比较图)
+ *   -Q iqa:     逐方法 iqa 输出 (文件格式与 iqa.sh 汇总一致: 头部说明 +
+ *               均值/质量分段 + 两节箱线图数据), 在重编码前解码还原像素
+ *               上直接计算, 不落盘恢复 jpg
  *
  * 用法:
  *   bin/bench_abs_delta_jpegls -d <jls数据集目录|单个.jls> \
- *       -i <原图数据集目录> [-o <恢复jpg输出目录> [-r <时延summary>]] \
- *       [-s <summary>] [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]
+ *       -i <原图数据集目录> [-r <时延summary>] [-s <summary>] \
+ *       [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>] \
+ *       [-q <iqa方法>[,<iqa方法>]] [-Q <iqa输出路径模板>] [-t <总图片数>]
  *
+ *   -r 时延统计: 恢复时延 (ms) 箱线图统计, 止于得到解码还原像素
+ *   -q/-Q/-t:   -q iqa 方法 (仅 psnr|ssim; alex/vgg/squeeze 需落盘恢复图
+ *               + torch, 与像素级直评流程不兼容); -Q 输出路径模板 (%s =
+ *               方法名代入, 如 ".../iqa_results/near9/%s/summary.txt");
+ *               -t 数据集总图片数 (iqa 含 base 口径: base = 总图片数 -
+ *               JPLS 恢复图片数, 按无损计入, 同 iqa.sh -b 语义)
  *   -w 预热: 把 jls 目录与原图目录全部文件读入 page cache (统计吞吐
  *            口径含原图解码, 两边都预热才剔得净冷盘噪声; 默认 0 不预热)
  */
@@ -68,13 +77,21 @@
 #include "recompress.h"
 #include "../include/omp_threads.h"
 #include "bench_common.h"
+#include <math.h>
+
+/* iqa 工具的像素级 PSNR/SSIM (iqa/iqa_psnr.c, iqa/iqa_ssim.c, 链入本
+ * bench, 见 Makefile): 与 bin/iqa 同一实现。iqa 对恢复 jpg/原图 jpg 做
+ * 灰度 (JCS_GRAYSCALE) 解码后逐像素计算 —— JPEG 灰度解码输出即 Y 平面
+ * 样本, 故直接传入还原像素 / 原图解码像素的 Y 平面, 口径一致 */
+extern double iqa_psnr(const uint8_t *a, const uint8_t *b, int w, int h);
+extern double iqa_ssim(const uint8_t *a, const uint8_t *b, int w, int h);
 
 #define JPEGLS_MAGIC       0x534C504A  /* "JPLS" LE (与 method_jpegls*.c 一致) */
 #define JPEGLS_HEADER_SIZE 29
 
 /* ---- 全局配置 (main 解析) ---- */
 static char g_orig_dir[BENCH_PATH_MAX];        /* -i 原图数据集根目录 */
-static char g_restore_dir[BENCH_PATH_MAX * 2]; /* -o 恢复 jpg 输出目录 (空 = 不落盘) */
+static char g_cmp_dir[BENCH_PATH_MAX];         /* jls 数据集目录 (iqa 输出说明用) */
 
 /* ---- 计数 ---- */
 static size_t g_cmp_total    = 0;  /* 收集到的 jls 数 */
@@ -83,7 +100,7 @@ static size_t g_restore_fail = 0;  /* 读取/解析/解码失败 */
 static size_t g_compare_ok   = 0;  /* 完成逐像素比较 */
 static size_t g_compare_fail = 0;  /* 原图缺失/解码失败/维度不匹配 */
 static size_t g_fallback     = 0;  /* 回退文件 (按全零差量纳入) */
-static size_t g_write_fail   = 0;  /* 恢复 jpg 落盘失败 (仅 -o 模式) */
+static size_t g_jpls_ok      = 0;  /* JPLS 被压缩图解码成功 (iqa 恢复图片数) */
 
 /* ---- NEAR 值集合 (JPLS 头部 byte5, 8bit 合法域 [0,127]) ---- */
 static int g_near_seen[128];
@@ -108,8 +125,8 @@ static size_t  g_ns          = 0;
 /* 逐图明细 CSV (main 打开, 逐图追加) */
 static FILE *g_csvf = NULL;
 
-/* ---- 恢复时延样本 (-o 落盘模式登记, 仅 JPLS 被压缩图的实测值, 口径
- *      见文件头 -r 说明; 回退文件不实测, 按 0ms 样本计入 [含 base]) ---- */
+/* ---- 恢复时延样本 (-r 登记, 口径见文件头: 止于得到解码还原像素;
+ *      仅 JPLS 被压缩图实测, 回退文件不实测, 按 0ms 计入 [含 base]) ---- */
 static double *g_restore_ms  = NULL;   /* 逐图样本 (main 按 jls 总数分配) */
 static size_t  g_ns_r        = 0;      /* 已登记样本数 */
 static double  g_restore_sum = 0.0;    /* 样本总和 (ms, 供 throughput) */
@@ -121,6 +138,32 @@ static void add_restore_sample(double ms)
     g_restore_ms[g_ns_r++] = ms;
     g_restore_sum += ms;
 }
+
+/* ---- 内联 iqa (-q/-Q/-t): 解码还原像素上直接计算 (见文件头说明;
+ *      回退文件不进入打分样本, 在含 base 口径按无损计入) ---- */
+#define IQA_NMETHODS 2                            /* [0]=psnr [1]=ssim */
+static int    g_iqa_on[IQA_NMETHODS]      = {0, 0};
+static double *g_iqa_scores[IQA_NMETHODS] = {NULL, NULL};  /* 每图分值 */
+static size_t g_iqa_ns[IQA_NMETHODS]      = {0, 0};
+static long   g_total_imgs = 0;              /* -t 数据集总图片数 */
+static char   g_iqa_tpl[BENCH_PATH_MAX * 2] = "";  /* -Q 输出路径模板 */
+
+/* 方法表: 阈值/分段/完美值与 iqa 工具及 iqa.sh 完全一致
+ *   psnr: 失真 < 20 dB; 较差 < 30, 中等 [30,40), 达标 >= 40; 完美 100 (封顶)
+ *   ssim: 失真 < 0.8;   较差 < 0.9, 中等 [0.9,0.95), 达标 >= 0.95; 完美 1 */
+typedef struct {
+    const char *name;
+    double      distort_thr;       /* 失真阈值 (低于即失真, 不入箱线图) */
+    const char *distort_disp;      /* 阈值显示文本 (与 iqa.sh 输出一致) */
+    double      mid_thr, good_thr; /* 质量分段界 */
+    double      perfect;           /* 完全一致分值 (= 含 base 口径无损常量) */
+    const char *perfect_disp;      /* 完美值显示 (注: 行用) */
+    const char *unit;
+} iqa_meta_t;
+static const iqa_meta_t IQA_META[IQA_NMETHODS] = {
+    { "psnr", 20.0, "20 dB", 30.0, 40.0, 100.0, "100 dB", " dB" },
+    { "ssim",  0.8, "0.8",   0.9,  0.95,  1.0,  "1",      ""    },
+};
 
 /* ============================================================
  *  文件整体读入 (失败返回 -1, 缓冲由调用方 free)
@@ -147,37 +190,22 @@ static int read_whole_file(const char *path, uint8_t **buf_out, size_t *len_out)
 }
 
 /* ============================================================
- *  文件整体写出 (含父目录创建)
+ *  iqa 计分: 解码还原像素 Y 平面 vs 原图解码 Y 平面 (planes 布局 =
+ *  Y(n_y)+Cb+Cr 连续, 首段即 Y 平面, 与 image_t->data 一致)。
+ *  planes == NULL (回退文件) 不进入打分样本 —— 内容为原 JPEG 字节,
+ *  恢复 = 直接使用原文件, 语义即 base, 在含 base 口径按无损计入
  * ============================================================ */
-static int write_whole_file(const char *path, const uint8_t *buf, size_t len)
+static void iqa_score_record(const image_t *orig, const uint8_t *planes)
 {
-    char dir[BENCH_PATH_MAX * 2];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = '\0';
-        if (ensure_dir_exists(dir) != 0)
-            return -1;
+    if (planes == NULL)
+        return;
+    for (int m = 0; m < IQA_NMETHODS; m++) {
+        if (!g_iqa_on[m] || g_iqa_ns[m] >= g_cmp_total) continue;
+        g_iqa_scores[m][g_iqa_ns[m]] =
+            (m == 0) ? iqa_psnr(orig->data, planes, orig->width, orig->height)
+                     : iqa_ssim(orig->data, planes, orig->width, orig->height);
+        g_iqa_ns[m]++;
     }
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -1;
-    size_t written = fwrite(buf, 1, len, fp);
-    fclose(fp);
-    return written == len ? 0 : -1;
-}
-
-/* ============================================================
- *  恢复 jpg 输出路径: rel ("sub/x.jls") → <out>/sub/x.jpg
- *  (保留子目录结构, 与压缩端/原图 rel 一一对应)
- * ============================================================ */
-static int restore_out_path(const char *rel, char *out, size_t cap)
-{
-    const char *dot = strrchr(rel, '.');
-    size_t blen = (dot && bench_is_ext(rel, ".jls"))
-                  ? (size_t)(dot - rel) : strlen(rel);
-    if (blen == 0) return -1;
-    int n = snprintf(out, cap, "%s/%.*s.jpg", g_restore_dir, (int)blen, rel);
-    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
 }
 
 /* ============================================================
@@ -408,20 +436,24 @@ static void compare_and_accumulate(const char *rel, const image_t *orig,
     g_zero_y   += zero_y;
     g_zero_all += zero_all;
     g_compare_ok++;
+
+    /* ---- 内联 iqa (-q): 解码还原像素 Y 平面 vs 原图解码 Y 平面;
+     * 回退文件 (planes == NULL) 不打分, 语义即 base (见 iqa_score_record) */
+    iqa_score_record(orig, planes);
 }
 
 /* ============================================================
  *  单个 .jls 处理: 读取 → 分派 (回退 / JPLS) → 与原图比较
- *  (-o 模式下重编码落盘并登记恢复时延样本: 样本 = (读取+解析+解码)
- *  与 (重编码+落盘) 两段之和, 原图解码与 |Δ| 比较不计时, 口径与
- *  bench_restore_recompress 一致)
+ *  恢复时延样本 (-r) = (读取 + 解析 + 三平面解码) 一段, 即 "得到重
+ *  编码前解码还原像素" 为止 —— 原图解码 / |Δ| 比较 / iqa 不计时,
+ *  无重编码与落盘; 回退文件不实测 (按 0ms 计入 [含 base] 口径)
  *  返回 0 成功 (完成比较或全零记录), -1 失败 (解码/解析错误)
  * ============================================================ */
 static int process_one(const bench_ent_t *e)
 {
     const char *rel = e->rel;
 
-    double t0 = g_restore_dir[0] ? bench_now_ms() : 0.0;   /* 计时段 1 起 */
+    double t0 = g_restore_ms ? bench_now_ms() : 0.0;   /* 计时段起 */
 
     uint8_t *data = NULL;
     size_t   size = 0;
@@ -523,7 +555,12 @@ static int process_one(const bench_ent_t *e)
     memcpy(planes + n_y, cb_plane, n_c);
     memcpy(planes + n_y + n_c, cr_plane, n_c);
     free(y_plane); free(cb_plane); free(cr_plane);
-    double t_dec = g_restore_dir[0] ? bench_now_ms() : 0.0;   /* 段 1 止 */
+    g_jpls_ok++;   /* JPLS 被压缩图解码成功 (iqa 口径的恢复图片数) */
+
+    /* ---- 时延采样: 此刻 = 得到重编码前解码还原像素的时刻 (原图解码
+     * / |Δ| 比较 / iqa 均在此之后, 不计入时延) ---- */
+    if (g_restore_ms)
+        add_restore_sample(bench_now_ms() - t0);
 
     /* ---- 原图解码 (计时外) + 维度校验 + |Δ| 比较 ---- */
     char orig_path[BENCH_PATH_MAX * 2];
@@ -543,10 +580,10 @@ static int process_one(const bench_ent_t *e)
                    orig->chroma_width != (int)cw ||
                    orig->chroma_height != (int)ch) {
             /* 维度校验: 同一张图的解码/还原必然一致, 不一致 = 产物与
-             * 原图错配 → 跳过比较, 也不产出恢复 jpg (口径同 compare_fail) */
+             * 原图错配 → 跳过比较 (口径同 compare_fail) */
             g_compare_fail++;
             fprintf(stderr, "[bench] 像素维度不匹配 (还原 %ux%u/%ux%u vs 原图 "
-                            "%dx%d/%dx%d), 跳过比较与落盘: %s\n",
+                            "%dx%d/%dx%d), 跳过比较: %s\n",
                     w, h, cw, ch,
                     orig->width, orig->height,
                     orig->chroma_width, orig->chroma_height, rel);
@@ -564,30 +601,9 @@ static int process_one(const bench_ent_t *e)
         compare_and_accumulate(rel, orig, planes);
     if (orig) image_destroy(orig);
 
-    /* -o 落盘 (计时段 2): 用头部保存的原 JPEG head (量化表 + 采样因子)
-     * 与 jpeg_q 重编码, 与 method_jpegls_restore 端到端产物一致 (重编码
-     * 的像素二次损失只影响落盘 jpg 供 iqa, |Δ| 统计始终取重编码之前的
-     * 解码像素) */
-    double t_wr = g_restore_dir[0] ? bench_now_ms() : 0.0;    /* 段 2 起 */
-    if (g_restore_dir[0]) {
-        char out_path[BENCH_PATH_MAX * 2];
-        uint8_t *jpg_out = NULL;
-        size_t   jpg_len = 0;
-        if (restore_out_path(rel, out_path, sizeof(out_path)) != 0 ||
-            jpeg_encode_pixels_with_quality(planes, planes + n_y, planes + n_y + n_c,
-                                            w, h, cw, ch,
-                                            data + JPEGLS_HEADER_SIZE, head_len,
-                                            (int)jpeg_q, 0,
-                                            &jpg_out, &jpg_len) != 0 ||
-            !jpg_out || jpg_len == 0 ||
-            write_whole_file(out_path, jpg_out, jpg_len) != 0) {
-            g_write_fail++;
-            fprintf(stderr, "[bench] 恢复 jpg 落盘失败: %s\n", rel);
-        }
-        free(jpg_out);   /* jpeg_mem_dest 分配的缓冲 (libjpeg malloc 语义) */
-    }
-    if (g_restore_dir[0])
-        add_restore_sample((t_dec - t0) + (bench_now_ms() - t_wr));
+    /* 跳过重编码与落盘: 统计口径止于重编码前解码还原像素, 编码/写盘
+     * 纯属开销; jpeg_q 仅为格式字段, 不再使用 */
+    (void)jpeg_q;
 
     free(planes);
     free(data);
@@ -688,13 +704,6 @@ static int save_summary(const char *path, double wall_s)
     fprintf(f, "fallback_count=%zu\n", g_fallback);
     fprintf(f, "compare_ok=%zu\n", g_compare_ok);
     fprintf(f, "compare_fail=%zu\n", g_compare_fail);
-    if (g_restore_dir[0]) {
-        fprintf(f, "# 恢复 jpg 落盘 (同一次解码重编码, 供 iqa, 仅被压缩图;\n");
-        fprintf(f, "# |Δ| 统计取重编码之前解码像素, 不受落盘影响; 回退文件\n");
-        fprintf(f, "# 不落盘 —— 内容即原 JPEG 字节, 恢复 = 直接使用原文件)\n");
-        fprintf(f, "restore_dir=%s\n", g_restore_dir);
-        fprintf(f, "write_fail=%zu\n", g_write_fail);
-    }
     fprintf(f, "wall_s=%.2f\n", wall_s);
     fprintf(f, "# [像素级 | Y 平面] (全部成功比较图聚合)\n");
     if (have_y)   save_pix_block(f, "y_", &sy);
@@ -732,6 +741,8 @@ static int restore_summary_save(const char *path,
         return -1;
     }
     fprintf(f, "# bench_abs_delta_jpegls 恢复时延统计 (单位: ms, 全部按所有样本计算)\n");
+    fprintf(f, "# 时延口径: 止于得到重编码前解码还原像素 (无重编码与落盘, 不含\n");
+    fprintf(f, "#           原图解码 / |Δ| 统计 / iqa); wall_s/总耗时含统计与 iqa 开销\n");
     if (b_with) {
         fprintf(f, "# [含 base] 时延分位含回退文件 (保留原 JPEG 字节, 恢复 = 直接\n");
         fprintf(f, "# 使用原文件, 各计 0ms 样本, 张数见 fallback_count)\n");
@@ -758,17 +769,251 @@ static void print_pix_line(const char *tag, const abs_pix_stats_t *s)
            s->median, s->q3, s->p99, s->vmax, s->zero_ratio);
 }
 
+/* ============================================================
+ *  内联 iqa 输出 (-q): 文件格式与 iqa.sh 汇总一致 (头部说明 +
+ *  均值/质量分段 + 两节箱线图数据), 计算已在解码循环内逐图完成。
+ *  口径: 打分样本 = JPLS 被压缩图 (回退文件不打分); 恢复图片数 =
+ *  g_jpls_ok (同旧流程恢复目录只含被压缩图), base = 总图片数 -
+ *  恢复图片数, 含 base 口径按无损计入 (同 iqa.sh -b 反推)
+ * ============================================================ */
+
+/* 线性插值分位数 (升序数组; 与 numpy type-7 / iqa.sh awk 一致) */
+static double iqa_arr_pct(const double *v, size_t n, double q)
+{
+    if (n == 0) return 0.0;
+    if (n == 1) return v[0];
+    double pos = (double)(n - 1) * q;
+    size_t i = (size_t)pos;
+    if (i + 1 >= n) return v[n - 1];
+    double frac = pos - (double)i;
+    return v[i] + frac * (v[i + 1] - v[i]);
+}
+
+/* 非失真统计一段 (v 升序; nb>0 时并入 nb 个无损常量 bv 后统计) */
+static void iqa_stats_block(FILE *f, const double *v, size_t n,
+                            long nb, double bv, const char *unit,
+                            const char *label)
+{
+    size_t nt = n + (nb > 0 ? (size_t)nb : 0);
+    fprintf(f, "%s\n", label);
+    if (nt == 0) {
+        fprintf(f, "  无非失真样本, 无法计算箱线图统计\n");
+        return;
+    }
+    double *m = NULL;
+    if (nb > 0) {
+        m = malloc(nt * sizeof(double));
+        if (!m) {
+            fprintf(f, "    (内存分配失败, 略)\n");
+            return;
+        }
+        if (n > 0)
+            memcpy(m, v, n * sizeof(double));
+        for (long i = 0; i < nb; i++) m[n + (size_t)i] = bv;
+        qsort(m, nt, sizeof(double), bench_dbl_cmp);
+        v = m;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < nt; i++) sum += v[i];
+    fprintf(f, "    最大值    : %.4f%s\n", v[nt - 1], unit);
+    fprintf(f, "    最小值    : %.4f%s\n", v[0], unit);
+    fprintf(f, "    1%%分位    : %.4f%s\n", iqa_arr_pct(v, nt, 0.01), unit);
+    fprintf(f, "    10%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.10), unit);
+    fprintf(f, "    25%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.25), unit);
+    fprintf(f, "    中位值    : %.4f%s\n", iqa_arr_pct(v, nt, 0.50), unit);
+    fprintf(f, "    75%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.75), unit);
+    fprintf(f, "    90%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.90), unit);
+    fprintf(f, "    99%%分位   : %.4f%s\n", iqa_arr_pct(v, nt, 0.99), unit);
+    fprintf(f, "    平均值    : %.4f%s\n", sum / (double)nt, unit);
+    free(m);
+}
+
+static int save_iqa_file(const char *path, int mi, double wall_s)
+{
+    const iqa_meta_t *md = &IQA_META[mi];
+    const size_t ns = g_iqa_ns[mi];
+
+    /* base 图数 (含 base 口径): 总图片数 - JPLS 恢复图片数 (同 iqa.sh -b) */
+    long base_n = 0;
+    if (g_total_imgs > 0) {
+        long b = g_total_imgs - (long)g_jpls_ok;
+        base_n = b > 0 ? b : 0;
+    }
+
+    /* 零打分样本 (如 NEAR=0 全部回退, 无 JPLS 被压缩图) 不视为错误:
+     * 含 base 口径仍有意义 (base 全部按无损计入), 照常写出 iqa 文件;
+     * 仅当连 base 都没有 (未给 -t 或总数为 0) 时跳过输出 (非致命) */
+    if (ns == 0 && base_n == 0) {
+        fprintf(stderr, "[bench] iqa (%s): 无打分样本且无 base 图 (未给 -t 或"
+                        "总图片数为 0), 跳过输出: %s\n", md->name, path);
+        return 0;
+    }
+
+    /* 升序副本 (psnr > 100 dB 封顶为 100, 与 iqa.sh 一致); 失真样本恒为
+     * 前缀段 (封顶只影响 >100 的值, 不落入失真区间), 失真值明细直接取之 */
+    double *sorted = NULL;
+    if (ns > 0) {
+        sorted = malloc(ns * sizeof(double));
+        if (!sorted) {
+            fprintf(stderr, "[bench] iqa (%s): 内存分配失败\n", md->name);
+            return -1;
+        }
+        for (size_t i = 0; i < ns; i++) {
+            double s = g_iqa_scores[mi][i];
+            sorted[i] = (mi == 0 && s > 100.0) ? 100.0 : s;
+        }
+        qsort(sorted, ns, sizeof(double), bench_dbl_cmp);
+    }
+    size_t k = 0;                       /* 失真样本数 (sorted 前缀段) */
+    while (k < ns && sorted[k] < md->distort_thr) k++;
+    const size_t nd = ns - k;           /* 非失真样本数 (口径一) */
+
+    /* 汇总计数 (原值口径, 与 iqa 工具一致): 均值/质量分段/完全一致 */
+    double sum_all = 0.0, sum_np = 0.0;
+    size_t np_cnt = 0, bad = 0, mid_cnt = 0, good_cnt = 0, perfect_cnt = 0;
+    for (size_t i = 0; i < ns; i++) {
+        double s = g_iqa_scores[mi][i];
+        sum_all += s;
+        if (s < md->mid_thr)            bad++;
+        else if (s < md->good_thr)      mid_cnt++;
+        else                            good_cnt++;
+        if (s >= md->perfect - 1e-9 && s <= md->perfect + 1e-9) perfect_cnt++;
+        else { sum_np += s; np_cnt++; }
+    }
+
+    /* 输出父目录不存在则创建 (调用方通常已建, 此处兜底) */
+    {
+        char dir[BENCH_PATH_MAX * 2];
+        snprintf(dir, sizeof(dir), "%s", path);
+        char *slash = strrchr(dir, '/');
+        if (slash && slash != dir) {
+            *slash = '\0';
+            ensure_dir_exists(dir);
+        }
+    }
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[bench] iqa (%s) 输出打开失败: %s\n", md->name, path);
+        free(sorted);
+        return -1;
+    }
+
+    fprintf(f, "\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  IQA 评估 (重编码前解码还原像素直评, 不落盘恢复图)\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  方法:        %s\n", md->name);
+    fprintf(f, "  input 目录:  %s (jls 数据集; 解码还原像素直接评估)\n", g_cmp_dir);
+    fprintf(f, "  original 目录: %s\n", g_orig_dir);
+    fprintf(f, "  文件数量:    %zu\n", g_jpls_ok);
+    if (g_total_imgs > 0) {
+        fprintf(f, "  base 图数:   %ld (仅作 base 的回退图 (保留原 JPEG 字节) 与未压缩图,\n",
+                base_n);
+        fprintf(f, "               按无损计入含 base 口径; 来源: -t %ld (总图片数) - "
+                   "%zu (JPLS 恢复图片数) = %ld)\n",
+                g_total_imgs, g_jpls_ok, base_n);
+    } else {
+        fprintf(f, "  base 图数:   未指定总图片数 (-t), 按 base 0 张计 (两节箱线图数据相同)\n");
+    }
+    fprintf(f, "============================================================\n");
+    fprintf(f, "\n\n");
+    if (ns > 0) {
+        fprintf(f, "  均值 (全部 %zu 文件): %.4f%s\n", ns, sum_all / (double)ns, md->unit);
+        if (np_cnt > 0)
+            fprintf(f, "  均值 (排除 %zu 张完全一致, %zu 文件): %.4f%s\n",
+                    perfect_cnt, np_cnt, sum_np / (double)np_cnt, md->unit);
+        else
+            fprintf(f, "  排除完全一致后无差异样本\n");
+    } else {
+        fprintf(f, "  均值 (全部 0 文件): N/A (无打分样本: 全部 .jls 为回退文件"
+                   " —— 未真正压缩, 无失真)\n");
+        fprintf(f, "  排除完全一致后无差异样本\n");
+    }
+    fprintf(f, "  质量分段:\n");
+    fprintf(f, "    较差 (%s < %.2f)          : %zu 张\n", md->name, md->mid_thr, bad);
+    fprintf(f, "    中等 (%.2f ≤ %s < %.2f) : %zu 张\n",
+            md->mid_thr, md->name, md->good_thr, mid_cnt);
+    fprintf(f, "    达标 (%s ≥ %.2f)         : %zu 张\n", md->name, md->good_thr, good_cnt);
+    fprintf(f, "  完全一致 (等于 %.2f): %zu 张\n", md->perfect, perfect_cnt);
+
+    /* ---- 口径一: 仅被压缩 (JPLS) 图 ---- */
+    fprintf(f, "\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  箱线图数据 (失真区域按固定阈值划分, 非离群点算法)\n");
+    fprintf(f, "============================================================\n");
+    if (mi == 0)
+        fprintf(f, "  注: psnr > 100 dB 的样本按 100 dB 计入统计\n");
+    fprintf(f, "  失真值 (%s < %s) : %zu 张\n", md->name, md->distort_disp, k);
+    if (k > 0) {
+        fprintf(f, "  失真值明细 (共 %zu 张, 升序, 供作图标记):\n", k);
+        for (size_t i = 0; i < k; i++)
+            fprintf(f, "    %.4f\n", sorted[i]);
+    } else {
+        fprintf(f, "  失真值明细: 无\n");
+    }
+    if (nd > 0) {
+        fprintf(f, "  非失真样本: %zu 张\n", nd);
+        iqa_stats_block(f, sorted + k, nd, 0, 0.0, md->unit, "  非失真统计:");
+    } else {
+        fprintf(f, "  无非失真样本, 无法计算箱线图统计\n");
+    }
+
+    /* ---- 口径二: 另计 base 图 (base 完全无损, 按无损常量计入) ---- */
+    fprintf(f, "\n");
+    fprintf(f, "============================================================\n");
+    fprintf(f, "  箱线图数据 (含 base 口径: base 图按无损计入)\n");
+    fprintf(f, "============================================================\n");
+    if (base_n > 0) {
+        if (mi == 0)
+            fprintf(f, "  注: psnr > 100 dB 的样本按 100 dB 计入统计 (base 图无损, 不受影响)\n");
+        fprintf(f, "  注: base 图 %ld 张按无损计入: %s = %s\n",
+                base_n, md->name, md->perfect_disp);
+    } else {
+        fprintf(f, "  注: base 图 0 张, 本节统计与上一节相同\n");
+    }
+    if (g_total_imgs > 0)
+        fprintf(f, "  base 图数来源: -t %ld (总图片数) - %zu (JPLS 恢复图片数) = %ld\n",
+                g_total_imgs, g_jpls_ok, base_n);
+    else
+        fprintf(f, "  base 图数来源: 未指定总图片数 (-t), 按 base 0 张计\n");
+    fprintf(f, "  失真值 (%s < %s) : %zu 张 (与上一节相同, base 无损不计失真)\n",
+            md->name, md->distort_disp, k);
+    if (nd + (size_t)base_n > 0) {
+        fprintf(f, "  非失真样本: %zu 张 (非base %zu 张 + base %ld 张)\n",
+                nd + (size_t)base_n, nd, base_n);
+        iqa_stats_block(f, sorted + k, nd, base_n, md->perfect, md->unit,
+                        "  含 base 统计:");
+    } else {
+        fprintf(f, "  无非失真样本, 无法计算箱线图统计\n");
+    }
+
+    /* ---- 总运行时间 (iqa.sh 尾段格式) ---- */
+    fprintf(f, "\n");
+    if (wall_s < 60.0)
+        fprintf(f, "  总运行时间  : %.2f 秒\n", wall_s);
+    else
+        fprintf(f, "  总运行时间  : %d 分 %.1f 秒\n",
+                (int)(wall_s / 60.0), fmod(wall_s, 60.0));
+    fprintf(f, "\n");
+
+    free(sorted);
+    fclose(f);
+    return 0;
+}
+
 static void usage(void)
 {
     printf("用法: bin/bench_abs_delta_jpegls -d <jls目录|单个.jls> -i <原图数据集目录>\n"
-           "          [-o <恢复jpg输出目录> [-r <时延summary>]] [-s <summary>]\n"
-           "          [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>]\n"
+           "          [-r <时延summary>] [-s <summary>] [-c <逐图csv>]\n"
+           "          [-g <直方图csv>] [-w <预热遍数>]\n"
+           "          [-q <iqa方法>[,...]] [-Q <iqa输出路径模板>] [-t <总图片数>]\n"
            "  逐 .jls 三平面 JPEG-LS 解码, 在重编码之前解码还原像素上统计与\n"
            "  原图的 |Δ| 分布 (像素级直方图 + 按图箱线图); 回退文件按全零差量\n"
-           "  纳入分布; -o 指定时用同一次解码额外落盘恢复 jpg (重编码产物,\n"
-           "  与端到端恢复一致, 供 iqa; 仅被压缩图, 回退文件不落盘) 并按\n"
-           "  bench_restore_recompress 口径计时, -r 输出含 base / 不含 base\n"
-           "  两段恢复时延 summary (格式同 bench_restore_pxdedup)\n");
+           "  纳入分布; 跳过重编码与落盘, -r 输出含 base / 不含 base 两段恢复\n"
+           "  时延 summary (止于得到解码还原像素, 格式同 bench_restore_pxdedup),\n"
+           "  -q 在解码还原像素 Y 平面上直接计算 iqa (仅 psnr|ssim, 回退文件\n"
+           "  不打分, 在含 base 口径按无损计入)\n");
     exit(0);
 }
 
@@ -777,22 +1022,55 @@ int main(int argc, char *argv[])
     setup_omp_threads();
 
     const char *input = NULL, *orig = NULL;
-    const char *restore_out = NULL, *restore_sum = NULL;
+    const char *restore_sum = NULL;
     const char *sum = NULL, *csv = NULL, *hist = NULL;
+    const char *iqa_raw = NULL, *iqa_tpl = NULL;
     int warm = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) input = argv[++i];
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) orig = argv[++i];
-        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) restore_out = argv[++i];
         else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) restore_sum = argv[++i];
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) sum = argv[++i];
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) csv = argv[++i];
         else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) hist = argv[++i];
         else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) warm = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-q") == 0 && i + 1 < argc) iqa_raw = argv[++i];
+        else if (strcmp(argv[i], "-Q") == 0 && i + 1 < argc) iqa_tpl = argv[++i];
+        else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) g_total_imgs = atol(argv[++i]);
         else usage();
     }
-    if (!input || !orig || warm < 0) usage();
+    if (!input || !orig || warm < 0 || g_total_imgs < 0) usage();
+
+    /* 解析 -q iqa 方法 (仅 psnr|ssim) */
+    if (iqa_raw) {
+        char buf[BENCH_PATH_MAX];
+        snprintf(buf, sizeof(buf), "%s", iqa_raw);
+        for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+            int known = 0;
+            for (int m = 0; m < IQA_NMETHODS; m++) {
+                if (strcasecmp(tok, IQA_META[m].name) == 0) {
+                    g_iqa_on[m] = 1;
+                    known = 1;
+                    break;
+                }
+            }
+            if (!known) {
+                fprintf(stderr, "[bench] 不支持的 iqa 方法 '%s' (仅 psnr|ssim: "
+                                "alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级"
+                                "直评流程不兼容)\n", tok);
+                return 1;
+            }
+        }
+    }
+    if (g_iqa_on[0] || g_iqa_on[1]) {
+        if (!iqa_tpl || !strstr(iqa_tpl, "%s")) {
+            fprintf(stderr, "[bench] 指定 -q 时必须给 -Q <输出路径模板> "
+                            "(含 %%s, 以方法名代入)\n");
+            return 1;
+        }
+        snprintf(g_iqa_tpl, sizeof(g_iqa_tpl), "%s", iqa_tpl);
+    }
 
     struct stat st;
     if (stat(input, &st) != 0) {
@@ -805,15 +1083,8 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[bench] 原图目录不可访问: %s\n", orig);
         return 1;
     }
-    if (restore_out &&
-        (snprintf(g_restore_dir, sizeof(g_restore_dir), "%s", restore_out) >=
-             (int)sizeof(g_restore_dir) ||
-         ensure_dir_exists(g_restore_dir) != 0)) {
-        fprintf(stderr, "[bench] 恢复输出目录不可用: %s\n", restore_out);
-        return 1;
-    }
-    if (restore_sum && !g_restore_dir[0]) {
-        fprintf(stderr, "[bench] -r 需要 -o (恢复时延在落盘模式下计时)\n");
+    if (snprintf(g_cmp_dir, sizeof(g_cmp_dir), "%s", input) >= (int)sizeof(g_cmp_dir)) {
+        fprintf(stderr, "[bench] jls 目录路径过长: %s\n", input);
         return 1;
     }
 
@@ -838,9 +1109,16 @@ int main(int argc, char *argv[])
            input, g_cmp_total, g_orig_dir);
     printf("[bench] 口径: 三平面解码还原像素 (重编码之前) vs 原图 |Δ|;\n"
            "[bench]       回退文件 (保留原 JPEG 字节) 按全零差量纳入分布\n");
-    if (g_restore_dir[0])
-        printf("[bench] 恢复 jpg 落盘: %s (同一次解码重编码, 供 iqa, 仅被压缩图;\n"
-               "[bench]       回退文件不落盘, |Δ| 统计不受落盘影响)\n", g_restore_dir);
+    printf("[bench] 跳过重编码与落盘 (不产出恢复 jpg)\n");
+    if (restore_sum)
+        printf("[bench] 恢复时延: 止于得到重编码前解码还原像素 (不含原图解码/统计/iqa),\n"
+               "[bench]       回退文件不实测, 按 0ms 计入含 base 口径\n");
+    if (g_iqa_on[0] || g_iqa_on[1])
+        printf("[bench] 内联 iqa (%s%s%s): 重编码前解码还原像素 Y 平面 vs 原图解码 "
+               "Y 平面, 不落盘恢复图\n",
+               g_iqa_on[0] ? "psnr" : "",
+               (g_iqa_on[0] && g_iqa_on[1]) ? "+" : "",
+               g_iqa_on[1] ? "ssim" : "");
 
     if (warm > 0) {
         for (int w = 0; w < warm; w++) {
@@ -860,10 +1138,19 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[bench] 样本缓冲分配失败\n");
         return 1;
     }
-    if (g_restore_dir[0]) {
+    if (restore_sum) {
         g_restore_ms = malloc(g_cmp_total * sizeof(double));
         if (!g_restore_ms) {
             fprintf(stderr, "[bench] 时延样本缓冲分配失败\n");
+            return 1;
+        }
+    }
+    for (int m = 0; m < IQA_NMETHODS; m++) {
+        if (!g_iqa_on[m]) continue;
+        g_iqa_scores[m] = malloc(g_cmp_total * sizeof(double));
+        if (!g_iqa_scores[m]) {
+            fprintf(stderr, "[bench] iqa (%s) 分值缓冲分配失败\n",
+                    IQA_META[m].name);
             return 1;
         }
     }
@@ -913,10 +1200,10 @@ int main(int argc, char *argv[])
 
     char near_str[512];
     near_values_str(near_str, sizeof(near_str));
-    printf("[bench] 解码: ok %zu / fail %zu (回退 %zu); 比较: ok %zu / fail %zu; "
-           "落盘失败 %zu; 总耗时 %.1fs\n",
-           g_restore_ok, g_restore_fail, g_fallback,
-           g_compare_ok, g_compare_fail, g_write_fail, wall_s);
+    printf("[bench] 解码: ok %zu / fail %zu (回退 %zu, JPLS %zu); 比较: ok %zu / "
+           "fail %zu; 总耗时 %.1fs\n",
+           g_restore_ok, g_restore_fail, g_fallback, g_jpls_ok,
+           g_compare_ok, g_compare_fail, wall_s);
 
     /* ---- 汇总输出 ---- */
     abs_pix_stats_t sy, sall;
@@ -940,13 +1227,13 @@ int main(int argc, char *argv[])
         bench_box_free(&b);
     }
 
-    /* ---- 恢复时延 (-o 落盘模式): 含 base / 不含 base 两段口径 (格式与
-     * bench_restore_pxdedup 一致) —— [含 base] 样本 = JPLS 实测 + 回退
-     * 文件 0ms (保留原 JPEG 字节, 恢复 = 直接使用原文件, 时延实为 0);
-     * [不含 base] 仅 JPLS 实测。total_* 与 throughput 为实测汇总 (仅被
-     * 压缩图) ---- */
+    /* ---- 恢复时延 (-r): 含 base / 不含 base 两段口径 (格式与
+     * bench_restore_pxdedup 一致) —— 时延样本止于得到解码还原像素;
+     * [含 base] 样本 = JPLS 实测 + 回退文件 0ms (保留原 JPEG 字节,
+     * 恢复 = 直接使用原文件, 时延实为 0); [不含 base] 仅 JPLS 实测。
+     * total_* 与 throughput 为实测汇总 (仅被压缩图) ---- */
     if (g_restore_ms) {
-        int fail = (int)(g_restore_fail + g_write_fail);
+        int fail = (int)g_restore_fail;
         bench_box_t box_with, box_without;
         int have_without = (g_ns_r > 0) &&
                            bench_box_compute(g_restore_ms, g_ns_r, &box_without) == 0;
@@ -973,7 +1260,7 @@ int main(int argc, char *argv[])
                                      have_without ? &box_without : NULL,
                                      fail, g_ns_r,
                                      g_restore_sum / 1e3) == 0)
-                printf("[bench] 恢复时延统计: %s (含 base / 不含 base 两段)\n",
+                printf("[bench] 恢复时延统计 (得到像素为止): %s (含 base / 不含 base 两段)\n",
                        restore_sum);
             else
                 rc = 1;
@@ -981,6 +1268,20 @@ int main(int argc, char *argv[])
         if (have_with)    bench_box_free(&box_with);
         if (have_without) bench_box_free(&box_without);
         free(with);
+    }
+
+    /* ---- 内联 iqa 输出 (-q): 逐方法一份, 路径模板 %s = 方法名 ---- */
+    for (int m = 0; m < IQA_NMETHODS; m++) {
+        if (!g_iqa_on[m]) continue;
+        char path[BENCH_PATH_MAX * 2];
+        snprintf(path, sizeof(path), g_iqa_tpl, IQA_META[m].name);
+        if (save_iqa_file(path, m, wall_s) == 0)
+            printf("[bench] iqa (%s): %zu 图%s, 输出 %s\n",
+                   IQA_META[m].name, g_iqa_ns[m],
+                   g_iqa_ns[m] == 0 ? " (全部为回退文件, 仅含 base 口径)" : "",
+                   path);
+        else
+            rc = 1;
     }
 
     if (sum) {
@@ -992,6 +1293,8 @@ int main(int argc, char *argv[])
 
     free(g_s_mean_y); free(g_s_max_y); free(g_s_p99_y);
     free(g_s_mean_all); free(g_s_max_all);
-    /* 解码失败 / 落盘失败 / 无有效统计样本时以非 0 退出 (实验脚本 set -e 感知) */
-    return (rc != 0 || g_restore_fail > 0 || g_write_fail > 0) ? 1 : 0;
+    free(g_restore_ms);
+    for (int m = 0; m < IQA_NMETHODS; m++) free(g_iqa_scores[m]);
+    /* 解码失败 / 无有效统计样本时以非 0 退出 (实验脚本 set -e 感知) */
+    return (rc != 0 || g_restore_fail > 0) ? 1 : 0;
 }

@@ -54,11 +54,20 @@
  *
  * 用法:
  *   bin/bench_abs_delta -d <cmp数据集目录|单个.cmp> -i <原图数据集目录> \
- *       [-l] [-r <时延summary>] [-s <summary>] [-c <逐图csv>] \
+ *       [-l|-j] [-b <回退保留原图张数>] [-r <时延summary>] \
+ *       [-C <时延逐样本csv>] [-s <summary>] [-c <逐图csv>] \
  *       [-g <直方图csv>] [-w <预热遍数>] \
  *       [-q <iqa方法>[,<iqa方法>]] [-Q <iqa输出路径模板>] [-t <总图片数>]
  *
- *   -r 时延统计: 恢复时延 (ms) 箱线图统计, 止于得到还原像素
+ *   -l/.jls:    收集 .jls 有损 base (--base-codec jpegls 模式): 三平面
+ *               CharLS 冷解码 vs 原图, |Δ| 与 cmp 同池计入非base 分布,
+ *               iqa 正常打分, 时延实测归入 [仅 jls] 段
+ *   -j/.jxl:    收集 .jxl 无损 base (--jxl-base 模式): JXL 解码还原字节
+ *               与原图逐位一致, 不参与 |Δ| 统计, iqa 按无损常量精确计入,
+ *               时延实测归入 [仅 jxl] 段
+ *   -r 时延统计: 恢复时延 (ms) 箱线图统计, 止于得到还原像素; -b 张数以
+ *               0ms 样本计入 [含 base] 口径 (回退保留原图); -C 输出逐样本
+ *               明细 csv ("cmp,depth,rep,ms", 与 bench_restore 一致)
  *   -q/-Q/-t:   -q iqa 方法 (仅 psnr|ssim; alex/vgg/squeeze 需落盘恢复图
  *               + torch, 与像素级直评流程不兼容); -Q 输出路径模板 (%s =
  *               方法名代入, 如 ".../iqa_results/q10/%s/summary.txt");
@@ -92,6 +101,7 @@ extern double iqa_ssim(const uint8_t *a, const uint8_t *b, int w, int h);
 static char g_orig_dir[BENCH_PATH_MAX];        /* -i 原图数据集根目录 */
 static char g_cmp_dir[BENCH_PATH_MAX];         /* cmp 数据集目录 (iqa 输出说明用) */
 static int  g_jls_mode = 0;                    /* -l: 收集并统计 .jls 有损 base */
+static int  g_jxl_mode = 0;                    /* -j: 收集 .jxl 无损 base (解码实测时延, iqa 满分) */
 
 /* ---- 计数 ---- */
 static size_t g_cmp_total     = 0;  /* 收集到的 cmp 数 */
@@ -101,6 +111,7 @@ static size_t g_restore_fail  = 0;  /* restore_run 失败 */
 static size_t g_compare_ok    = 0;  /* 完成逐像素比较 */
 static size_t g_compare_fail  = 0;  /* 原图缺失/解码失败/维度不匹配 */
 static size_t g_compare_dct   = 0;  /* 产物既无像素也无 DCT (异常), 跳过 */
+static size_t g_jxl_ok        = 0;  /* .jxl 无损 base 解码成功 (-j) */
 
 /* ---- 聚合直方图 (值域 [0,255], 像素级精确统计的依据) ---- */
 static uint64_t g_hist_y[256];    /* Y 平面 */
@@ -119,18 +130,28 @@ static double *g_s_mean_all  = NULL;
 static double *g_s_max_all   = NULL;
 static size_t  g_ns          = 0;
 
-/* ---- 恢复时延样本 (-r 登记, 口径见文件头: 止于得到还原产物) ---- */
-static double *g_restore_ms  = NULL;   /* 逐图样本 (main 按 cmp 总数分配) */
-static size_t  g_ns_r        = 0;      /* 已登记样本数 */
-static double  g_restore_sum = 0.0;    /* 样本总和 (ms, 供 throughput) */
+/* ---- 恢复时延样本 (-r 登记, 口径见文件头: 止于得到还原产物) ----
+ * 实测样本分两类: cmp 逐图冷恢复 (钩子入口采样) 与 base 产物图 (.jls/
+ * .jxl 冷解码), 后者另入归因数组供 [仅 jls/jxl] 段; 回退保留原图不实测,
+ * 按 -b 张数以 0ms 样本计入 [含 base] 口径 */
+static double *g_restore_ms  = NULL;   /* 全部实测样本 (cmp + base 产物图) */
+static double *g_ms_art      = NULL;   /* 仅 base 产物图样本 (-l: .jls / -j: .jxl) */
+static size_t  g_ns_r        = 0;      /* 全部实测样本数 */
+static size_t  g_ns_art      = 0;      /* base 产物图样本数 */
+static double  g_restore_sum = 0.0;    /* 全部实测样本总和 (ms, 供 throughput) */
 static double  g_img_t0      = 0.0;    /* main 每图恢复前设置 (钩子采样基准) */
+static long    g_base_imgs   = 0;      /* -b 回退保留原图张数 (0ms 计入含 base) */
+static FILE   *g_lcsvf       = NULL;   /* -C 时延逐样本 csv (main 打开, 逐样本追加) */
+static int     g_fail_art    = 0;      /* base 产物图解码失败数 (归因段 fail) */
 
-static void add_restore_sample(double ms)
+static void add_restore_sample(double ms, int is_art)
 {
     if (!g_restore_ms || g_ns_r >= bench_nents)
         return;
     g_restore_ms[g_ns_r++] = ms;
     g_restore_sum += ms;
+    if (is_art && g_ms_art && g_ns_art < bench_nents)
+        g_ms_art[g_ns_art++] = ms;
 }
 
 /* ---- 内联 iqa (-q/-Q/-t): 钩子内在重编码前还原像素上直接计算 ---- */
@@ -163,6 +184,7 @@ static const iqa_meta_t IQA_META[IQA_NMETHODS] = {
  * 入口回传的 rel_path 只有 basename, 丢失子目录后原图回溯必然失败 */
 static int g_cur_depth = 0;
 static const char *g_cur_rel = NULL;
+static int g_cur_is_art = 0;   /* 当前条目为 base 产物图 (.jls/.jxl, 归因段) */
 
 /* 逐图明细 CSV (main 打开, 钩子内逐图追加) */
 static FILE *g_csvf = NULL;
@@ -326,9 +348,15 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
         zero_record = 1;
     }
 
-    /* 时延采样 (第一件事): 此刻 = 得到重编码前还原产物的时刻 */
-    if (g_restore_ms)
-        add_restore_sample(bench_now_ms() - g_img_t0);
+    /* 时延采样 (第一件事): 此刻 = 得到重编码前还原产物的时刻。
+     * .jls base 由主循环直调本钩子 (g_cur_is_art = 1), 归入
+     * [仅 jls] 归因段 */
+    if (g_restore_ms) {
+        double ms = bench_now_ms() - g_img_t0;
+        add_restore_sample(ms, g_cur_is_art);
+        if (g_lcsvf)
+            fprintf(g_lcsvf, "%s,%d,%d,%.3f\n", rel, g_cur_depth, 1, ms);
+    }
 
     char orig_path[BENCH_PATH_MAX * 2];
     if (resolve_orig_path(rel, orig_path, sizeof(orig_path)) != 0) {
@@ -781,17 +809,144 @@ static int save_iqa_file(const char *path, int mi, double wall_s)
     return 0;
 }
 
+/* ============================================================
+ *  恢复时延 summary (-r): 复刻 bench_restore 同构结构
+ *    默认模式: [含 base] + [不含 base] 两段 (与 bench_restore 一致);
+ *    -j/-l 模式: 三段 ([含 base] / [不含 base] nonbase_ 前缀 /
+ *    [仅 jls|jxl] jls_|jxl_ 前缀归因段) + cmp_images/<art>_images/
+ *    fallback_images 键。
+ *  时延口径: 止于得到重编码前还原产物 (无重编码与落盘, 不含原图解码
+ *  / |Δ| 统计 / iqa); wall_s/总耗时含统计与 iqa 开销
+ * ============================================================ */
+static void ad_depth_hist_save(FILE *f)
+{
+    size_t hist[AD_CHAIN_MAX_DEPTH + 2];
+    memset(hist, 0, sizeof(hist));
+    size_t unk = 0;
+    for (size_t i = 0; i < bench_nents; i++) {
+        int d = bench_ents[i].depth;
+        if (d < 0) { unk++; continue; }
+        size_t slot = (size_t)d;
+        if (slot > AD_CHAIN_MAX_DEPTH + 1) slot = AD_CHAIN_MAX_DEPTH + 1;
+        hist[slot]++;
+    }
+    fprintf(f, "chain_depth_unknown=%zu\n", unk);
+    for (int d = 0; d <= AD_CHAIN_MAX_DEPTH + 1; d++)
+        if (hist[d])
+            fprintf(f, "chain_depth_%d=%zu\n", d, hist[d]);
+}
+
+static int save_latency_summary(const char *path, double wall_s)
+{
+    const int    fail_total   = (int)g_restore_fail;
+    const size_t base_samples = (g_base_imgs > 0) ? (size_t)g_base_imgs : 0;
+
+    bench_box_t b_all, b_with, b_art;
+    int have_all = (g_ns_r > 0) &&
+                   bench_box_compute(g_restore_ms, g_ns_r, &b_all) == 0;
+    int have_art = (g_jls_mode || g_jxl_mode) && g_ns_art > 0 && g_ms_art &&
+                   bench_box_compute(g_ms_art, g_ns_art, &b_art) == 0;
+    int have_with = 0;
+    double *with = NULL;
+    if (g_ns_r + base_samples > 0)
+        with = malloc((g_ns_r + base_samples) * sizeof(double));
+    if (with) {
+        if (g_ns_r > 0)
+            memcpy(with, g_restore_ms, g_ns_r * sizeof(double));
+        for (size_t i = 0; i < base_samples; i++)
+            with[g_ns_r + i] = 0.0;   /* 回退保留原图: 恢复时延实为 0 */
+        have_with = bench_box_compute(with, g_ns_r + base_samples, &b_with) == 0;
+    }
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[bench] 时延 summary 打开失败: %s\n", path);
+        free(with);
+        if (have_all)  bench_box_free(&b_all);
+        if (have_with) bench_box_free(&b_with);
+        if (have_art)  bench_box_free(&b_art);
+        return -1;
+    }
+
+    if (g_jls_mode || g_jxl_mode) {
+        const char *art   = g_jls_mode ? "jls" : "jxl";
+        const char *apre  = g_jls_mode ? "jls_" : "jxl_";
+        const char *akey  = g_jls_mode ? "jls_images" : "jxl_images";
+        const char *model = g_jls_mode ? "--base-codec jpegls 模式"
+                                       : "--jxl-base 模式";
+        fprintf(f, "# bench_restore 箱线图统计 (%s, 单位: ms,"
+                   " 全部按所有样本计算)\n", model);
+        fprintf(f, "# 时延口径: 止于得到重编码前还原产物 (无重编码与落盘,"
+                   " 不含原图解码/统计/iqa); wall_s/总耗时含统计与 iqa 开销\n");
+        fprintf(f, "# [含 base] 全体 = cmp + %s 实测样本 + 回退保留原图"
+                   " (计 0ms); chain_depth/total_*/throughput 为实测汇总"
+                   " (cmp+%s, 不含 0ms 样本)\n", art, art);
+        if (have_with)
+            bench_box_save_block(f, &b_with, "", fail_total, wall_s);
+        ad_depth_hist_save(f);
+        fprintf(f, "total_time_s=%.2f\n", wall_s);
+        fprintf(f, "total_images=%zu\n", g_ns_r);
+        fprintf(f, "cmp_images=%zu\n", g_ns_r - g_ns_art);
+        fprintf(f, "%s=%zu\n", akey, g_ns_art);
+        fprintf(f, "fallback_images=%ld\n", g_base_imgs > 0 ? g_base_imgs : 0);
+        fprintf(f, "throughput_imgs_per_s=%.3f\n",
+                wall_s > 0.0 ? (double)g_ns_r / wall_s : 0.0);
+        fprintf(f, "# [不含 base] 非base 图 (cmp + %s) 全部实测的单图恢复时延"
+                   " (键名加 nonbase_ 前缀; 链根为 .%s 的样本含链上 base 解码)\n",
+                art, art);
+        if (have_all)
+            bench_box_save_block(f, &b_all, "nonbase_", fail_total, wall_s);
+        fprintf(f, "# [仅 %s] 仅 .%s base 图的解码恢复时延 (读文件+解码,"
+                   " 键名加 %s 前缀; 归因段)\n", art, art, apre);
+        if (have_art)
+            bench_box_save_block(f, &b_art, apre, g_fail_art, wall_s);
+    } else {
+        fprintf(f, "# bench_restore 箱线图统计 (单位: ms, 全部按所有样本计算)\n");
+        fprintf(f, "# [含 base] 时延分位含仅作 base 的未压缩图 (计 0ms); "
+                   "时延口径: 止于得到重编码前还原产物 (无重编码与落盘)\n");
+        if (have_with)
+            bench_box_save_block(f, &b_with, "", fail_total, wall_s);
+        ad_depth_hist_save(f);
+        fprintf(f, "total_time_s=%.2f\n", wall_s);
+        fprintf(f, "total_images=%zu\n", g_ns_r);
+        fprintf(f, "throughput_imgs_per_s=%.3f\n",
+                wall_s > 0.0 ? (double)g_ns_r / wall_s : 0.0);
+        fprintf(f, "# [不含 base] 仅被压缩 cmp 的单图恢复时延 "
+                   "(旧版口径, 键名加 nonbase_ 前缀)\n");
+        if (have_all)
+            bench_box_save_block(f, &b_all, "nonbase_", fail_total, wall_s);
+    }
+    fclose(f);
+
+    if (have_with)
+        bench_box_print_tag("含 base", &b_with, base_samples, fail_total, wall_s);
+    if (have_art) {
+        bench_box_print_tag(g_jls_mode ? "仅 jls" : "仅 jxl", &b_art,
+                            0, g_fail_art, wall_s);
+    }
+    free(with);
+    if (have_all)  bench_box_free(&b_all);
+    if (have_with) bench_box_free(&b_with);
+    if (have_art)  bench_box_free(&b_art);
+    return 0;
+}
+
 static void usage(void)
 {
     printf("用法: bin/bench_abs_delta -d <cmp目录|单个.cmp> -i <原图数据集目录>\n"
-           "          [-l] [-r <时延summary>] [-s <summary>] [-c <逐图csv>]\n"
+           "          [-l|-j] [-b <回退保留原图张数>] [-r <时延summary>]\n"
+           "          [-C <时延逐样本csv>] [-s <summary>] [-c <逐图csv>]\n"
            "          [-g <直方图csv>] [-w <预热遍数>]\n"
            "          [-q <iqa方法>[,...]] [-Q <iqa输出路径模板>] [-t <总图片数>]\n"
            "  恢复逐 cmp 执行, 在重编码前内存还原像素上统计与原图的 |Δ| 分布\n"
            "  (像素级直方图 + 按图箱线图); 跳过重编码与落盘, -r 输出恢复时延\n"
-           "  (止于得到还原像素), -q 在还原像素 Y 平面上直接计算 iqa (仅 psnr|ssim)\n"
+           "  (止于得到还原像素, 含 base/不含 base 两段; -j/-l 三段附归因),\n"
+           "  -C 输出时延逐样本明细, -q 在还原像素 Y 平面上直接计算 iqa\n"
+           "  (仅 psnr|ssim)\n"
            "  -l 收集 .jls 有损 base (--base-codec jpegls 模式): 三平面 CharLS\n"
-           "  冷解码 vs 原图, |Δ| 与 cmp 同池计入非base 口径分布\n");
+           "  冷解码 vs 原图, |Δ| 与 cmp 同池计入非base 口径分布\n"
+           "  -j 收集 .jxl 无损 base (--jxl-base 模式): JXL 解码还原字节与原图\n"
+           "  逐位一致, 不参与 |Δ| 统计, iqa 按无损常量计入, 时延实测归因段\n");
     exit(0);
 }
 
@@ -800,7 +955,7 @@ int main(int argc, char *argv[])
     setup_omp_threads();
 
     const char *input = NULL, *orig = NULL;
-    const char *restore_sum = NULL;
+    const char *restore_sum = NULL, *lat_csv = NULL;
     const char *sum = NULL, *csv = NULL, *hist = NULL;
     const char *iqa_raw = NULL, *iqa_tpl = NULL;
     int warm = 0;
@@ -809,7 +964,10 @@ int main(int argc, char *argv[])
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) input = argv[++i];
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) orig = argv[++i];
         else if (strcmp(argv[i], "-l") == 0) g_jls_mode = 1;
+        else if (strcmp(argv[i], "-j") == 0) g_jxl_mode = 1;
+        else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) g_base_imgs = atol(argv[++i]);
         else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) restore_sum = argv[++i];
+        else if (strcmp(argv[i], "-C") == 0 && i + 1 < argc) lat_csv = argv[++i];
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) sum = argv[++i];
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) csv = argv[++i];
         else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) hist = argv[++i];
@@ -819,7 +977,8 @@ int main(int argc, char *argv[])
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) g_total_imgs = atol(argv[++i]);
         else usage();
     }
-    if (!input || !orig || warm < 0 || g_total_imgs < 0) usage();
+    if (!input || !orig || warm < 0 || g_total_imgs < 0 || g_base_imgs < 0 ||
+        (g_jls_mode && g_jxl_mode)) usage();
 
     /* 解析 -q iqa 方法 (仅 psnr|ssim) */
     if (iqa_raw) {
@@ -869,7 +1028,8 @@ int main(int argc, char *argv[])
 
     /* ---- 收集 cmp (bench_common: mtime 新→旧, rel 保留子目录结构);
      * -l 模式同时收集 .jls 有损 base (--base-codec jpegls), 与 cmp
-     * 同池进入非base |Δ| 统计 ---- */
+     * 同池进入非base |Δ| 统计; -j 模式收集 .jxl 无损 base (不参与
+     * |Δ| 统计, 时延实测 + iqa 满分) ---- */
     if (S_ISREG(st.st_mode)) {
         if (bench_push_single_file(input, ".cmp") != 0) return 1;
     } else if (S_ISDIR(st.st_mode)) {
@@ -880,6 +1040,8 @@ int main(int argc, char *argv[])
     }
     if (g_jls_mode && S_ISDIR(st.st_mode))
         bench_collect(input, "", ".jls");
+    if (g_jxl_mode && S_ISDIR(st.st_mode))
+        bench_collect(input, "", ".jxl");
     bench_sort_ents();
     for (size_t i = 0; i < bench_nents; i++)
         g_jls_total += bench_is_ext(bench_ents[i].rel, ".jls") ? 1 : 0;
@@ -891,9 +1053,10 @@ int main(int argc, char *argv[])
     }
 
     /* ---- 链层回溯 (静态读头部, 与统计无关, 失败记 -1);
-     * .jls base 无差量父代, 恒第 1 层 ---- */
+     * .jls/.jxl base 无差量父代, 恒第 1 层 ---- */
     for (size_t i = 0; i < bench_nents; i++) {
-        if (bench_is_ext(bench_ents[i].rel, ".jls"))
+        if (bench_is_ext(bench_ents[i].rel, ".jls") ||
+            bench_is_ext(bench_ents[i].rel, ".jxl"))
             bench_ents[i].depth = 1;
         else
             bench_ents[i].depth = ad_chain_depth_walk(bench_ents[i].abs, 0);
@@ -907,6 +1070,9 @@ int main(int argc, char *argv[])
     if (g_jls_mode)
         printf("[bench] .jls 有损 base: %zu 个 (三平面冷解码 vs 原图, 同池统计)\n",
                g_jls_total);
+    if (g_jxl_mode)
+        printf("[bench] .jxl 无损 base: 解码还原字节与原图逐位一致"
+               " (不参与 |Δ| 统计, iqa 满分, 时延实测)\n");
     printf("[bench] 口径: 重编码前内存还原像素 vs 原图 |Δ|; DCT_SUB 无损产物\n"
            "[bench]       (auto/dct 模式) 直接记全零差量\n");
     printf("[bench] 跳过重编码与落盘 (不产出恢复 jpg)\n");
@@ -946,9 +1112,18 @@ int main(int argc, char *argv[])
     }
     if (restore_sum) {
         g_restore_ms = malloc(bench_nents * sizeof(double));
-        if (!g_restore_ms) {
+        g_ms_art     = malloc(bench_nents * sizeof(double));
+        if (!g_restore_ms || !g_ms_art) {
             fprintf(stderr, "[bench] 时延样本缓冲分配失败\n");
             return 1;
+        }
+        if (lat_csv) {
+            g_lcsvf = fopen(lat_csv, "w");
+            if (!g_lcsvf) {
+                fprintf(stderr, "[bench] 时延逐样本 CSV 打开失败: %s\n", lat_csv);
+                return 1;
+            }
+            fprintf(g_lcsvf, "cmp,depth,rep,ms\n");
         }
     }
     for (int m = 0; m < IQA_NMETHODS; m++) {
@@ -983,6 +1158,9 @@ int main(int argc, char *argv[])
     for (size_t i = 0; i < bench_nents; i++) {
         g_cur_depth = bench_ents[i].depth;
         g_cur_rel   = bench_ents[i].rel;
+        /* base 产物图 (.jls/.jxl) 标记: 时延样本归入 [仅 jls/jxl] 归因段 */
+        g_cur_is_art = (bench_is_ext(bench_ents[i].rel, ".jls") ||
+                        bench_is_ext(bench_ents[i].rel, ".jxl")) ? 1 : 0;
         /* 时延采样基准: 钩子入口时刻 - 本时刻 = "得到还原产物"为止 */
         g_img_t0    = bench_now_ms();
 
@@ -993,7 +1171,7 @@ int main(int argc, char *argv[])
             size_t jls_len = 0;
             uint8_t *jls = jxl_read_file(bench_ents[i].abs, &jls_len);
             if (!jls) {
-                g_restore_fail++;
+                g_restore_fail++; g_fail_art++;
                 fprintf(stderr, "[bench] .jls 读取失败, 跳过: %s\n",
                         bench_ents[i].abs);
                 continue;
@@ -1001,25 +1179,25 @@ int main(int argc, char *argv[])
             uint8_t *planes = NULL, *head = NULL;
             int w = 0, h = 0, cw = 0, ch = 0;
             size_t head_len = 0;
-            double a = bench_now_ms();
             int rc = jpegls_decode_tri(jls, jls_len, &planes, &w, &h, &cw, &ch,
                                        &head, &head_len);
             g_free(jls);
             if (rc != 0) {
-                g_restore_fail++;
+                g_restore_fail++; g_fail_art++;
                 fprintf(stderr, "[bench] .jls 解码失败, 跳过: %s\n",
                         bench_ents[i].abs);
                 continue;
             }
-            double decode_ms = bench_now_ms() - a;
 
             /* 解码平面 → image_t 视图 (钩子按 image 语义比较; data 布局
-             * Y+Cb+Cr 连续, 与 image_create 分配一致) */
+             * Y+Cb+Cr 连续, 与 image_create 分配一致)。时延由钩子在入口
+             * 采样 (g_img_t0 起 = 读文件 + 解码 + 视图组装), 归入
+             * [仅 jls] 归因段 */
             image_t *img = image_create(w, h, cw, ch);
             if (!img) {
                 free(planes);
                 g_free(head);
-                g_restore_fail++;
+                g_restore_fail++; g_fail_art++;
                 fprintf(stderr, "[bench] .jls 像素视图分配失败: %s\n",
                         bench_ents[i].abs);
                 continue;
@@ -1031,8 +1209,48 @@ int main(int argc, char *argv[])
             abs_delta_hook(bench_ents[i].rel, img, NULL);
             image_destroy(img);
             g_restore_ok++;
-            if (g_restore_ms)
-                add_restore_sample(decode_ms);   /* 时延 = 解码 (比较在钩子, 不计) */
+            continue;
+        }
+
+        /* ---- .jxl 无损 base (-j): JXL 解码还原原始 JPEG 字节流, 与原图
+         * 逐字节一致 —— 不参与 |Δ| 统计 (|Δ| ≡ 0), iqa 按无损常量精确
+         * 计入; 时延 = 读文件 + JXL 解码 (实测, 归入 [仅 jxl] 归因段);
+         * depth 恒第 1 层 ---- */
+        if (g_jxl_mode && bench_is_ext(bench_ents[i].rel, ".jxl")) {
+            double a0 = bench_now_ms();
+            size_t jxl_len = 0;
+            uint8_t *jxl = jxl_read_file(bench_ents[i].abs, &jxl_len);
+            if (!jxl) {
+                g_restore_fail++; g_fail_art++;
+                fprintf(stderr, "[bench] .jxl 读取失败, 跳过: %s\n",
+                        bench_ents[i].abs);
+                continue;
+            }
+            uint8_t *jpeg = NULL;
+            size_t   jpeg_len = 0;
+            int rc = jxl_decode_to_jpeg(jxl, jxl_len, &jpeg, &jpeg_len);
+            g_free(jxl);
+            if (rc != 0) {
+                g_restore_fail++; g_fail_art++;
+                fprintf(stderr, "[bench] .jxl 解码失败, 跳过: %s\n",
+                        bench_ents[i].abs);
+                continue;
+            }
+            free(jpeg);   /* 字节流与原图逐位一致, 无需落盘/比较 */
+            double dec_ms = bench_now_ms() - a0;
+
+            g_restore_ok++;
+            g_jxl_ok++;
+            for (int m = 0; m < IQA_NMETHODS; m++) {
+                if (!g_iqa_on[m] || g_iqa_ns[m] >= bench_nents) continue;
+                g_iqa_scores[m][g_iqa_ns[m]++] = IQA_META[m].perfect;
+            }
+            if (g_restore_ms) {
+                add_restore_sample(dec_ms, 1);
+                if (g_lcsvf)
+                    fprintf(g_lcsvf, "%s,%d,%d,%.3f\n",
+                            bench_ents[i].rel, bench_ents[i].depth, 1, dec_ms);
+            }
             continue;
         }
 
@@ -1094,20 +1312,19 @@ int main(int argc, char *argv[])
         bench_box_free(&b);
     }
 
-    /* ---- 恢复时延 (-r): 样本 = 钩子入口采样 (得到还原产物为止, 不含
-     * 原图解码 / |Δ| 统计 / iqa, 无重编码与落盘) ---- */
-    if (g_restore_ms && g_ns_r > 0) {
-        bench_box_t rbox;
-        if (bench_box_compute(g_restore_ms, g_ns_r, &rbox) == 0) {
-            bench_box_print(&rbox, (int)g_restore_fail, g_restore_sum / 1e3);
-            if (restore_sum) {
-                if (bench_box_save(restore_sum, &rbox, (int)g_restore_fail,
-                                   g_ns_r, g_restore_sum / 1e3) == 0)
-                    printf("[bench] 恢复时延统计 (得到像素为止): %s\n", restore_sum);
-                else
-                    rc = 1;
-            }
-            bench_box_free(&rbox);
+    /* ---- 恢复时延 (-r): 样本 = 钩子入口/解码完成采样 (得到还原产物为止,
+     * 不含原图解码 / |Δ| 统计 / iqa, 无重编码与落盘); -j/-l 三段口径 ---- */
+    if (g_restore_ms) {
+        if (g_lcsvf) {
+            fclose(g_lcsvf);
+            g_lcsvf = NULL;
+            printf("[bench] 时延逐样本明细: %s\n", lat_csv);
+        }
+        if (restore_sum) {
+            if (save_latency_summary(restore_sum, wall_s) == 0)
+                printf("[bench] 恢复时延统计 (得到像素为止): %s\n", restore_sum);
+            else
+                rc = 1;
         }
     }
 
@@ -1132,7 +1349,7 @@ int main(int argc, char *argv[])
 
     free(g_s_mean_y); free(g_s_max_y); free(g_s_p99_y);
     free(g_s_mean_all); free(g_s_max_all);
-    free(g_restore_ms);
+    free(g_restore_ms); free(g_ms_art);
     for (int m = 0; m < IQA_NMETHODS; m++) free(g_iqa_scores[m]);
     /* 恢复失败 / 无有效统计样本时以非 0 退出 (实验脚本 set -e 感知) */
     return (rc != 0 || g_restore_fail > 0) ? 1 : 0;
