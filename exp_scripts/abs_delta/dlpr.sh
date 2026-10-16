@@ -1,22 +1,25 @@
 #!/bin/bash
 #
 # dlpr_abs_delta 实验: dlpr (DLPR) 恢复像素绝对差量分布
-#   逐质量等级 (recompress 运行时 -q, 整轮只编译一次) x 逐数据集
-#   (compress (dlpr) -> dlpr_abs_delta.py 统计)
+#   逐质量等级 (recompress 运行时 -q, 整轮只编译一次) x 逐数据集:
+#   compress (dlpr) -> dlpr_abs_delta.py 统计 -> bench restore+IQA 合并
 #
 # 每轮 (每个质量等级 x 每个数据集) 对同一份压缩产物完整产出四类统计:
 #   compress_results   压缩实验日志 (exp_results/<时间>+dlpr.txt 拷贝)
 #   abs_delta_results  重编码前像素 |Δ| 分布 + 重编码前 PSNR (dlpr_abs_delta.py:
 #                      JPEG 重编码前的内存还原像素, 不落盘恢复 jpg, 不掺重编码损失)
-#   restore_results    bench 恢复时延箱线图统计 (恢复 jpg 落盘)
-#   iqa_results        恢复 jpg vs 原图 iqa (端到端口径, 与 realworld/dlpr.sh 同口径)
-# -q 为 iqa 方法: psnr|ssim|alex|vgg|squeeze|diff (逗号分隔可两个, 必须);
+#   restore_results    bench 恢复时延箱线图统计 (restore+IQA 合并模式:
+#                      时延 = 读 .dlpr + 解码, 不含 JPEG 编码与落盘)
+#   iqa_results        还原像素 vs 原图 iqa (与 restore 合并进同一 bench,
+#                      解出 RGB 后不重编码、不落盘立刻打分, 不掺重编码损失)
+# -q 为 iqa 方法: psnr|ssim|alex|vgg|squeeze (逗号分隔可多个, 必须);
 # 质量等级填脚本顶部 QUALITIES 数组 (0=ll 无损, 1-5=nll tau=q), 逐档全跑
-#   - 要测 PSNR 有两种口径: (a) 端到端 (恢复 jpg vs 原图, 含 JPEG 重编码
-#     二次损失, iqa 为灰度口径) 用 realworld/dlpr.sh -q psnr; (b) 重编码
-#     前纯重建口径由本实验输出 (summary 的 psnr_rgb/psnr_y, 定义同
-#     iqa_psnr.c: MAX=255, mse=0 按 100 dB 封顶; psnr_y 与 iqa 灰度口径
-#     同域可对照, 差异即重编码二次损失)
+#   - 要测 PSNR 有两种口径: (a) 重编码前纯重建口径由本实验输出 (abs_delta
+#     summary 的 psnr_rgb/psnr_y 与 bench 内置 iqa psnr 同为不掺 JPEG
+#     重编码损失的口径; 定义同 iqa_psnr.c: MAX=255, mse=0 按 100 dB 封顶,
+#     iqa psnr 为灰度口径, psnr_y 与其同域可对照); (b) 端到端 (恢复 jpg
+#     vs 原图, 含 JPEG 重编码二次损失) 用 realworld/dlpr.sh -q psnr,
+#     与本实验的差值即重编码二次损失
 #   - 差量在 YCbCr 域统计 (口径与 abs_delta/mlic.sh、bench_abs_delta 完全
 #     同源, 三方法的 y_/all_ 可直接对照): 主口径为亮度 Y 平面 (y_), 另有
 #     Cb/Cr 与 Y+Cb+Cr 合并 (all_) 三段
@@ -43,9 +46,9 @@
 #     <项目根>/exp_results/<时间>+dlpr.txt, 压缩完成后拷贝最新一份
 #
 # 用法:
-#   exp_scripts/abs_delta/dlpr.sh [-q <质量|IQA方法>[,...]] [-d <数据集名>[,<数据集名>...]] [-f]
+#   exp_scripts/abs_delta/dlpr.sh [-q <iqa方法>[,...]] [-d <数据集名>[,<数据集名>...]] [-f]
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
-#   例: -q psnr  (每档自动产出 压缩/abs_delta/恢复/iqa 四类统计)
+#   例: -q psnr  (每档自动产出 压缩/abs_delta/恢复+iqa 统计)
 #
 # 可选数据集 (-d, 逗号分隔多个, all = 全部, 均为 data/make_tiny_dataset.py 构建的
 # 小数据集):
@@ -58,16 +61,17 @@
 #   <数据集>/compress/                          dlpr 压缩输出 (.dlpr, 递归保留数据集
 #                                               子目录结构; 上一轮产物可覆盖: 与本轮
 #                                               质量一致则复用, 否则清空重压, -f 强制)
-#   <数据集>/dlpr/compress_results/q<质量>/      压缩实验日志 (run.log + exp_results 最新统计)
-#   <数据集>/restore/                           bench 恢复输出 (每轮清空重建, 仅当轮 iqa 消费)
-#   <数据集>/dlpr/restore_results/q<质量>.txt    bench 恢复时延箱线图 summary
-#   <数据集>/dlpr/iqa_results/<方法>/q<质量>.txt iqa 评估输出 (每方法一份)
+#   <数据集>/dlpr/compress_results/q<质量>/      压缩实验日志 (run.log + exp_results 最新统计
+#                                               + round.conf 本轮压缩产物计数)
+#   <数据集>/dlpr/restore_results/q<质量>.txt    bench 恢复时延箱线图 (读文件+解码)
+#   <数据集>/dlpr/iqa_results/<方法>/q<质量>.txt iqa summary (每方法一份)
+#   <数据集>/dlpr/iqa_results/<方法>/q<质量>.csv iqa 逐图分值 (rel,passthrough,值)
 #   <数据集>/dlpr/abs_delta_results/q<质量>/
 #     summary.txt    |Δ| 分布统计 (Y/Cb/Cr/Y+Cb+Cr 四段像素级 + 按图三段箱线图
 #                    + PSNR (rgb/y), key=value)
 #     per_image.csv  逐图明细 (rel,w,h,pixels,mean/max/P99 x Y/Cb/Cr/全平面, 非零率)
 #     hist.csv       |Δ| 直方图 (abs_diff,count_y,count_cb,count_cr,count_all, 0..255 全行)
-#     analyze.log    统计脚本完整输出
+#     analyze.log   统计脚本完整输出 (0 个 .dlpr 的轮次跳过统计, 此处记跳过原因)
 #   (results 统计结果之上套一层方法目录 dlpr/, 后续其他方法并列放
 #     <数据集>/<方法>/ 下, 互不覆盖; 无 restore/ 目录 —— 不落盘恢复 jpg)
 #
@@ -75,6 +79,8 @@
 #   EXP_DIR               结果根目录 (默认: 当前工作目录)
 #   AI_PYTHON             统计脚本使用的 Python (默认取 recompress/Makefile 的
 #                         AI_PYTHON, 需带 torch/numpy/Pillow)
+#   IQA_PYTHON            LPIPS 类指标 Python (默认同 AI_PYTHON, 需
+#                         torch/torchvision/lpips)
 #   CUDA_VISIBLE_DEVICES  未设置时自动选空闲显存最多的卡 (与 realworld/dlpr.sh 一致)
 
 set -euo pipefail
@@ -92,7 +98,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # 依次测试的质量等级 (数组): 0=DLPR_ll 无损, 1-5=DLPR_nll (tau=q)
 #   iqa 模式 (-q 给方法名) 逐档测试本数组; 统计模式 (-q 给数字) 的默认值
-QUALITIES=(4)
+QUALITIES=(1 2 3 4 5 0)
 FORCE_COMPRESS=0                      # 1 = 强制重跑压缩 (-f, 清空 <数据集>/compress)
 
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
@@ -116,6 +122,8 @@ declare -A DATASET_PATHS=(
 AI_PYTHON="${AI_PYTHON:-$(sed -n 's/^AI_PYTHON[[:space:]]*?*=[[:space:]]*//p' \
                             "${RECOMPRESS_MAKEFILE}" 2>/dev/null | head -n 1)}"
 AI_PYTHON="${AI_PYTHON:-python3}"
+# LPIPS 类 IQA 指标解释器 (默认与统计脚本一致)
+export IQA_PYTHON="${IQA_PYTHON:-${AI_PYTHON}}"
 
 # ==================== 函数定义 ====================
 
@@ -130,9 +138,9 @@ abspath() {
 usage() {
     echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]] [-f]"
     echo "选项:"
-    echo "  -q <iqa方法>  必须: psnr|ssim|alex|vgg|squeeze|diff, 逗号分隔可两个"
-    echo "                (每方法各跑一次 iqa); 质量等级填脚本顶部 QUALITIES"
-    echo "                数组 (当前: ${QUALITIES[*]})"
+    echo "  -q <iqa方法>  必须: psnr|ssim|alex|vgg|squeeze, 逗号分隔可多个"
+    echo "                (bench 内置, 每方法各出一份 summary+csv); 质量等级"
+    echo "                填脚本顶部 QUALITIES 数组 (当前: ${QUALITIES[*]})"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: all), 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
         echo "                ${ds} -> ${DATASET_PATHS[$ds]}"
@@ -142,10 +150,12 @@ usage() {
     echo "  -h            显示帮助"
     echo "说明: 方法固定 DLPR, 质量等级为运行时参数 (无需重编); 每轮对每个"
     echo "      数据集执行 compress -> abs_delta 统计 (重编码前 |Δ| 分布 + 重编码"
-    echo "      前 PSNR) -> restore (bench 时延) -> iqa (端到端口径), 四类统计一次跑全"
+    echo "      前 PSNR) -> bench restore+IQA 合并 (免编码 raw 模式: 时延 = 读"
+    echo "      .dlpr + 解码, 不含 JPEG 编码/落盘; 还原像素上立刻 iqa)"
     echo "环境变量:"
     echo "  EXP_DIR               结果根目录 (默认: 当前工作目录)"
     echo "  AI_PYTHON             统计脚本 Python (默认: recompress/Makefile 的 AI_PYTHON)"
+    echo "  IQA_PYTHON            LPIPS 类指标 Python (默认同 AI_PYTHON)"
     echo "  CUDA_VISIBLE_DEVICES  未设置时自动选空闲显存最多的卡"
     exit 0
 }
@@ -194,6 +204,11 @@ copy_newest_stats() {
 # 递归统计目录下 .dlpr 个数 (子目录全覆盖; 目录缺失/无文件时为 0)
 count_dlpr() {
     { find "$1" -type f -name '*.dlpr' 2>/dev/null || true; } | wc -l
+}
+
+# 递归统计目录下反压缩回退保留的原 JPEG 个数 (dlpr 自己的产物, 用于复用/防误删)
+count_fb_jpg() {
+    { find "$1" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) 2>/dev/null || true; } | wc -l
 }
 
 # 判断 compress 目录已有 .dlpr 是否为本轮质量的产物: 头部 (variant,tau) 与
@@ -259,22 +274,23 @@ shift $((OPTIND - 1))
 # 结果根目录: 默认当前工作目录 (可用环境变量 EXP_DIR 覆盖)
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
 
-# 解析 -q: iqa 方法 (必须), 逗号分隔可两个; 质量等级取配置区 QUALITIES 数组
+# 解析 -q: iqa 方法 (必须), 逗号分隔可多个; 质量等级取配置区 QUALITIES 数组
 IQA_METHODS=()
 if [ -z "${QUALITIES_RAW:-}" ]; then
-    echo "错误: 必须指定 IQA 方法 (-q): psnr|ssim|alex|vgg|squeeze|diff"
+    echo "错误: 必须指定 IQA 方法 (-q): psnr|ssim|alex|vgg|squeeze"
     exit 1
 fi
 IFS=',' read -r -a IQA_METHODS <<< "${QUALITIES_RAW}"
 for m in "${IQA_METHODS[@]}"; do
     case "${m}" in
-        psnr|ssim|alex|vgg|squeeze|diff) ;;
+        psnr|ssim|alex|vgg|squeeze) ;;
         *)
-            echo "错误: 未知 iqa 方法 '${m}' (支持: psnr|ssim|alex|vgg|squeeze|diff);"
+            echo "错误: 未知 iqa 方法 '${m}' (支持: psnr|ssim|alex|vgg|squeeze);"
             echo "      质量等级不通过 -q 传, 填在脚本顶部 QUALITIES 数组 (当前: ${QUALITIES[*]})"
             exit 1 ;;
     esac
 done
+IQA_JOINED="$(IFS=,; echo "${IQA_METHODS[*]}")"
 
 # 解析 -d: 逗号分隔展开为数组; 空或 "all" = 全部
 SELECTED_DATASETS=()
@@ -321,6 +337,18 @@ if ! "${AI_PYTHON}" -c 'import torch, numpy, PIL' > /dev/null 2>&1; then
     echo "      可用环境变量覆盖, 例如 AI_PYTHON=/path/to/python $0 ..."
     exit 1
 fi
+# LPIPS 类指标需要 IQA_PYTHON 带 torch/torchvision/lpips (按需校验)
+for m in "${IQA_METHODS[@]}"; do
+    case "${m}" in
+        alex|vgg|squeeze)
+            if ! "${IQA_PYTHON}" -c 'import torch, torchvision, lpips' > /dev/null 2>&1; then
+                echo "错误: IQA_PYTHON 不可用或缺少依赖 (需 torch/torchvision/lpips): ${IQA_PYTHON}"
+                echo "      指标 '${m}' 需要 LPIPS; 可用环境变量 IQA_PYTHON 指定解释器"
+                exit 1
+            fi
+            ;;
+    esac
+done
 
 # DLPR 模型 checkpoint 检查: 按本轮质量等级所需的变体逐个确认
 # (q=0 -> ckp_ll; q>=1 -> ckp_nll; 统计脚本加载失败的信息较深, 这里前置暴露)
@@ -339,7 +367,7 @@ mkdir -p "${EXP_DIR}"
 
 # GPU 自动选卡: 本机为多用户共享, 各卡占用与可见卡数随时变化, 写死卡号不可靠
 # —— 未显式指定 CUDA_VISIBLE_DEVICES 时自动选择当前空闲显存最多的卡;
-# 压缩与统计两阶段共用该卡 (DLPR 浮点一致性要求, 同 realworld/dlpr.sh)
+# 压缩/统计/bench 三阶段共用该卡 (DLPR 浮点一致性要求, 同 realworld/dlpr.sh)
 GPU_FREE_HINT=""
 if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
     if command -v nvidia-smi > /dev/null 2>&1; then
@@ -363,7 +391,7 @@ if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
     fi
 fi
 
-echo "iqa 方法: ${IQA_METHODS[*]}"
+echo "iqa 方法: ${IQA_METHODS[*]} (bench 内置, restore+IQA 合并)"
 echo "质量等级: ${QUALITIES[*]} (dlpr -q: 0=ll 无损, 1-5=nll tau=q)"
 echo "产出:     compress_results + abs_delta_results + restore_results + iqa_results"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
@@ -386,6 +414,9 @@ if [ ! -x "${RC_BIN}" ]; then
     exit 1
 fi
 
+# 记录 0 个 .dlpr (全部反压缩回退) 被跳过的 数据集 x 质量等级, 批跑结束回显
+SKIPPED_ROUNDS=()
+
 # ---- 外层: 质量等级循环 (运行时 -q, 再跑所有数据集) ----
 for qual in "${QUALITIES[@]}"; do
     echo ""
@@ -400,17 +431,15 @@ for qual in "${QUALITIES[@]}"; do
 
         # 各数据集专门目录: 压缩输出落 <数据集>/compress (不按质量分级以省空间,
         # -f 时每轮运行前清空重建); results 统计结果之上套方法目录 dlpr/
-        # (与其他方法结果并列, 互不覆盖), 内部按质量等级分一级
+        # (与其他方法结果并列, 互不覆盖), 内部按质量等级分一级;
+        # 无 restore/ 目录 —— 合并 bench 不落盘恢复图
         COMPRESS_OUT="${DS_DIR}/compress"
         COMPRESS_RESULTS="${DS_DIR}/dlpr/compress_results/q${qual}"
-        RESTORE_OUT="${DS_DIR}/restore"
         RESTORE_RESULTS="${DS_DIR}/dlpr/restore_results"
         IQA_RESULTS="${DS_DIR}/dlpr/iqa_results"
         RESULTS="${DS_DIR}/dlpr/abs_delta_results/q${qual}"
         mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" \
-                 "${RESTORE_OUT}" "${RESTORE_RESULTS}" "${IQA_RESULTS}"
-        for im in "${IQA_METHODS[@]}"; do mkdir -p "${IQA_RESULTS}/${im}"; done
-        mkdir -p "${RESULTS}"
+                 "${RESTORE_RESULTS}" "${IQA_RESULTS}" "${RESULTS}"
 
         echo ""
         echo "------------------------------------------------------------"
@@ -418,17 +447,27 @@ for qual in "${QUALITIES[@]}"; do
         echo "------------------------------------------------------------"
 
         # ---- [2/3] 压缩: 上一轮 compress/restore 产物可直接覆盖 —— 已有
-        # .dlpr 且 (variant,tau) 与本轮质量一致时复用, 否则清空重压 ----
+        # .dlpr 且 (variant,tau) 与本轮质量一致时复用; 全部反压缩回退的
+        # 轮次 (0 个 .dlpr) 没有文件头可校验, 按 round.conf 记录复用
+        # (重复运行同一质量不再白跑一轮压缩); 其余情况清空重压 ----
         n_dlpr="$(count_dlpr "${COMPRESS_OUT}")"
+        round_conf="${COMPRESS_RESULTS}/round.conf"
         if [ "${FORCE_COMPRESS}" -ne 1 ] && [ "${n_dlpr}" -gt 0 ] \
                 && compress_quality_match "${COMPRESS_OUT}" "${qual}"; then
             echo "[compress] ${ds} (质量: ${qual}) 复用已有 ${n_dlpr} 个 .dlpr (强制重跑用 -f)"
+        elif [ "${FORCE_COMPRESS}" -ne 1 ] && [ "${n_dlpr}" -eq 0 ] \
+                && [ -f "${round_conf}" ] \
+                && [ "$(kv "${round_conf}" q)" = "${qual}" ] \
+                && [ "$(kv "${round_conf}" dlpr)" = "0" ]; then
+            n_fb="$(count_fb_jpg "${COMPRESS_OUT}")"
+            echo "[compress] ${ds} (质量: ${qual}) 复用上一轮压缩结果: 0 个 .dlpr" \
+                 "(${n_fb} 张全部反压缩回退, 强制重跑用 -f)"
         else
             if [ "${FORCE_COMPRESS}" -eq 1 ]; then note=" [强制重跑]"; else note=" [覆盖上一轮产物]"; fi
             # 防误删: 目录里没有任何 .dlpr/.jpg 却非空 = 其他方法的压缩产物
             # (如 mlic 的 .mlic / compass 的 cmp), 不属于可覆盖的"上一轮 dlpr
             # 产物" (.jpg 为反压缩回退保留的原 JPEG, 是 dlpr 自己的产物)
-            n_fb="$(find "${COMPRESS_OUT}" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) 2>/dev/null | wc -l)"
+            n_fb="$(count_fb_jpg "${COMPRESS_OUT}")"
             if [ "${n_dlpr}" -eq 0 ] && [ "${n_fb}" -eq 0 ] && [ -n "$(ls -A "${COMPRESS_OUT}" 2>/dev/null)" ]; then
                 echo "错误: ${COMPRESS_OUT} 非空但没有 .dlpr (疑似其他方法的压缩产物)。"
                 echo "      dlpr 的上一轮产物可自动覆盖, 但不会静默清掉其他实验的产物;"
@@ -450,7 +489,33 @@ for qual in "${QUALITIES[@]}"; do
                 "${DS_PATH}" "${qual}"
             rm -f "${stats_marker}"
             n_dlpr="$(count_dlpr "${COMPRESS_OUT}")"
+            n_fb="$(count_fb_jpg "${COMPRESS_OUT}")"
+            # 记录本轮压缩产物计数: 0 个 .dlpr 时这是唯一的复用判据 (无文件头)
+            printf '# dlpr 本轮压缩结果 (脚本复用判据; 0 个 .dlpr 的轮次无文件头可校验)\nq=%s\ndlpr=%s\nfallback=%s\n' \
+                "${qual}" "${n_dlpr}" "${n_fb}" > "${round_conf}"
             echo "  压缩完成: ${n_dlpr} 个 .dlpr + ${n_fb} 个回退原 JPEG (统计: ${COMPRESS_RESULTS})"
+        fi
+
+        # ---- 0 个 .dlpr = 本轮全部反压缩回退 (每个 .dlpr 都不小于原 JPEG,
+        # 产物只剩回退保留的原 JPEG): 没有可解码的 .dlpr 样本, abs_delta 与
+        # restore+iqa 都无对象可测 —— 报告原因并跳过该 数据集 x 质量等级,
+        # 不终止整个批跑 (避免一个全回退的数据集把后面所有质量档/数据集
+        # 带走), 跳过的组合在结尾统一回显。
+        # 需要该数据集的结果: 提高质量等级 (tau 更大, .dlpr 更小) 后重跑,
+        # 或改用无损源 (PNG 版) 数据集 ----
+        if [ "${n_dlpr}" -eq 0 ]; then
+            echo "[dlpr] ${ds} (质量: ${qual}) 0 个 .dlpr: ${n_fb} 张全部反压缩回退" \
+                 "(压缩统计: ${COMPRESS_RESULTS})"
+            echo "       无 .dlpr 样本可统计/恢复, 跳过 abs_delta 与 restore+iqa"
+            rm -f "${RESULTS}/summary.txt" "${RESULTS}/per_image.csv" "${RESULTS}/hist.csv"
+            {
+                echo "[dlpr] 本轮跳过统计: 压缩产物 0 个 .dlpr, ${n_fb} 张全部反压缩回退"
+                echo "       (.dlpr 都不小于原 JPEG, 产物只有回退保留的原 JPEG)"
+                echo "       压缩统计: ${COMPRESS_RESULTS}/"
+                echo "       需要结果请提高质量等级 (tau 更大) 后重跑, 或改用 PNG 版数据集"
+            } > "${RESULTS}/analyze.log"
+            SKIPPED_ROUNDS+=("${ds} q=${qual} (${n_fb} 张全部反压缩回退)")
+            continue
         fi
 
         # ---- [3/3a] abs_delta 统计: 逐 .dlpr 解压出 JPEG 重编码前的 RGB 像素,
@@ -469,31 +534,40 @@ for qual in "${QUALITIES[@]}"; do
         print_abs_delta_stats "${RESULTS}/summary.txt"
         echo "  结果: ${RESULTS}/{summary.txt,per_image.csv,hist.csv,analyze.log}"
 
-        # ---- [3/3b] bench 恢复 (时延统计; -q 与压缩一致, 模型加载不进样本),
-        # 恢复 jpg 落盘供 iqa (每轮清空重建) ----
-        echo "[restore/bench] ${ds} (质量: ${qual})"
-        rm -rf "${RESTORE_OUT}"
-        mkdir -p "${RESTORE_OUT}"
+        # ---- [3/3b] bench restore+IQA 合并: 免编码 raw 模式 (解出 RGB 不
+        # 再 JPEG 编码、不落盘), 恢复时延 = 读 .dlpr + 解码 (模型加载不进
+        # 样本); IQA 直接在还原像素上逐图计算 (原图按魔数识别 PNG/JPEG),
+        # 回退原 JPEG 按无损满分计入 (passthrough 标记, 不计时延样本) ----
+        echo "[restore+iqa] ${ds} (质量: ${qual}, 指标: ${IQA_JOINED})"
+        IQA_PREFIX="${IQA_RESULTS}/q${qual}"
         "${BENCH_BIN}" -m dlpr_restore -q "${qual}" \
             -d "${COMPRESS_OUT}" \
-            -o "${RESTORE_OUT}" \
-            -s "${RESTORE_RESULTS}/q${qual}.txt"
+            -i "${DS_PATH}" \
+            -g "${IQA_JOINED}" \
+            -s "${RESTORE_RESULTS}/q${qual}.txt" \
+            -I "${IQA_PREFIX}" \
+            -C "${IQA_PREFIX}"
 
-        # ---- [3/3c] iqa: 恢复输出 vs 原始数据集, 每个方法各跑一次;
-        # -c 传 per_image.csv (abs_delta 统计登记的 .dlpr 清单, 与本轮压缩
-        # 同源): dlpr 恢复输出含回退保留的原 JPEG (恢复图片数 = 总图片数),
-        # iqa.sh 据此把回退图从 "不带 base" 口径剔除、按无损计入 "含 base" ----
+        # iqa 输出按方法归档: <方法>/q<质量>.txt (summary) + .csv (逐图)
         for im in "${IQA_METHODS[@]}"; do
-            echo "[iqa/${im}] ${ds} (质量: ${qual})"
-            "${EXP_SCRIPTS}/iqa.sh" -i "${RESTORE_OUT}" -o "${DS_PATH}" -m "${im}" \
-                -c "${RESULTS}/per_image.csv" > "${IQA_RESULTS}/${im}/q${qual}.txt" 2>&1
-            echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.txt"
+            mkdir -p "${IQA_RESULTS}/${im}"
+            mv "${IQA_PREFIX}_${im}.txt" "${IQA_RESULTS}/${im}/q${qual}.txt"
+            mv "${IQA_PREFIX}_${im}.csv" "${IQA_RESULTS}/${im}/q${qual}.csv"
+            echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.{txt,csv}"
         done
+        echo "  时延: ${RESTORE_RESULTS}/q${qual}.txt"
     done
 done
 
 echo ""
+if [ "${#SKIPPED_ROUNDS[@]}" -gt 0 ]; then
+    echo "以下 数据集 x 质量等级 压缩产物 0 个 .dlpr (全部反压缩回退), 已跳过统计:"
+    for s in "${SKIPPED_ROUNDS[@]}"; do
+        echo "  - ${s}"
+    done
+    echo ""
+fi
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/"
-echo "  (compress/q<档>/ restore/ dlpr/{compress_results,abs_delta_results,restore_results,iqa_results})"
+echo "  (compress/ dlpr/{compress_results,abs_delta_results,restore_results,iqa_results})"
 echo "============================================================"

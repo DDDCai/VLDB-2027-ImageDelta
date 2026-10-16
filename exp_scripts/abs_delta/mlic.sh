@@ -1,13 +1,14 @@
 #!/bin/bash
 #
 # mlic_abs_delta 实验: mlic (MLIC++) 恢复像素绝对差量分布
-#   逐质量等级 (recompress 运行时 -q, 整轮只编译一次) x 逐数据集
-#   (compress (mlic) -> mlic_abs_delta.py 统计)
+#   逐质量等级 (recompress 运行时 -q, 整轮只编译一次) x 逐数据集:
+#   compress (mlic) -> mlic_abs_delta.py 统计 -> bench restore+IQA 合并
 #
 # 与 realworld/mlic.sh 的区别:
-#   - 不做 restore/jpg 落盘与 iqa, 只统计 "JPEG 重编码前" 的内存还原像素
-#     与原图的 |Δ| 分布 (恢复端还会做一次 JPEG 编码, 会造成像素二次损失,
-#     统计绝不能在重编码后的 jpg 上做)
+#   - restore+IQA 合并进同一个 bench (bench_restore_recompress -g): 恢复端
+#     免编码 raw 模式, 解出 RGB 后不再 JPEG 编码、不落盘 jpg, 立刻与原图
+#     逐图计算 IQA。每图 restore 时延只包括读取 .mlic + 解码 (恢复端传统
+#     流水线还会做一次 JPEG 编码, 会造成像素二次损失, 本实验全流程不重编码)
 #   - 差量在 YCbCr 域统计: 两侧 RGB 都先按 libjpeg 编码器的 RGB→YCbCr 转换
 #     (jccolor.c 定点表, 与 jpeg_encode_from_rgb 同源) 转成 YCbCr 再逐平面
 #     比较, 主口径为亮度 Y 平面 (y_, 与 compass 的 y_ 同义), 另有 Cb/Cr 与
@@ -15,18 +16,23 @@
 #   - 统计由 mlic_abs_delta.py 完成: 直接 import 恢复端同一份 mlic_helper,
 #     走同一个 MLIC++ 模型与同一条 clamp(0,1)*255 -> uint8 像素转换, 只是
 #     省掉 JPEG 编码与落盘, 因此统计口径与恢复端内存像素逐位一致
+#   - psnr|ssim 在灰度口径 (libjpeg 同款定点 RGB→Y, 两侧同转换) 直接链入
+#     iqa/ 实现; alex|vgg|squeeze 经持久 Python 子进程 iqa_lpips_helper.py
 #   - 子目录递归: .mlic 按相对路径递归解析原图 (<原图根>/<rel 去扩展名>.jpg),
 #     imagepulsev2 的分类子目录 / seed-data-edit 的多级目录全部覆盖。
 #     (abs_delta/compass.sh 走的 bench_abs_delta 单文件入口会把 rel 退化成
 #      basename, 子目录里的样本原图解析失败被静默跳过 —— 本脚本修正该瑕疵)
-#   - 压缩产物默认复用 (MLIC++ 压缩很贵): <数据集>/compress 下已有 .mlic 时
-#     直接统计, 需要重跑压缩用 -f (会先清空重建)
+#   - 压缩产物按质量复用 (MLIC++ 压缩很贵): <数据集>/compress 下已有 .mlic
+#     且头部 model_q 与本轮质量一致时直接统计/恢复, 改 QUALITIES 后自动清空
+#     重压 (避免统计/恢复与压缩质量错配); 需要重跑压缩用 -f (会先清空重建)
 #   - recompress 不支持 EXP_STATS_DIR 重定向, 压缩统计固定写
 #     <项目根>/exp_results/<时间>+mlic.txt, 压缩完成后拷贝最新一份
 #
 # 用法:
-#   exp_scripts/abs_delta/mlic.sh [-q <质量>[,<质量>]] [-d <数据集名>[,<数据集名>...]] [-f]
+#   exp_scripts/abs_delta/mlic.sh [-q <iqa方法>[,...]] [-d <数据集名>[,<数据集名>...]] [-f]
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
+#
+# 质量等级不经命令行传, 填在脚本顶部 QUALITIES 数组 (1-6), 逐档全跑
 #
 # 可选数据集 (-d, 逗号分隔多个, all = 全部, 均为 data/make_tiny_dataset.py 构建的
 # 小数据集):
@@ -39,6 +45,9 @@
 #   <数据集>/compress/                          mlic 压缩输出 (.mlic, 递归保留数据集子目录
 #                                               结构; -f 时每轮运行前清空重建)
 #   <数据集>/mlic/compress_results/q<质量>/      压缩实验日志 (run.log + exp_results 最新统计)
+#   <数据集>/mlic/restore_results/q<质量>.txt    bench 恢复时延箱线图 (读文件+解码)
+#   <数据集>/mlic/iqa_results/<方法>/q<质量>.txt iqa summary (每方法一份)
+#   <数据集>/mlic/iqa_results/<方法>/q<质量>.csv iqa 逐图分值 (rel,passthrough,值)
 #   <数据集>/mlic/abs_delta_results/q<质量>/
 #     summary.txt    |Δ| 分布统计 (Y/Cb/Cr/Y+Cb+Cr 四段像素级 + 按图三段箱线图, key=value)
 #     per_image.csv  逐图明细 (rel,w,h,pixels,mean/max/P99 x Y/Cb/Cr/全平面, 非零率)
@@ -51,6 +60,8 @@
 #   EXP_DIR               结果根目录 (默认: 当前工作目录)
 #   AI_PYTHON             统计脚本使用的 Python (默认取 recompress/Makefile 的
 #                         AI_PYTHON, 需带 torch/numpy/Pillow)
+#   IQA_PYTHON            LPIPS 类指标 Python (默认同 AI_PYTHON, 需
+#                         torch/torchvision/lpips)
 #   CUDA_VISIBLE_DEVICES  未设置时自动选空闲显存最多的卡 (与 realworld/mlic.sh 一致)
 
 set -euo pipefail
@@ -66,10 +77,11 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUALITIES=(6)                         # 依次测试的模型质量等级 (运行时 -q, 1-6)
+QUALITIES=(1 6)                         # 依次测试的模型质量等级 (运行时 -q, 1-6)
 FORCE_COMPRESS=0                      # 1 = 强制重跑压缩 (-f, 清空 <数据集>/compress)
 
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
+BENCH_BIN="${PROJECT_ROOT}/bin/bench_restore_recompress"
 RECOMPRESS_MAKEFILE="${PROJECT_ROOT}/recompress/Makefile"
 EXP_RESULTS_DIR="${PROJECT_ROOT}/exp_results"
 ANALYZER="${SCRIPT_DIR}/mlic_abs_delta.py"
@@ -87,6 +99,8 @@ declare -A DATASET_PATHS=(
 AI_PYTHON="${AI_PYTHON:-$(sed -n 's/^AI_PYTHON[[:space:]]*?*=[[:space:]]*//p' \
                             "${RECOMPRESS_MAKEFILE}" 2>/dev/null | head -n 1)}"
 AI_PYTHON="${AI_PYTHON:-python3}"
+# LPIPS 类 IQA 指标解释器 (默认与统计脚本一致)
+export IQA_PYTHON="${IQA_PYTHON:-${AI_PYTHON}}"
 
 # ==================== 函数定义 ====================
 
@@ -99,23 +113,27 @@ abspath() {
 }
 
 usage() {
-    echo "用法: $0 [-q <质量>[,<质量>]] [-d <数据集名>[,<数据集名>...]] [-f]"
+    echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]] [-f]"
     echo "选项:"
-    echo "  -q <质量>     模型质量等级 1-6, 逗号分隔可多个 (默认: ${QUALITIES[*]})"
+    echo "  -q <iqa方法>  必须: psnr|ssim|alex|vgg|squeeze, 逗号分隔可多个"
+    echo "                (bench 内置, 每方法各出一份 summary+csv); 质量等级"
+    echo "                填脚本顶部 QUALITIES 数组 (当前: ${QUALITIES[*]})"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: all), 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
         echo "                ${ds} -> ${DATASET_PATHS[$ds]}"
     done
     echo "                也可直接给存在的目录路径 (数据集名取 basename)"
-    echo "  -f            强制重跑压缩 (默认复用已有 <数据集>/compress 下的 .mlic)"
+    echo "  -f            强制重跑压缩 (默认复用已有且质量一致的 .mlic)"
     echo "  -h            显示帮助"
-    echo "说明: 方法固定 MLIC++, 对质量等级 q (运行时参数, 无需重编) 逐个测试,"
-    echo "      每轮对每个数据集执行 compress (mlic) -> 差量分布统计;"
-    echo "      统计口径 = JPEG 重编码前的内存还原像素 vs 原图 |Δ|,"
-    echo "      原图按 .mlic 相对路径递归解析 (子目录全覆盖), 不产出恢复 jpg"
+    echo "说明: 方法固定 MLIC++, 对质量等级 q (运行时参数, 无需重编) 逐个测试;"
+    echo "      每轮对每个数据集执行 compress (mlic) -> 差量分布统计 (重编码前"
+    echo "      内存还原像素 vs 原图 |Δ|, 原图按 .mlic 相对路径递归解析) ->"
+    echo "      bench restore+IQA 合并 (免编码 raw 模式: 时延 = 读 .mlic + 解码,"
+    echo "      不含 JPEG 编码/落盘; 还原像素上立刻 iqa), 不产出恢复 jpg"
     echo "环境变量:"
     echo "  EXP_DIR               结果根目录 (默认: 当前工作目录)"
     echo "  AI_PYTHON             统计脚本 Python (默认: recompress/Makefile 的 AI_PYTHON)"
+    echo "  IQA_PYTHON            LPIPS 类指标 Python (默认同 AI_PYTHON)"
     echo "  CUDA_VISIBLE_DEVICES  未设置时自动选空闲显存最多的卡"
     exit 0
 }
@@ -166,6 +184,17 @@ count_mlic() {
     { find "$1" -type f -name '*.mlic' 2>/dev/null || true; } | wc -l
 }
 
+# 判断 compress 目录已有 .mlic 是否为本轮质量的产物: 头部 model_q (第 5 字节)
+# 与本轮质量一致才可复用 (质量不一致的 .mlic 会统计全跳过 / 恢复端解出垃圾)
+# 返回 0 = 可复用; 无文件或不一致返回 1 (由调用方清空重压)
+compress_quality_match() {
+    local dir="$1" qual="$2" f model_q
+    f="$(find "${dir}" -type f -name '*.mlic' -print -quit 2>/dev/null)"
+    [ -z "${f}" ] && return 1
+    read -r _ _ _ _ model_q < <(od -An -tu1 -N 5 "${f}" 2>/dev/null)
+    [ "${model_q:-x}" = "${qual}" ]
+}
+
 # 从 summary 取 key=value 的值 ($1 文件, $2 键)
 kv() {
     sed -n "s/^$2=//p" "$1" | head -n 1
@@ -200,9 +229,10 @@ print_abs_delta_stats() {
 # ==================== 主逻辑 ====================
 
 SELECTED_RAW=""
+IQA_METHODS_RAW=""
 while getopts "q:d:fh" opt; do
     case $opt in
-        q) QUALITIES_RAW="$OPTARG" ;;
+        q) IQA_METHODS_RAW="$OPTARG" ;;
         d) SELECTED_RAW="$OPTARG" ;;
         f) FORCE_COMPRESS=1 ;;
         h) usage ;;
@@ -214,16 +244,31 @@ shift $((OPTIND - 1))
 # 结果根目录: 默认当前工作目录 (可用环境变量 EXP_DIR 覆盖)
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
 
-# 解析 -q: 逗号分隔展开为数组 (默认 QUALITIES 数组)
-if [ -n "${QUALITIES_RAW:-}" ]; then
-    IFS=',' read -r -a QUALITIES <<< "${QUALITIES_RAW}"
-fi
+# 校验质量等级数组 (质量不经命令行传, 填在脚本顶部 QUALITIES 数组)
 for q in "${QUALITIES[@]}"; do
     if ! [[ "${q}" =~ ^[1-6]$ ]]; then
         echo "错误: 质量等级必须是 1-6 的整数: ${q}"
         exit 1
     fi
 done
+
+# 解析 -q: iqa 方法 (必须), 逗号分隔可多个; 质量等级取配置区 QUALITIES 数组
+IQA_METHODS=()
+if [ -z "${IQA_METHODS_RAW:-}" ]; then
+    echo "错误: 必须指定 IQA 方法 (-q): psnr|ssim|alex|vgg|squeeze"
+    exit 1
+fi
+IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHODS_RAW}"
+for m in "${IQA_METHODS[@]}"; do
+    case "${m}" in
+        psnr|ssim|alex|vgg|squeeze) ;;
+        *)
+            echo "错误: 未知 iqa 方法 '${m}' (支持: psnr|ssim|alex|vgg|squeeze);"
+            echo "      质量等级不通过 -q 传, 填在脚本顶部 QUALITIES 数组 (当前: ${QUALITIES[*]})"
+            exit 1 ;;
+    esac
+done
+IQA_JOINED="$(IFS=,; echo "${IQA_METHODS[*]}")"
 
 # 解析 -d: 逗号分隔展开为数组; 空或 "all" = 全部
 SELECTED_DATASETS=()
@@ -270,11 +315,24 @@ if ! "${AI_PYTHON}" -c 'import torch, numpy, PIL' > /dev/null 2>&1; then
     echo "      可用环境变量覆盖, 例如 AI_PYTHON=/path/to/python $0 ..."
     exit 1
 fi
+# LPIPS 类指标需要 IQA_PYTHON 带 torch/torchvision/lpips (按需校验)
+for m in "${IQA_METHODS[@]}"; do
+    case "${m}" in
+        alex|vgg|squeeze)
+            if ! "${IQA_PYTHON}" -c 'import torch, torchvision, lpips' > /dev/null 2>&1; then
+                echo "错误: IQA_PYTHON 不可用或缺少依赖 (需 torch/torchvision/lpips): ${IQA_PYTHON}"
+                echo "      指标 '${m}' 需要 LPIPS; 可用环境变量 IQA_PYTHON 指定解释器"
+                exit 1
+            fi
+            ;;
+    esac
+done
 
 mkdir -p "${EXP_DIR}"
 
 # GPU 自动选卡: 本机为多用户共享, 各卡占用与可见卡数随时变化, 写死卡号不可靠
 # —— 未显式指定 CUDA_VISIBLE_DEVICES 时自动选择当前空闲显存最多的卡
+# (压缩/统计/bench 三阶段共用)
 GPU_FREE_HINT=""
 if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
     if command -v nvidia-smi > /dev/null 2>&1; then
@@ -298,19 +356,21 @@ if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
     fi
 fi
 
-echo "质量等级: ${QUALITIES[*]} (mlic -q)"
+echo "质量等级: ${QUALITIES[*]} (mlic 质量等级 1-6, 脚本顶部 QUALITIES 数组)"
+echo "iqa 方法: ${IQA_METHODS[*]} (bench 内置, restore+IQA 合并)"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 echo "统计脚本: ${ANALYZER}"
-echo "Python:   ${AI_PYTHON}"
+echo "Python:   ${AI_PYTHON} (iqa lpips: ${IQA_PYTHON})"
 echo "GPU:      CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<未设置>}${GPU_FREE_HINT:+ (${GPU_FREE_HINT})}"
 
-# ---- [1/3] 编译: recompress 质量等级为运行时参数, 整个实验只编译一次 ----
+# ---- [1/3] 编译: 质量等级为运行时参数, 整个实验只编译一次 ----
 echo ""
-echo "[1/3] 编译 (recompress)..."
+echo "[1/3] 编译 (recompress + bench_restore_recompress)..."
 make_quiet -C "${PROJECT_ROOT}/recompress"
-if [ ! -x "${RC_BIN}" ]; then
-    echo "错误: recompress 编译产物缺失: ${RC_BIN}"
+make_quiet -C "${PROJECT_ROOT}" bench_restore_recompress
+if [ ! -x "${RC_BIN}" ] || [ ! -x "${BENCH_BIN}" ]; then
+    echo "错误: 编译产物缺失 (${RC_BIN} / ${BENCH_BIN})"
     exit 1
 fi
 
@@ -328,21 +388,32 @@ for qual in "${QUALITIES[@]}"; do
 
         # 各数据集专门目录: 压缩输出落 <数据集>/compress (不按质量分级以省空间,
         # 每轮运行前清空重建); results 统计结果之上套方法目录 mlic/
-        # (与其他方法结果并列, 互不覆盖), 内部按质量等级分一级
+        # (与其他方法结果并列, 互不覆盖), 内部按质量等级分一级;
+        # 无 restore/ 目录 —— 合并 bench 不落盘恢复图
         COMPRESS_OUT="${DS_DIR}/compress"
         COMPRESS_RESULTS="${DS_DIR}/mlic/compress_results/q${qual}"
+        RESTORE_RESULTS="${DS_DIR}/mlic/restore_results"
+        IQA_RESULTS="${DS_DIR}/mlic/iqa_results"
         RESULTS="${DS_DIR}/mlic/abs_delta_results/q${qual}"
-        mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" "${RESULTS}"
+        mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" \
+                 "${RESTORE_RESULTS}" "${IQA_RESULTS}" "${RESULTS}"
 
         echo ""
         echo "------------------------------------------------------------"
         echo "  数据集: ${ds} (${DS_PATH})"
         echo "------------------------------------------------------------"
 
-        # ---- [2/3] 压缩 (默认复用: MLIC++ 压缩很贵, 已有 .mlic 不重跑) ----
+        # ---- [2/3] 压缩 (默认复用: MLIC++ 压缩很贵, 已有 .mlic 且头部
+        # model_q 与本轮质量一致时不重跑; 质量不一致清空重压, 避免统计/
+        # 恢复与压缩质量错配) ----
         n_mlic="$(count_mlic "${COMPRESS_OUT}")"
-        if [ "${FORCE_COMPRESS}" -eq 1 ] || [ "${n_mlic}" -eq 0 ]; then
-            if [ "${FORCE_COMPRESS}" -eq 1 ]; then note=" [强制重跑]"; else note=""; fi
+        if [ "${FORCE_COMPRESS}" -ne 1 ] && [ "${n_mlic}" -gt 0 ] \
+                && compress_quality_match "${COMPRESS_OUT}" "${qual}"; then
+            echo "[compress] ${ds} (质量: ${qual}) 复用已有 ${n_mlic} 个 .mlic (强制重跑用 -f)"
+        else
+            if [ "${FORCE_COMPRESS}" -eq 1 ]; then note=" [强制重跑]"
+            elif [ "${n_mlic}" -gt 0 ]; then note=" [质量不一致, 覆盖上一轮产物]"
+            else note=""; fi
             echo "[compress] ${ds} (质量: ${qual})${note}"
             rm -rf "${COMPRESS_OUT}"
             mkdir -p "${COMPRESS_OUT}"
@@ -359,11 +430,9 @@ for qual in "${QUALITIES[@]}"; do
             rm -f "${stats_marker}"
             n_mlic="$(count_mlic "${COMPRESS_OUT}")"
             echo "  压缩完成: ${n_mlic} 个 .mlic (统计: ${COMPRESS_RESULTS})"
-        else
-            echo "[compress] ${ds} 复用已有 ${n_mlic} 个 .mlic (强制重跑用 -f)"
         fi
 
-        # ---- [3/3] 差量分布统计: 逐 .mlic 解压出 JPEG 重编码前的 RGB 像素,
+        # ---- [3/3a] 差量分布统计: 逐 .mlic 解压出 JPEG 重编码前的 RGB 像素,
         # 与原图 (按 rel 递归解析) 逐像素比较 |Δ|; 恢复失败/比较失败以非 0
         # 退出, set -e 直接终止流水线 ----
         echo "[abs_delta] ${ds} (质量: ${qual})"
@@ -378,11 +447,34 @@ for qual in "${QUALITIES[@]}"; do
 
         print_abs_delta_stats "${RESULTS}/summary.txt"
         echo "  结果: ${RESULTS}/{summary.txt,per_image.csv,hist.csv,analyze.log}"
+
+        # ---- [3/3b] bench restore+IQA 合并: 免编码 raw 模式 (解出 RGB 不
+        # 再 JPEG 编码、不落盘), 恢复时延 = 读 .mlic + 解码 (模型加载不进
+        # 样本); IQA 直接在还原像素上逐图计算 (原图按魔数识别 PNG/JPEG),
+        # 回退透传图 (= 原图) 按无损满分计入 (passthrough 标记, 不计时延样本) ----
+        echo "[restore+iqa] ${ds} (质量: ${qual}, 指标: ${IQA_JOINED})"
+        IQA_PREFIX="${IQA_RESULTS}/q${qual}"
+        "${BENCH_BIN}" -m mlic_restore -q "${qual}" \
+            -d "${COMPRESS_OUT}" \
+            -i "${DS_PATH}" \
+            -g "${IQA_JOINED}" \
+            -s "${RESTORE_RESULTS}/q${qual}.txt" \
+            -I "${IQA_PREFIX}" \
+            -C "${IQA_PREFIX}"
+
+        # iqa 输出按方法归档: <方法>/q<质量>.txt (summary) + .csv (逐图)
+        for im in "${IQA_METHODS[@]}"; do
+            mkdir -p "${IQA_RESULTS}/${im}"
+            mv "${IQA_PREFIX}_${im}.txt" "${IQA_RESULTS}/${im}/q${qual}.txt"
+            mv "${IQA_PREFIX}_${im}.csv" "${IQA_RESULTS}/${im}/q${qual}.csv"
+            echo "  结果: ${IQA_RESULTS}/${im}/q${qual}.{txt,csv}"
+        done
+        echo "  时延: ${RESTORE_RESULTS}/q${qual}.txt"
     done
 done
 
 echo ""
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/"
-echo "  (compress/ mlic/{compress_results,abs_delta_results})"
+echo "  (compress/ mlic/{compress_results,abs_delta_results,restore_results,iqa_results})"
 echo "============================================================"
