@@ -161,6 +161,15 @@ int selective_encode_kept_dct(pipe_item_t *item)
  * 保持 flag 清零并返回 -1: 调用方 recon 回退原图 kept 源 (像素无损
  * 等式成立), compress 走 selective_encode_kept_dct 的 JPEG 路径。
  *
+ * 编码选择 (逐图反膨胀): KJLS 是像素域近无损, 在 kept 块稀疏/色度
+ * 整平面场景常大于 JPEG DCT 熵编码 (后者逐位无损)。故产码后立即与
+ * selective_encode_kept_dct 的备选位流比较, 取小者:
+ *   - JPEG 更小/相等 → 丢弃 KJLS (flag 保持清零), 备选位流留在
+ *     diff.kept_jpeg 供 compress 直接消费, kept 源回退原图 (无损);
+ *   - KJLS 更小 → 丢弃 JPEG 备选, 继续原 KJLS 往返。
+ * 选择必须发生在解码往返/recon 之前: kept 源形态 (KJLS 近无损 vs
+ * 原图无损) 决定子代参考, 定稿后再切换会破坏闭环。
+ *
  * 像素源: item->image 为 y_only (无色度平面), 三平面经
  * jpeg_decode_pixels3_from_dct_coeffs 从 item->dct + head 重建
  * (与 --base-codec jpegls 的 base 往返同款, 逐位等于原 JPEG 解码)。
@@ -253,6 +262,31 @@ int selective_encode_kept_jls(pipe_item_t *item, uint8_t **strip_out,
     if (rc != 0) {
         DPRINTF("[pipe_diff] kept KJLS 产码失败: 容器编码失败\n");
         return -1;
+    }
+
+    /* 2b. 逐图编码选择 (反膨胀): 与 JPEG DCT kept 备选比大小。
+     * 必须在解码往返/recon 之前定稿 —— 选 JPEG 时 kept 源回退原图
+     * (无损), 选 KJLS 时 kept 源为近无损恢复像素, 二者决定子代参考。
+     * JPEG 备选成功且不大于 KJLS → 丢弃 KJLS, flag 保持清零并返回
+     * -1 (调用方按既有失败路径用原图 kept 源; compress 直接消费
+     * diff.kept_jpeg, 不再重复产码)。 */
+    {
+        int jrc = selective_encode_kept_dct(item);
+        if (jrc == 0) {
+            size_t alt_len = item->diff.kept_jpeg ? item->diff.kept_jpeg_len : 0;
+            if (alt_len <= jls_len) {
+                DPRINTF("[pipe_diff] kept 选择 JPEG DCT 无损路径 "
+                        "(%zu <= KJLS %zu bytes): %s\n",
+                        alt_len, jls_len,
+                        get_filename_from_path(item->filepath));
+                g_free(jls);
+                return -1;
+            }
+            /* KJLS 更小 → 丢弃 JPEG 备选, 防 compress 端误用/泄漏 */
+            g_free(item->diff.kept_jpeg);
+            item->diff.kept_jpeg = NULL;
+            item->diff.kept_jpeg_len = 0;
+        }
     }
 
     /* 解码往返: 取回恢复 Y 条带 (recon kept 源); 色度恢复件不留存

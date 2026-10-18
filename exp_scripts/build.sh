@@ -7,6 +7,7 @@
 #   exp_scripts/build.sh -c                  # 先 make clean 再全量编译
 #   exp_scripts/build.sh -j <N>              # 并行任务数 (默认: nproc)
 #   exp_scripts/build.sh -t <target>         # 指定 make 目标 (默认 all, 例如 bench_restore)
+#   exp_scripts/build.sh -n                  # 不自动 clean (默认透传 METHOD= 时先 clean)
 #   exp_scripts/build.sh -v                  # 实时显示完整编译输出 (默认静默)
 #   exp_scripts/build.sh METHOD=3 [VAR=v ..] # 透传 make 变量 (METHOD= 会自动先 clean)
 #
@@ -29,6 +30,7 @@ usage() {
     echo "  -c            先 make clean 再编译"
     echo "  -j <N>        并行编译任务数 (默认: nproc)"
     echo "  -t <target>   make 目标 (默认: all, 可选 bench_restore 等)"
+    echo "  -n            不自动 clean (默认透传 METHOD= 时会先 make clean)"
     echo "  -v            实时显示完整编译输出 (默认: 静默, 失败时才回显错误尾部)"
     echo "  -h            显示帮助"
     echo "其余参数原样透传给 make (如 METHOD=3 ITEM_TABLE_MAX_MEMORY=...)"
@@ -64,12 +66,14 @@ detect_item_table_max_memory() {
 TARGET="all"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 DO_CLEAN=0
+NO_CLEAN=0
 VERBOSE=0
 
-while getopts "cj:t:vh" opt; do
+while getopts "cj:nt:vh" opt; do
     case $opt in
         c) DO_CLEAN=1 ;;
         j) JOBS="$OPTARG" ;;
+        n) NO_CLEAN=1 ;;
         t) TARGET="$OPTARG" ;;
         v) VERBOSE=1 ;;
         h) usage ;;
@@ -112,7 +116,7 @@ if [ "${HAS_ITEM_TABLE}" -eq 0 ]; then
     echo "ITEM_TABLE_MAX_MEMORY=${item_table_max_memory} bytes (自动探测: 机器内存的 70% - 5GiB)"
 fi
 
-if [ "${DO_CLEAN}" -eq 1 ] || [ "${AUTO_CLEAN}" -eq 1 ]; then
+if [ "${DO_CLEAN}" -eq 1 ] || { [ "${AUTO_CLEAN}" -eq 1 ] && [ "${NO_CLEAN}" -eq 0 ]; }; then
     echo "[build] make clean"
     make clean > /dev/null
 fi

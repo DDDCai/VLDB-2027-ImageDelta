@@ -86,6 +86,13 @@ static void settle_item_locked(pipe_item_t *item)
  * 原样返回: state 维持 LOSSLESS、无位流缓存 → compress/write 走
  * 原图保留语义 (与 compress_base_jxl 失败路径同口径)。
  *
+ * 反压缩判据 (与 recompress/method_jpegls.c 同口径): JPEG-LS 近无损
+ * 不保证优于原 JPEG —— 输入本身已高压缩时 (imagepulsev2 等) .jls 常
+ * 达原图 1.2~1.6 倍。故编码后先在锁外比较 jls_len 与 orig_jpg_size,
+ * 不小于原图即放弃 JLS base 保留原图。判据必须落在 settle 之前:
+ * 一旦 publish, 子代已按"恢复像素 + 有损链"捕获参考并走 SIGNED_QUANT,
+ * 再改 base 形态会破坏闭环 (子代参考与落盘产物脱节)。
+ *
  * 时序 (核心): 本函数在 probe 返回 NEED_SETTLE 后、settle (publish+
  * store) 前的锁外窗口执行。search+diff 为单线程, 任何子代的 probe
  * 都晚于本 base 的 settle —— 子代捕获的 base_ref_y 必为恢复像素,
@@ -152,6 +159,19 @@ static void search_jpegls_base_roundtrip(pipe_item_t *item)
     if (rc != 0) {
         DPRINTF("[pipe_search] jpegls base 编码失败, 原图保留: %s\n",
                 item->filepath);
+        return;
+    }
+
+    /* 2b. 反压缩判据: .jls 不小于原图 → 放弃 (原图保留, 无损链)。
+     * 必须在 settle/解码前判定: 放弃后不置 LOSSY/位流, 子代按原图
+     * 参考走 DCT_SUB (恒等对齐) 或 SIGNED_QUANT, 闭环自洽;
+     * 若已 publish 再放弃, 子代参考将与落盘原图差一个 Near。
+     * orig_jpg_size 为 0 (异常/未读入) 时无从比较, 沿用 JLS。 */
+    if (item->orig_jpg_size > 0 && jls_len >= item->orig_jpg_size) {
+        DPRINTF("[pipe_search] jpegls base 无收益 (.jls %zu >= 原图 %zu bytes), "
+                "放弃 JLS, 原图保留: %s\n",
+                jls_len, item->orig_jpg_size, item->filepath);
+        g_free(jls);
         return;
     }
 

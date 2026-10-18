@@ -210,13 +210,16 @@ int compress_adaptive_signed_quant(pipe_item_t *item, const char *filename)
 
     /* kept 数据: diff 阶段已产 KJLS 位流 (近无损往返, CMP_FLAG_KEPT_JLS
      * 已置位) → 转移至 kept_jpeg 槽位 (cmp 布局零改动, 恢复端按 flag
-     * 分派解码); 未产成 (CharLS 失败回退) → 走原 JPEG 产码路径。 */
+     * 分派解码); diff 阶段逐图比大小后选中的 JPEG DCT 备选已落在
+     * kept_jpeg (flag 清零), 直接消费; 都未产成 (CharLS/JPEG 均失败
+     * 的兜底) → 走原 JPEG 产码路径。 */
     if (item->diff.flags & CMP_FLAG_KEPT_JLS) {
         item->diff.kept_jpeg     = item->diff.kept_jls;
         item->diff.kept_jpeg_len = item->diff.kept_jls_len;
         item->diff.kept_jls      = NULL;
         item->diff.kept_jls_len  = 0;
-    } else if (selective_encode_kept_dct(item) != 0) {
+    } else if (!item->diff.kept_jpeg &&
+               selective_encode_kept_dct(item) != 0) {
         return -1;
     }
 

@@ -437,9 +437,12 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
         }
     }
 
-    /* 按图样本 (数组按 cmp 总数预分配, 钩子每图至多一次, 不会越界;
-     * 越界守卫仅防未来改动引入的重复回调) */
-    if (g_ns < g_cmp_total) {
+    /* 按图样本 (数组按 bench_nents 预分配, 钩子每图至多一次, 不会越界;
+     * 越界守卫仅防未来改动引入的重复回调)。
+     * 注意: -l 模式下 .cmp 与 .jls 同池回调, 守卫必须用 bench_nents
+     * 而非 g_cmp_total —— 后者会把 .jls 条目截断在逐图 CSV/箱线图外
+     * (全局像素统计不受影响, 但按图样本口径会缺失) */
+    if (g_ns < bench_nents) {
         double mean_y   = (double)sum_y / (double)n_y;
         double p99_y    = hist_pct_lin(g_img_hist_y, (uint64_t)n_y, 0.99);
         double mean_all = n_all ? (double)sum_all / (double)n_all : 0.0;
