@@ -45,7 +45,11 @@
  *   -s summary: key=value 统计 (计数 / near / 回退数 / Y / 全平面 / 按图)
  *   -c csv:     逐图明细 "rel,depth,pixels,mean_y,max_y,p99_y,
  *               nonzero_ratio_y,mean_all,max_all" (depth 恒 0 ——
- *               JPEG-LS 逐图独立重压缩, 无引用链)
+ *               JPEG-LS 逐图独立重压缩, 无引用链) + 附加列
+ *               "restore_ms,is_fallback[,score_<方法>...]" (时延/回退
+ *               标记/逐图 iqa 分值, 供 jls.sh -j 并行分片经
+ *               merge_bench.py 精确合并; 回退行 restore_ms=0 且
+ *               score 列留空)
  *   -g csv:     直方图 "abs_diff,count_y,count_all" (0..255 全行, 供画
  *               分布图; 两口径聚合全部成功比较图)
  *   -Q iqa:     逐方法 iqa 输出 (文件格式与 iqa.sh 汇总一致: 头部说明 +
@@ -148,6 +152,14 @@ static size_t g_iqa_ns[IQA_NMETHODS]      = {0, 0};
 static long   g_total_imgs = 0;              /* -t 数据集总图片数 */
 static char   g_iqa_tpl[BENCH_PATH_MAX * 2] = "";  /* -Q 输出路径模板 */
 
+/* ---- 逐图 CSV 附加列 (-j 并行分片合并用, 见文件头 -c 说明):
+ *      process_one 记当前图恢复时延, iqa_score_record 记当前图分值,
+ *      compare_and_accumulate 写行时一并落盘 (merge_bench.py 据此
+ *      重算时延/iqa 分位, 与单实例逐位一致) ---- */
+static double g_cur_restore_ms = 0.0;          /* 当前图恢复时延 (ms) */
+static double g_cur_score[IQA_NMETHODS]  = {0.0, 0.0};  /* 当前图 iqa 分值 */
+static int    g_cur_scored[IQA_NMETHODS] = {0, 0};     /* 当前图是否打分 */
+
 /* 方法表: 阈值/分段/完美值与 iqa 工具及 iqa.sh 完全一致
  *   psnr: 失真 < 20 dB; 较差 < 30, 中等 [30,40), 达标 >= 40; 完美 100 (封顶)
  *   ssim: 失真 < 0.8;   较差 < 0.9, 中等 [0.9,0.95), 达标 >= 0.95; 完美 1 */
@@ -197,13 +209,18 @@ static int read_whole_file(const char *path, uint8_t **buf_out, size_t *len_out)
  * ============================================================ */
 static void iqa_score_record(const image_t *orig, const uint8_t *planes)
 {
+    /* 每图先清"已打分"标记 (回退文件全 0, csv score 列留空) */
+    for (int m = 0; m < IQA_NMETHODS; m++)
+        g_cur_scored[m] = 0;
     if (planes == NULL)
         return;
     for (int m = 0; m < IQA_NMETHODS; m++) {
         if (!g_iqa_on[m] || g_iqa_ns[m] >= g_cmp_total) continue;
-        g_iqa_scores[m][g_iqa_ns[m]] =
+        g_cur_score[m] =
             (m == 0) ? iqa_psnr(orig->data, planes, orig->width, orig->height)
                      : iqa_ssim(orig->data, planes, orig->width, orig->height);
+        g_cur_scored[m] = 1;
+        g_iqa_scores[m][g_iqa_ns[m]] = g_cur_score[m];
         g_iqa_ns[m]++;
     }
 }
@@ -409,6 +426,11 @@ static void compare_and_accumulate(const char *rel, const image_t *orig,
         }
     }
 
+    /* ---- 内联 iqa (-q): 解码还原像素 Y 平面 vs 原图解码 Y 平面;
+     * 回退文件 (planes == NULL) 不打分, 语义即 base (见 iqa_score_record)。
+     * 先于 csv 行写出: score 列需要本图分值 ---- */
+    iqa_score_record(orig, planes);
+
     /* 按图样本 (数组按 jls 总数预分配, 每图至多一次, 不会越界) */
     if (g_ns < g_cmp_total) {
         double mean_y   = (double)sum_y / (double)n_y;
@@ -420,11 +442,22 @@ static void compare_and_accumulate(const char *rel, const image_t *orig,
         g_s_mean_all[g_ns] = mean_all;
         g_s_max_all[g_ns]  = (double)max_all;
         if (g_csvf) {
-            /* depth 恒 0: JPEG-LS 逐图独立重压缩, 无引用链 */
-            fprintf(g_csvf, "%s,%d,%zu,%.6f,%d,%.6f,%.8f,%.6f,%d\n",
+            /* depth 恒 0: JPEG-LS 逐图独立重压缩, 无引用链。
+             * 尾部附加列 (restore_ms/is_fallback/score_*) 供 -j 并行分片
+             * 经 merge_bench.py 精确合并 (时延/iqa 分位从逐图样本重算);
+             * 回退文件 restore_ms=0 且 score 列留空, 语义即 base */
+            fprintf(g_csvf, "%s,%d,%zu,%.6f,%d,%.6f,%.8f,%.6f,%d,%.3f,%d",
                     rel, 0, n_y, mean_y, max_y, p99_y,
                     n_y ? (double)(n_y - zero_y) / (double)n_y : 0.0,
-                    mean_all, max_all);
+                    mean_all, max_all, g_cur_restore_ms, planes ? 0 : 1);
+            for (int m = 0; m < IQA_NMETHODS; m++) {
+                if (!g_iqa_on[m]) continue;
+                /* %.6f: 高精度存储, 分片合并 (merge_bench.py) 重算分位
+                 * 与单实例内存全精度统计的显示差降到 1e-4 位以下 */
+                if (g_cur_scored[m]) fprintf(g_csvf, ",%.6f", g_cur_score[m]);
+                else                 fprintf(g_csvf, ",");
+            }
+            fputc('\n', g_csvf);
         }
         g_ns++;
     }
@@ -436,10 +469,6 @@ static void compare_and_accumulate(const char *rel, const image_t *orig,
     g_zero_y   += zero_y;
     g_zero_all += zero_all;
     g_compare_ok++;
-
-    /* ---- 内联 iqa (-q): 解码还原像素 Y 平面 vs 原图解码 Y 平面;
-     * 回退文件 (planes == NULL) 不打分, 语义即 base (见 iqa_score_record) */
-    iqa_score_record(orig, planes);
 }
 
 /* ============================================================
@@ -453,7 +482,7 @@ static int process_one(const bench_ent_t *e)
 {
     const char *rel = e->rel;
 
-    double t0 = g_restore_ms ? bench_now_ms() : 0.0;   /* 计时段起 */
+    double t0 = bench_now_ms();   /* 计时段起 (csv restore_ms 列需要, 无条件计时) */
 
     uint8_t *data = NULL;
     size_t   size = 0;
@@ -478,6 +507,7 @@ static int process_one(const bench_ent_t *e)
          *     时延不计实测, 按 0ms 样本计入 [含 base] 口径 (同
          *     bench_restore_pxdedup 的 base: 保留原 JPEG, 时延实为 0) ---- */
         g_fallback++;
+        g_cur_restore_ms = 0.0;   /* 回退文件恢复 = 直接使用原文件, 0ms */
 
         /* 原图解码 (计时外) + 全零差量记录 */
         char orig_path[BENCH_PATH_MAX * 2];
@@ -559,8 +589,9 @@ static int process_one(const bench_ent_t *e)
 
     /* ---- 时延采样: 此刻 = 得到重编码前解码还原像素的时刻 (原图解码
      * / |Δ| 比较 / iqa 均在此之后, 不计入时延) ---- */
+    g_cur_restore_ms = bench_now_ms() - t0;
     if (g_restore_ms)
-        add_restore_sample(bench_now_ms() - t0);
+        add_restore_sample(g_cur_restore_ms);
 
     /* ---- 原图解码 (计时外) + 维度校验 + |Δ| 比较 ---- */
     char orig_path[BENCH_PATH_MAX * 2];
@@ -1013,7 +1044,8 @@ static void usage(void)
            "  纳入分布; 跳过重编码与落盘, -r 输出含 base / 不含 base 两段恢复\n"
            "  时延 summary (止于得到解码还原像素, 格式同 bench_restore_pxdedup),\n"
            "  -q 在解码还原像素 Y 平面上直接计算 iqa (仅 psnr|ssim, 回退文件\n"
-           "  不打分, 在含 base 口径按无损计入)\n");
+           "  不打分, 在含 base 口径按无损计入); -c 逐图 csv 行尾附加\n"
+           "  restore_ms/is_fallback/score 列 (供 jls.sh -j 并行分片合并)\n");
     exit(0);
 }
 
@@ -1163,7 +1195,12 @@ int main(int argc, char *argv[])
             return 1;
         }
         fprintf(csvf, "rel,depth,pixels,mean_abs_y,max_abs_y,p99_abs_y,"
-                      "nonzero_ratio_y,mean_abs_all,max_abs_all\n");
+                      "nonzero_ratio_y,mean_abs_all,max_abs_all"
+                      ",restore_ms,is_fallback");
+        for (int m = 0; m < IQA_NMETHODS; m++)
+            if (g_iqa_on[m])
+                fprintf(csvf, ",score_%s", IQA_META[m].name);
+        fprintf(csvf, "\n");
     }
     g_csvf = csvf;   /* 逐图写出用 (全局, 见文件头部声明) */
 

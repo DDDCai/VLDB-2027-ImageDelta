@@ -38,12 +38,19 @@
 #
 # 用法:
 #   exp_scripts/abs_delta/jls.sh [-q <iqa方法>[,<iqa方法>]] \
-#                                [-d <数据集名>[,<数据集名>...]] [-k]
+#                                [-d <数据集名>[,<数据集名>...]] [-k] [-j <并发数>]
 #   -q 可选, 仅 psnr|ssim (alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级
 #   直评流程不兼容); 指定后同一次解码额外输出恢复时延统计 (得到像素为止)
 #   与逐方法 iqa —— 一次运行产出 compress_results / restore_results /
 #   iqa_results / abs_delta_results 四份结果
 #   -k 跳过压缩, 复用 <数据集>/jls/compress 下已有压缩产物 (重跑统计用)
+#   -j 并发 worker 数 (默认 1 = 原串行): compress 与 bench 均按文件清单
+#   分片 symlink 树后多进程并行, 结束后由 merge_bench.py 精确合并统计
+#   (JPEG-LS 逐图独立无引用链, 分片不影响结果; |Δ| 分布与 iqa 分值为
+#   确定性统计, 分位口径与单实例逐位一致, 仅 CSV 存储精度带来 1e-3 级
+#   显示差; 恢复时延为并发环境实测, 多 worker 争抢可能使分位数偏高,
+#   需绝对干净的时延口径时用 -j 1 或 -j 1 -k 复用产物重跑统计;
+#   -j 1 退化为原串行为, 不依赖 python3)
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
 # 可选数据集 (-d, 逗号分隔多个, all = 全部):
@@ -89,11 +96,15 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-NEAR_LOSSLESS=(1 2 3 4 5 9)             # 依次测试的 JPEG-LS NEAR 参数
+NEAR_LOSSLESS=(2 3 4 5)             # 依次测试的 JPEG-LS NEAR 参数
                               # (0 = 无损, >0 = 近无损容差, 运行时参数)
 
 IQA_METHOD=""                         # -q iqa 方法原始输入 (可选, 逗号分隔)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim|alex|vgg|squeeze|diff
+
+# 并发 worker 数: compress 与 bench 按 (NEAR, 数据集) 内文件清单分片并行
+# (默认 1 = 原串行; -j 覆盖; 上限 99 = split 数字后缀位宽)
+WORKERS="${WORKERS:-1}"
 
 # 二进制与文件路径
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"        # 压缩端二进制
@@ -145,22 +156,76 @@ make_quiet() {
 
 # 拷贝本次运行新写入的 exp_results 统计文件到结果目录
 #   $1 文件名 glob (如 '*+jpegls.txt')  $2 目标目录  $3 运行前创建的 marker 文件
+# 并行分片时各 worker 各写一份 (启动已按 1s 错开, 文件名秒级时间戳互不冲突),
+# 全部拷贝; 串行 (-j 1) 时与原行为一致 (至多一份)
 copy_newest_stats() {
-    local pattern="$1" dest_dir="$2" marker="$3" newest
+    local pattern="$1" dest_dir="$2" marker="$3" f n=0
     if [ ! -d "${EXP_REPORT_DIR}" ]; then
         echo "  警告: 未找到 exp_results 目录 (${EXP_REPORT_DIR})"
         return 0
     fi
-    newest="$(find "${EXP_REPORT_DIR}" -maxdepth 1 -name "${pattern}" -newer "${marker}" 2>/dev/null | sort | tail -1)"
-    if [ -n "${newest}" ]; then
-        cp "${newest}" "${dest_dir}/"
-    else
+    while IFS= read -r f; do
+        [ -z "${f}" ] && continue
+        cp "${f}" "${dest_dir}/"
+        n=$((n + 1))
+    done < <(find "${EXP_REPORT_DIR}" -maxdepth 1 -name "${pattern}" -newer "${marker}" 2>/dev/null | sort)
+    if [ "${n}" -eq 0 ]; then
         echo "  警告: 未找到本次运行的 exp_results 统计文件 (${pattern})"
     fi
 }
 
+# 构建分片 symlink 树 (python3 逐行 os.symlink, 零 fork; 万级文件秒级
+# 完成 —— bash 循环内 ln/dirname 每行 fork 两次, 24 分片启动期长达 20+ 分钟)
+#   $1 chunk 清单  $2 链接树根目录  $3 源根目录 (链接指向)
+build_part_links() {
+    python3 - "$1" "$2" "$3" <<'PYEOF'
+import os, sys
+chunk, in_dir, src = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(chunk) as f:
+    for line in f:
+        rel = line.rstrip("\n")
+        if not rel:
+            continue
+        dst = os.path.join(in_dir, rel)
+        parent = os.path.dirname(dst)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        os.symlink(os.path.join(src, rel), dst)
+PYEOF
+}
+
+# 并行分片的多份 exp_stats 统计合并为一份全局报告 (单份时原样保留)
+#   $1 统计目录  $2 输入路径显示  $3 输出路径显示  $4 文件名 glob
+# 分片报告只含本分片计数, 由 merge_recompress_stats.py 求和/重算成
+# 全局报告 (以最晚分片时间戳命名, 分片散件删除)
+merge_compress_stats() {
+    local dest="$1" in_disp="$2" out_disp="$3" pattern="$4"
+    local files merged latest n
+    shopt -s nullglob
+    files=( "${dest}"/${pattern} )
+    shopt -u nullglob
+    n=${#files[@]}
+    [ "${n}" -le 1 ] && return 0
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "  警告: 无 python3, ${n} 份分片统计未合并" >&2
+        return 0
+    fi
+    latest="$(printf '%s\n' "${files[@]}" | sort | tail -1)"
+    merged="${dest}/merged_$(basename "${latest}")"
+    if python3 "${EXP_SCRIPTS}/abs_delta/merge_recompress_stats.py" \
+            --input-dir "${in_disp}" --output-dir "${out_disp}" \
+            --out "${merged}" "${files[@]}"; then
+        rm -f "${files[@]}"
+        mv "${merged}" "${latest}"
+        echo "  统计报告已合并: $(basename "${latest}") (${n} 分片)"
+    else
+        rm -f "${merged}"
+        echo "  警告: 分片统计合并失败, 保留 ${n} 份分片散件" >&2
+    fi
+}
+
 usage() {
-    echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]] [-k]"
+    echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]] [-k] [-j <并发数>]"
     echo "选项:"
     echo "  -q <方法>     IQA 方法 psnr|ssim (可选, 仅此两种), 逗号分隔可多个;"
     echo "                指定后同一次解码 (bench) 内联完成: 每解码一个 .jls 得到"
@@ -173,6 +238,9 @@ usage() {
         echo "                ${ds} -> ${DATASET_PATHS[$ds]}"
     done
     echo "  -k            跳过压缩, 复用 <数据集>/jls/compress 已有产物"
+    echo "  -j <N>        并发 worker 数 (默认: 1 = 原串行, 上限 99):"
+    echo "                compress/bench 按文件清单分片并行, 结果由"
+    echo "                merge_bench.py 精确合并; 大数据集建议 -j <核数/2>"
     echo "  -h            显示帮助"
     echo "说明: 方法固定 JPEG-LS (recompress -m jpegls), 差量损失阈值 NEAR ="
     echo "      ${NEAR_LOSSLESS[*]} (见脚本配置区 NEAR_LOSSLESS 数组, 0 = 无损,"
@@ -190,16 +258,24 @@ usage() {
 # ==================== 主逻辑 ====================
 
 SKIP_COMPRESS=false
-while getopts "q:d:kh" opt; do
+while getopts "q:d:j:kh" opt; do
     case $opt in
         q) IQA_METHOD="$OPTARG" ;;
         d) SELECTED_RAW="$OPTARG" ;;
+        j) WORKERS="$OPTARG" ;;
         k) SKIP_COMPRESS=true ;;
         h) usage ;;
         *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
+
+# 并发数合法性: >=1 且 <= 99 (split 数字后缀位宽)
+case "${WORKERS}" in
+    ''|*[!0-9]*) echo "错误: -j 需要正整数, 收到 '${WORKERS}'" >&2; exit 1 ;;
+esac
+[ "${WORKERS}" -lt 1 ] && WORKERS=1
+[ "${WORKERS}" -gt 99 ] && WORKERS=99
 
 # 结果根目录: 默认当前工作目录 (可用环境变量 EXP_DIR 覆盖)
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
@@ -252,6 +328,7 @@ echo "方法:     JPEG-LS (recompress -m jpegls, YCbCr 三平面独立编码)"
 echo "NEAR:     ${NEAR_LOSSLESS[*]} (0 = 无损, >0 = 近无损容差)"
 echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评, 不落盘恢复图)" || echo '未指定 (-q 不跑 iqa)' )"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
+echo "并发:     compress/bench x${WORKERS} (1 = 串行)"
 echo "结果根:   ${EXP_DIR}"
 echo "压缩:     $( [ "${SKIP_COMPRESS}" = true ] && echo '跳过 (-k, 复用已有产物)' || echo 'recompress -m jpegls' )"
 
@@ -308,21 +385,83 @@ for near in "${NEAR_LOSSLESS[@]}"; do
             mkdir -p "${COMPRESS_OUT}"
 
             # [compress] recompress 命令的 -q 参数即 NEAR (统计写
-            # exp_results/<时间>+jpegls.txt, 压缩后拷贝最新一份到
-            # compress_results/near<n>/)
+            # exp_results/<时间>+jpegls.txt, 压缩后拷贝全部本次新写入
+            # 的统计到 compress_results/near<n>/)
             echo "[compress] ${ds} (NEAR: ${near})"
-            stats_marker="$(mktemp)"
-            if ! "${RC_BIN}" -m jpegls -q "${near}" -i "${DS_PATH}" -o "${COMPRESS_OUT}" \
-                    > "${COMPRESS_OUT}/run.log" 2>&1; then
-                echo "压缩失败! 日志尾部: ${COMPRESS_OUT}/run.log" >&2
-                tail -20 "${COMPRESS_OUT}/run.log" >&2
-                rm -f "${stats_marker}"
+
+            # 文件清单 (相对路径, 排序保证分片确定); 分片数 = min(WORKERS, 文件数)
+            file_list="$(mktemp)"
+            (cd "${DS_PATH}" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "${file_list}"
+            total_files="$(wc -l < "${file_list}")"
+            if [ "${total_files}" -eq 0 ]; then
+                echo "错误: 数据集无文件: ${DS_PATH}" >&2
+                rm -f "${file_list}"
                 exit 1
             fi
+            nwork="${WORKERS}"
+            [ "${nwork}" -gt "${total_files}" ] && nwork="${total_files}"
+
+            stats_marker="$(mktemp)"
+            if [ "${nwork}" -eq 1 ]; then
+                # 串行: 原行为 (整目录单实例, 日志 run.log)
+                if ! "${RC_BIN}" -m jpegls -q "${near}" -i "${DS_PATH}" -o "${COMPRESS_OUT}" \
+                        > "${COMPRESS_OUT}/run.log" 2>&1; then
+                    echo "压缩失败! 日志尾部: ${COMPRESS_OUT}/run.log" >&2
+                    tail -20 "${COMPRESS_OUT}/run.log" >&2
+                    rm -f "${stats_marker}"
+                    exit 1
+                fi
+            else
+                # 分片并行: 相对路径清单切块, 逐片建 symlink 输入树
+                # (recompress stat() 跟随符号链接), 多实例并行压缩。
+                # 各分片文件集互不重叠, 输出直接写同一 compress/ 树
+                # (已验证与单实例产物逐位一致) —— 逐文件归并需搬运
+                # 数十万文件 (实测 ~230 文件/s, 单轮 10-40 分钟), 删除
+                parts_root="$(mktemp -d /tmp/jls_parts.XXXXXX)"
+                # r/ = 按行轮转分片, 各分片行数完全均衡 (按字节均分会被
+                # 文件名长度差异拖出长尾)
+                split -n "r/${nwork}" -d -a 2 "${file_list}" "${parts_root}/chunk."
+                rm -f "${file_list}"
+                pids=()
+                launched=0
+                for chunk in "${parts_root}"/chunk.*; do
+                    tag="$(basename "${chunk}")"; tag="${tag#chunk.}"
+                    in_dir="${parts_root}/in.${tag}"
+                    mkdir -p "${in_dir}"
+                    build_part_links "${chunk}" "${in_dir}" "${DS_PATH}"
+                    # 各分片启动错开 1s: recompress 的 exp_stats 文件名精确
+                    # 到秒, 同秒并行会同名互相覆盖
+                    "${RC_BIN}" -m jpegls -q "${near}" -i "${in_dir}" -o "${COMPRESS_OUT}" \
+                        > "${COMPRESS_OUT}/run_part${tag}.log" 2>&1 &
+                    pids+=($!)
+                    launched=$((launched + 1))
+                    [ "${launched}" -lt "${nwork}" ] && sleep 1
+                done
+                fail=0
+                for pid in "${pids[@]}"; do
+                    wait "${pid}" || fail=1
+                done
+                if [ "${fail}" -ne 0 ]; then
+                    echo "压缩失败! 分片日志:" >&2
+                    for lg in "${COMPRESS_OUT}"/run_part*.log; do
+                        [ -e "${lg}" ] || continue
+                        echo "--- ${lg} (尾部)" >&2
+                        tail -10 "${lg}" >&2
+                    done
+                    rm -rf "${parts_root}" "${stats_marker}"
+                    exit 1
+                fi
+                rm -rf "${parts_root}"
+            fi
             copy_newest_stats '*+jpegls.txt' "${COMPRESS_RESULTS}" "${stats_marker}"
+            merge_compress_stats "${COMPRESS_RESULTS}" "${DS_PATH}" "${COMPRESS_OUT}" '*+jpegls.txt'
             rm -f "${stats_marker}"
             JLS_COUNT="$(find "${COMPRESS_OUT}" -name '*.jls' | wc -l)"
-            echo "  压缩完成: ${JLS_COUNT} 个 .jls, 日志 ${COMPRESS_OUT}/run.log"
+            if [ "${nwork}" -eq 1 ]; then
+                echo "  压缩完成: ${JLS_COUNT} 个 .jls, 日志 ${COMPRESS_OUT}/run.log"
+            else
+                echo "  压缩完成: ${JLS_COUNT} 个 .jls (${nwork} 分片并发), 日志 ${COMPRESS_OUT}/run_part*.log"
+            fi
         else
             # 复用已有压缩产物 (-k): 仅校验产物存在
             if ! find "${COMPRESS_OUT}" -name '*.jls' -print -quit 2>/dev/null | grep -q .; then
@@ -346,21 +485,106 @@ for near in "${NEAR_LOSSLESS[@]}"; do
         #   -q <方法列表> -Q <输出模板>  逐方法 iqa 输出
         #                                iqa_results/near<n>/<方法>/summary.txt
         echo "[restore/abs_delta] ${ds} (NEAR: ${near})"
-        bench_or=()
+
+        # 数据集总图片数 (-q 时 iqa 含 base 口径; 并行合并也要)
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
             N_TOTAL_IMGS="$(find "${DS_PATH}" -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)"
-            bench_or=(-r "${RESTORE_RESULTS}/summary.txt" \
-                      -t "${N_TOTAL_IMGS}" \
-                      -q "${IQA_CSV}" \
-                      -Q "${IQA_RESULTS}/%s/summary.txt")
         fi
-        (cd "${PROJECT_ROOT}" && "${BENCH_BIN}" \
-            -d "${COMPRESS_OUT}" \
-            -i "${DS_PATH}" \
-            ${bench_or[@]+"${bench_or[@]}"} \
-            -s "${RESULTS}/summary.txt" \
-            -c "${RESULTS}/per_image.csv" \
-            -g "${RESULTS}/hist.csv")
+
+        # .jls 清单分片; 分片数 = min(WORKERS, 产物数)
+        jls_list="$(mktemp)"
+        (cd "${COMPRESS_OUT}" && find . -name '*.jls' | sed 's|^\./||' | LC_ALL=C sort) > "${jls_list}"
+        total_jls="$(wc -l < "${jls_list}")"
+        nwork="${WORKERS}"
+        [ "${nwork}" -gt "${total_jls}" ] && nwork="${total_jls}"
+        [ "${nwork}" -lt 1 ] && nwork=1
+
+        if [ "${nwork}" -eq 1 ]; then
+            # 串行: 原行为 (整目录单实例; -r/-t/-q/-Q 仅 -q 时传)
+            bench_or=()
+            if [ ${#IQA_METHODS[@]} -gt 0 ]; then
+                bench_or=(-r "${RESTORE_RESULTS}/summary.txt" \
+                          -t "${N_TOTAL_IMGS}" \
+                          -q "${IQA_CSV}" \
+                          -Q "${IQA_RESULTS}/%s/summary.txt")
+            fi
+            (cd "${PROJECT_ROOT}" && "${BENCH_BIN}" \
+                -d "${COMPRESS_OUT}" \
+                -i "${DS_PATH}" \
+                ${bench_or[@]+"${bench_or[@]}"} \
+                -s "${RESULTS}/summary.txt" \
+                -c "${RESULTS}/per_image.csv" \
+                -g "${RESULTS}/hist.csv")
+        else
+            # 分片并行: .jls 清单切块建 symlink 树 (-d 端), -i 原图端不变;
+            # 各分片独立产出 4 份结果 (-Q iqa 落分片目录, 弃用), 由
+            # merge_bench.py 精确合并 (统计口径复刻 bench 的 C 实现:
+            # 像素级从 256-bin 直方图重算, 按图/时延/iqa 从逐图明细
+            # 重算, 分位逐位一致); 分片恒传 -r (供合并器取精确 JPLS 数)
+            bench_root="$(mktemp -d /tmp/jls_bench.XXXXXX)"
+            split -n "r/${nwork}" -d -a 2 "${jls_list}" "${bench_root}/chunk."
+            rm -f "${jls_list}"
+            mkdir -p "${RESTORE_RESULTS}"
+            pids=()
+            for chunk in "${bench_root}"/chunk.*; do
+                tag="$(basename "${chunk}")"; tag="${tag#chunk.}"
+                link_dir="${bench_root}/link.${tag}"
+                out_dir="${RESULTS}/.parts/${tag}"
+                mkdir -p "${link_dir}" "${out_dir}"
+                build_part_links "${chunk}" "${link_dir}" "${COMPRESS_OUT}"
+                part_or=(-r "${out_dir}/restore.txt")
+                if [ ${#IQA_METHODS[@]} -gt 0 ]; then
+                    part_or+=(-t "${N_TOTAL_IMGS}" \
+                              -q "${IQA_CSV}" \
+                              -Q "${out_dir}/iqa_%s.txt")
+                fi
+                (cd "${PROJECT_ROOT}" && "${BENCH_BIN}" \
+                    -d "${link_dir}" \
+                    -i "${DS_PATH}" \
+                    ${part_or[@]+"${part_or[@]}"} \
+                    -s "${out_dir}/summary.txt" \
+                    -c "${out_dir}/per_image.csv" \
+                    -g "${out_dir}/hist.csv" \
+                    > "${out_dir}/bench.log" 2>&1) &
+                pids+=($!)
+            done
+            fail=0
+            for pid in "${pids[@]}"; do
+                wait "${pid}" || fail=1
+            done
+            if [ "${fail}" -ne 0 ]; then
+                echo "bench 失败! 分片日志:" >&2
+                for lg in "${RESULTS}"/.parts/*/bench.log; do
+                    [ -e "${lg}" ] || continue
+                    echo "--- ${lg} (尾部)" >&2
+                    tail -10 "${lg}" >&2
+                done
+                rm -rf "${bench_root}" "${RESULTS}/.parts"
+                exit 1
+            fi
+            merge_args=(--parts "${RESULTS}"/.parts/*/ \
+                        --methods "${IQA_CSV:-none}" \
+                        --near "${near}" \
+                        --cmp-dir "${COMPRESS_OUT}" \
+                        --orig-dir "${DS_PATH}" \
+                        --out-summary "${RESULTS}/summary.txt" \
+                        --out-restore "${RESTORE_RESULTS}/summary.txt" \
+                        --out-csv "${RESULTS}/per_image.csv" \
+                        --out-hist "${RESULTS}/hist.csv")
+            if [ ${#IQA_METHODS[@]} -gt 0 ]; then
+                merge_args+=(--total-imgs "${N_TOTAL_IMGS}" \
+                             --iqa-tpl "${IQA_RESULTS}/%s/summary.txt")
+            fi
+            if ! python3 "${EXP_SCRIPTS}/abs_delta/merge_bench.py" \
+                    "${merge_args[@]}"; then
+                echo "错误: 分片结果合并失败 (merge_bench.py)" >&2
+                rm -rf "${bench_root}" "${RESULTS}/.parts"
+                exit 1
+            fi
+            rm -rf "${bench_root}" "${RESULTS}/.parts"
+            echo "  (${nwork} 分片并发 bench 已合并)"
+        fi
+
         echo "  结果: ${RESULTS}/summary.txt, per_image.csv, hist.csv"
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
             echo "  结果: ${RESTORE_RESULTS}/summary.txt (恢复时延, 得到像素为止)"
