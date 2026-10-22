@@ -101,7 +101,8 @@ typedef struct pipe_item_s {
     size_t   jpeg_head_len;
     int      quality_Q;
     int      compress_q;
-    int      decode_failed;   /* dct_decode 失败标记 (如 4 分量 CMYK 图):
+    int      decode_failed;   /* dct_decode 失败标记 (4 分量 CMYK 图、
+                               * Cb/Cr 采样不一致等不支持的变体):
                                * 下游 fp/dedup/compress 静默空走,
                                * write 回退保留原图 */
 

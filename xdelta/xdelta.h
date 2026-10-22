@@ -227,6 +227,12 @@ int restore_run(const char *input_dir, const char *output_dir);
  * 其 base 链上的文件只在内存中递归解开, 不落盘 —— "中间被引用文件不恢复" */
 int restore_run_single(const char *rel_cmp, const char *input_dir,
                        const char *output_dir);
+
+/* 单图内存模式: 只恢复 rel_cmp 这一个文件并返回还原后的 JPEG 字节
+ * (g_malloc, 调用方 g_free), 不写任何文件。供 bench 的
+ * "恢复出 jpg 后立即解码为像素" 口径使用 (恢复止于像素, 不落盘)。 */
+int restore_run_single_mem(const char *rel_cmp, const char *input_dir,
+                           uint8_t **out_data, size_t *out_len);
 /* base 链跳数 (引用文件数): 1 = base 为未压缩原图, 2 = base 自身也是差量
  * ...; -1 = 读取/解析失败 */
 int restore_count_chain(const char *rel_cmp, const char *input_dir);

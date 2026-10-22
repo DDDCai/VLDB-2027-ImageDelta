@@ -701,23 +701,17 @@ int jpeg_requantize_encode_dct(const uint8_t *raw_data, size_t raw_size,
      * 直接用它会导致 jpeg_finish_compress 死循环, 需要显式处理 */
     if (srcinfo.progressive_mode) {
         cinfo.progressive_mode = TRUE;
-        cinfo.optimize_coding  = FALSE;
         jpeg_simple_progression(&cinfo);
     } else {
         cinfo.progressive_mode = FALSE;
     }
 
-    /* 复制 Huffman 表 (与源一致, 熵编码更紧凑) */
-    for (int i = 0; i < 4; i++) {
-        if (srcinfo.dc_huff_tbl_ptrs[i] && cinfo.dc_huff_tbl_ptrs[i]) {
-            memcpy(cinfo.dc_huff_tbl_ptrs[i], srcinfo.dc_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-            cinfo.dc_huff_tbl_ptrs[i]->sent_table = FALSE;
-        }
-        if (srcinfo.ac_huff_tbl_ptrs[i] && cinfo.ac_huff_tbl_ptrs[i]) {
-            memcpy(cinfo.ac_huff_tbl_ptrs[i], srcinfo.ac_huff_tbl_ptrs[i], sizeof(JHUFF_TBL));
-            cinfo.ac_huff_tbl_ptrs[i]->sent_table = FALSE;
-        }
-    }
+    /* 不要复制源 JPEG 的 Huffman 表: 重新量化改变了系数分布, 源图的
+     * 优化表可能缺少新数据需要的符号 (例如更长的零游程/新的幅值类别),
+     * libjpeg 遇到表中缺失的符号会输出空码, 导致解码端 DC 漂移、码流
+     * 损坏 (表现为 Corrupt JPEG data / 极低 PSNR)。
+     * 改为按重新量化后的系数统计生成最优 Huffman 表。 */
+    cinfo.optimize_coding = TRUE;
     cinfo.restart_interval = srcinfo.restart_interval;
 
     /* ---- 第3步: 用新质量生成新量化表 ---- */

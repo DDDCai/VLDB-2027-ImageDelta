@@ -182,6 +182,95 @@ int jxl_decode_to_jpeg(const uint8_t *jxl, size_t jxl_len,
     return 0;
 }
 
+int jxl_decode_to_pixels(const uint8_t *jxl, size_t jxl_len,
+                         uint8_t **pixels_out, int *width_out,
+                         int *height_out, int *channels_out)
+{
+    if (!jxl || jxl_len == 0 || !pixels_out) return -1;
+    *pixels_out = NULL;
+    if (width_out)    *width_out = 0;
+    if (height_out)   *height_out = 0;
+    if (channels_out) *channels_out = 0;
+
+    JxlDecoder *dec = JxlDecoderCreate(NULL);
+    if (!dec) {
+        fprintf(stderr, "[jxl_codec] 创建 JxlDecoder 失败\n");
+        return -1;
+    }
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE)
+        != JXL_DEC_SUCCESS) {
+        fprintf(stderr, "[jxl_codec] 订阅解码事件失败\n");
+        JxlDecoderDestroy(dec);
+        return -1;
+    }
+
+    JxlDecoderSetInput(dec, jxl, jxl_len);
+    JxlDecoderCloseInput(dec);
+
+    /* RGB8 交织: 整张图的全部像素 (不降采样), 与 "恢复出完整像素" 口径一致 */
+    JxlPixelFormat fmt = { 3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0 };
+    uint8_t *pix = NULL;
+    size_t   pix_size = 0;
+    int      w = 0, h = 0;
+
+    for (;;) {
+        JxlDecoderStatus st = JxlDecoderProcessInput(dec);
+        if (st == JXL_DEC_BASIC_INFO) {
+            JxlBasicInfo info;
+            if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS) {
+                fprintf(stderr, "[jxl_codec] 读取图像基本信息失败\n");
+                goto fail;
+            }
+            w = (int)info.xsize;
+            h = (int)info.ysize;
+        } else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+            if (JxlDecoderImageOutBufferSize(dec, &fmt, &pix_size)
+                != JXL_DEC_SUCCESS) {
+                fprintf(stderr, "[jxl_codec] 像素缓冲尺寸计算失败\n");
+                goto fail;
+            }
+            pix = g_malloc(pix_size);
+            if (!pix) {
+                fprintf(stderr, "[jxl_codec] 像素缓冲分配失败\n");
+                goto fail;
+            }
+            if (JxlDecoderSetImageOutBuffer(dec, &fmt, pix, pix_size)
+                != JXL_DEC_SUCCESS) {
+                fprintf(stderr, "[jxl_codec] 设置像素输出缓冲失败\n");
+                goto fail;
+            }
+        } else if (st == JXL_DEC_FULL_IMAGE) {
+            /* 整帧像素已写入缓冲: 恢复时延口径到此为止 */
+            break;
+        } else if (st == JXL_DEC_SUCCESS) {
+            break;   /* 单帧图像正常结束 (FULL_IMAGE 已先返回) */
+        } else if (st == JXL_DEC_ERROR || st == JXL_DEC_NEED_MORE_INPUT) {
+            fprintf(stderr, "[jxl_codec] JXL 解码错误 (status=%d)\n", (int)st);
+            goto fail;
+        }
+        /* 其余事件 (如 FRAME/DC) 未订阅, 不会出现; 出现则忽略并继续 */
+    }
+
+    JxlDecoderDestroy(dec);
+
+    if (!pix || w <= 0 || h <= 0) {
+        fprintf(stderr, "[jxl_codec] 像素解码输出为空\n");
+        g_free(pix);
+        return -1;
+    }
+
+    *pixels_out = pix;
+    if (width_out)    *width_out = w;
+    if (height_out)   *height_out = h;
+    if (channels_out) *channels_out = fmt.num_channels;
+    return 0;
+
+fail:
+    JxlDecoderDestroy(dec);
+    g_free(pix);
+    return -1;
+}
+
 uint8_t *jxl_read_file(const char *path, size_t *len_out)
 {
     if (!path || !len_out) return NULL;

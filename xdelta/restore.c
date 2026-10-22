@@ -334,6 +334,59 @@ int restore_run_single(const char *rel_cmp, const char *input_dir,
 }
 
 /**
+ * restore_run_single_mem - 只恢复 rel_cmp 这一个文件到内存
+ *
+ * 与 restore_run_single 同一条解码路径 (base 链只在内存解开), 但不写
+ * <out>/<rel>.jpg, 而是把还原后的 JPEG 字节拷贝给调用方 (g_malloc)。
+ * 供 bench "恢复出 jpg 后立即解码出像素" 且不需要落盘/ iqa 的场景。
+ */
+int restore_run_single_mem(const char *rel_cmp, const char *input_dir,
+                           uint8_t **out_data, size_t *out_len)
+{
+    if (!rel_cmp || !input_dir || !out_data || !out_len) return -1;
+    *out_data = NULL;
+    *out_len  = 0;
+    if (!is_ext(rel_cmp, ".cmp")) {
+        fprintf(stderr, "[restore] 单图恢复输入必须是 .cmp: %s\n", rel_cmp);
+        return -1;
+    }
+
+    g_in_dir  = input_dir;
+    g_out_dir = NULL;
+    g_restored = g_copied = g_errors = 0;
+
+    g_memo = lru_cache_new((size_t)XDELTA_RESTORE_MEMO_MAX);
+    if (!g_memo) {
+        fprintf(stderr, "[restore] 缓存初始化失败\n");
+        return -1;
+    }
+
+    /* 按恢复目标 rel 取字节: resolve_image 优先解 .cmp, 其次读保留原图 */
+    char jpg_rel[MAX_PATH_LEN];
+    path_replace_ext(rel_cmp, ".jpg", jpg_rel, sizeof(jpg_rel));
+
+    size_t len = 0;
+    int    need_free = 0;
+    uint8_t *bytes = resolve_image(jpg_rel, &len, &need_free);
+
+    int ret = -1;
+    if (bytes) {
+        uint8_t *copy = g_malloc(len ? len : 1);
+        if (copy) {
+            memcpy(copy, bytes, len);
+            *out_data = copy;
+            *out_len  = len;
+            ret = 0;
+        }
+        if (need_free) g_free(bytes);
+    }
+
+    lru_cache_free(g_memo);
+    g_memo = NULL;
+    return ret;
+}
+
+/**
  * restore_count_chain - 统计一个 .cmp 的 base 链跳数 (引用文件数)
  *
  * 1 = base 是保留原图 (链在此结束); 2 = base 自身也是差量, 再引一层...

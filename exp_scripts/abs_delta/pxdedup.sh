@@ -14,25 +14,29 @@
 #     在重编码之前的内存还原像素上 (kept_jpeg 解码 + non-kept 源块回填
 #     -> 还原像素) 完成全部统计 —— 不再进行 JPEG 重编码与落盘 (重压缩会
 #     造成像素二次损失, |Δ| 统计与 iqa 都必须在重编码前像素上做)
+#   - 恢复统一口径 "解码出像素": 回退保留为原 JPEG 的 base 图 (无 cmp)
+#     同样必须解码成像素 —— bench 从压缩输出目录的保留原图逐张 JPEG 解码
+#     并计时 (不再按 0ms 计), 计入 [含 base] 与 [仅 base] 归因段;
+#     时延统计三段: [含 base] 全体实测 / [不含 base] 仅 cmp / [仅 base]
 #   - iqa 可选 (-q <iqa方法>[,<iqa方法>], 仅 psnr|ssim): 指定后同一次恢复
 #     内联完成三件事 —— 每解码一个 cmp 得到还原像素, 立刻 (1) 统计与原图
 #     的像素差量绝对值 |Δ| 分布, (2) 在还原像素 Y 平面 vs 原图解码 Y 平面
 #     上直接计算 iqa (iqa 工具同款实现: JPEG 灰度解码输出即 Y 平面, 免去
-#     重编码/落盘/再解码), (3) 采样恢复时延 (钩子入口时刻 - 恢复起始时刻
-#     = "得到还原像素" 为止, 不含原图解码/统计/iqa, 无重编码与落盘);
-#     不指定则仅 |Δ| 分布实验
+#     重编码/落盘/再解码), (3) 采样恢复时延 (止于得到像素); 不指定则
+#     |Δ| 分布 + 恢复时延实验
 #   - 旧流程 (已废弃, 输出备份于 restore_with_reencode/): 先全部解码 ->
 #     重编码 jpg 落盘 -> 单独跑恢复 bench (时延含编码与落盘) -> 全部恢复
 #     完成后 iqa.sh 对落盘 jpg 评分 (含重压缩二次损失); 新流程单次恢复
-#     同时产出 |Δ| 统计 + 时延 + iqa, 三者口径全部止于重编码前像素
+#     同时产出 |Δ| 统计 + 时延 + iqa, 三者口径全部止于像素
 #
 # 用法:
 #   exp_scripts/abs_delta/pxdedup.sh [-q <iqa方法>[,<iqa方法>]] \
 #                                    [-d <数据集名>[,<数据集名>...]] [-k]
 #   -q 可选, 仅 psnr|ssim (alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级
-#   直评流程不兼容); 指定后同一次恢复额外输出恢复时延统计 (得到像素为止)
-#   与逐方法 iqa, 一次运行产出 compress_results / restore_results /
-#   iqa_results / abs_delta_results 四份结果
+#   直评流程不兼容); 指定后同一次恢复额外输出逐方法 iqa。恢复时延统计
+#   (含 base / 不含 base / 仅 base, 均止于像素) 始终产出, 一次运行产出
+#   compress_results / restore_results / abs_delta_results (指定 -q 时另有
+#   iqa_results)
 #   -k 跳过压缩, 复用 <数据集>/pxdedup/compress 下已有压缩产物 (重跑统计用)
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
@@ -48,9 +52,10 @@
 #                                         指纹索引; 非 -k 时每轮清空重建)
 #   <数据集>/pxdedup/compress_results/    压缩日志 (compress.log) 与 pxdedup
 #                                         exp_results 统计报告 (含保留原图数)
-#   <数据集>/pxdedup/restore_results/q5.txt  恢复时延统计 (仅 -q; bench -r,
+#   <数据集>/pxdedup/restore_results/q5.txt  恢复时延统计 (始终产出; bench -r,
 #                                         格式与 bench_restore_pxdedup 一致,
-#                                         时延止于得到还原像素, 无落盘恢复 jpg)
+#                                         三段: 含 base / 不含 base / 仅 base,
+#                                         均止于得到像素, 无落盘恢复 jpg)
 #   <数据集>/pxdedup/iqa_results/<方法>/q5.txt  iqa 评估输出 (仅 -q; bench
 #                                         内联直评, 格式与 iqa.sh 汇总一致)
 #   <数据集>/pxdedup/abs_delta_results/
@@ -61,7 +66,7 @@
 #     hist.csv        |Δ| 直方图 (abs_diff,count_y,count_all, 0..255 全行)
 #   (results 统计结果之上套一层方法目录 pxdedup/, 与其他方法的结果并列放
 #    <数据集>/<方法>/ 下, 互不覆盖; 无 restore/ 目录 —— 不落盘恢复 jpg;
-#    restore_results/ 与 iqa_results/ 仅在 -q 指定 iqa 时产生)
+#    restore_results/ 始终产生, iqa_results/ 仅在 -q 指定 iqa 时产生)
 
 set -euo pipefail
 
@@ -123,10 +128,12 @@ usage() {
     echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]] [-k]"
     echo "选项:"
     echo "  -q <方法>     IQA 方法 psnr|ssim (可选, 仅此两种), 逗号分隔可多个;"
+    echo "                none = 不跑 iqa;"
     echo "                指定后同一次恢复 (bench) 内联完成: 每解码一个 cmp 得到"
-    echo "                还原像素即统计 |Δ| 分布 + 直接计算 iqa + 采样恢复时延"
-    echo "                (得到像素为止), 不再 JPEG 重编码与落盘恢复 jpg;"
-    echo "                不指定则仅 |Δ| 分布实验"
+    echo "                还原像素即统计 |Δ| 分布 + 直接计算 iqa; 恢复时延统计"
+    echo "                (含 base / 不含 base / 仅 base, 均到像素) 始终输出,"
+    echo "                保留原图 JPEG 也解码出像素并计时 (不再 0ms);"
+    echo "                不指定则 |Δ| 分布 + 恢复时延实验"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: ${DEFAULT_DATASETS[*]}),"
     echo "                all = 全部, 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
@@ -136,8 +143,8 @@ usage() {
     echo "  -h            显示帮助"
     echo "说明: 编译 pxdedup 与 bench_abs_delta_pxdedup 后, 逐数据集执行"
     echo "      pxdedup -c 压缩 -> bench_abs_delta_pxdedup (重编码前还原像素 vs"
-    echo "      原图的 |Δ| 分布统计, 跳过重编码与落盘; 指定 -q 时同一次恢复"
-    echo "      额外输出恢复时延统计与逐方法 iqa, 均不落盘恢复 jpg); 结果输出"
+    echo "      原图的 |Δ| 分布统计, 跳过重编码与落盘; 恢复时延始终输出, 指定"
+    echo "      -q 时额外输出逐方法 iqa, 均不落盘恢复 jpg); 结果输出"
     echo "      到 EXP_DIR 下该数据集专门目录 <数据集>/pxdedup/"
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录), 各数据集专门目录建在其下"
@@ -161,15 +168,23 @@ shift $((OPTIND - 1))
 # 结果根目录: 默认当前工作目录 (可用环境变量 EXP_DIR 覆盖)
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
 
-# 解析 -q: 逗号分隔展开为数组; bench 内联直评仅支持 psnr|ssim
-if [ -n "${IQA_METHOD}" ]; then
+# 解析 -q: 逗号分隔展开为数组; bench 内联直评仅支持 psnr|ssim;
+# none = 显式关闭 iqa
+if [ "${IQA_METHOD}" = "none" ]; then
+    IQA_METHODS=()
+elif [ -n "${IQA_METHOD}" ]; then
     IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHOD}"
     for im in "${IQA_METHODS[@]}"; do
         case "${im}" in
             psnr|ssim) ;;
+            none)
+                echo "错误: -q none 不能与其他 iqa 方法混用"
+                exit 1
+                ;;
             *)
                 echo "错误: 不支持的 iqa 方法 '${im}' (bench 内联直评仅支持 psnr|ssim;"
-                echo "      alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级直评流程不兼容)"
+                echo "      alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级直评流程不兼容;"
+                echo "      none = 不跑 iqa)"
                 exit 1
                 ;;
         esac
@@ -205,7 +220,7 @@ done
 mkdir -p "${EXP_DIR}"
 
 echo "方法:     PXDedup (像素块级指纹去重, 块指纹量化系数固定 5, 见 pxdedup/pxdedup.h)"
-echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评, 不落盘恢复图)" || echo '未指定 (-q 不跑 iqa)' )"
+echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评, 不落盘恢复图)" || echo 'none (-q none 或未指定, 不跑 iqa)' )"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 echo "压缩:     $( [ "${SKIP_COMPRESS}" = true ] && echo '跳过 (-k, 复用已有产物)' || echo 'pxdedup -c' )"
@@ -235,9 +250,8 @@ for ds in "${SELECTED_DATASETS[@]}"; do
     RESULTS="${DS_DIR}/pxdedup/abs_delta_results"
     RESTORE_RESULTS="${DS_DIR}/pxdedup/restore_results"
     IQA_RESULTS="${DS_DIR}/pxdedup/iqa_results"
-    mkdir -p "${COMPRESS_RESULTS}" "${RESULTS}"
+    mkdir -p "${COMPRESS_RESULTS}" "${RESULTS}" "${RESTORE_RESULTS}"
     if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-        mkdir -p "${RESTORE_RESULTS}"
         for im in "${IQA_METHODS[@]}"; do mkdir -p "${IQA_RESULTS}/${im}"; done
     fi
 
@@ -289,39 +303,41 @@ for ds in "${SELECTED_DATASETS[@]}"; do
 
     # [restore/abs_delta] bench_abs_delta_pxdedup 逐 cmp 冷恢复, 单次恢复
     # 在重编码前内存还原像素上完成: |Δ| 分布统计 (始终) + 恢复时延采样
-    # (得到像素为止) + 内联 iqa (仅 -q); 不进行 JPEG 重编码与落盘, 不产出
-    # 恢复 jpg。恢复失败以非 0 退出, set -e 直接终止流水线
+    # (始终, 止于得到像素) + 内联 iqa (仅 -q); 不进行 JPEG 重编码与落盘,
+    # 不产出恢复 jpg。恢复失败以非 0 退出, set -e 直接终止流水线
     #
-    # -q 附加参数:
-    #   -r restore_results/q5.txt  时延统计 (格式与 bench_restore_pxdedup 一致)
-    #   -b <保留原 JPEG 数>        仅作 base 的未压缩图张数 (压缩报告读出,
-    #                              时延含 base 口径按 0ms 计入)
+    # 恢复统一口径 "解码出像素": 保留原图 (回退 base, 压缩输出目录内的
+    # jpg) 也逐张 JPEG 解码出像素并计时, 计入 [含 base] 与 [仅 base]。
+    #
+    # 参数:
+    #   -r restore_results/q5.txt  时延统计 (三段: 含 base / 不含 base / 仅 base)
+    #   -b <保留原 JPEG 数>        压缩报告读出的 base 张数 (仅作清单校验)
     #   -t <数据集总图片数>        iqa 含 base 口径 (base = 总数 - 恢复数,
-    #                              同旧流程 iqa.sh -b 语义)
+    #                              同旧流程 iqa.sh -b 语义; 仅 -q)
     #   -q <方法列表> -Q <输出模板>  逐方法 iqa 输出 iqa_results/<方法>/q5.txt
     echo "[restore/abs_delta] ${ds}"
-    bench_q=()
+    # base 图数: 压缩报告的 "保留原 JPEG 数" (压缩后取本次报告, -k 取
+    # compress_results 下最新一份); 缺失时 bench 仍可按输出目录 jpg 发现,
+    # 仅跳过一致性校验
+    pxd_report="${NEW_REPORT:-}"
+    if [ -z "${pxd_report}" ]; then
+        pxd_report="$(find "${COMPRESS_RESULTS}" -maxdepth 1 -type f \
+                          -name '*+pxdedup.txt' 2>/dev/null | sort | tail -1)"
+    fi
+    base_imgs=""
+    if [ -n "${pxd_report}" ] && [ -f "${pxd_report}" ]; then
+        base_imgs="$(sed -n 's/^保留原 JPEG 数:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' \
+                         "${pxd_report}" | head -1)"
+    fi
+    bench_q=(-r "${RESTORE_RESULTS}/${QUANT_TAG}.txt")
+    if [ -n "${base_imgs}" ]; then
+        bench_q+=(-b "${base_imgs}")
+    else
+        echo "  警告: 压缩报告缺少 '保留原 JPEG 数', base 张数由 bench 按 jpg 发现"
+    fi
     if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-        # base 图数: 压缩报告的 "保留原 JPEG 数" (压缩后取本次报告, -k 取
-        # compress_results 下最新一份); 缺失则无法构成含 base 口径, 报错终止
-        pxd_report="${NEW_REPORT:-}"
-        if [ -z "${pxd_report}" ]; then
-            pxd_report="$(find "${COMPRESS_RESULTS}" -maxdepth 1 -type f \
-                              -name '*+pxdedup.txt' 2>/dev/null | sort | tail -1)"
-        fi
-        base_imgs=""
-        if [ -n "${pxd_report}" ] && [ -f "${pxd_report}" ]; then
-            base_imgs="$(sed -n 's/^保留原 JPEG 数:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' \
-                             "${pxd_report}" | head -1)"
-        fi
-        if [ -z "${base_imgs}" ]; then
-            echo "错误: -q 需要 base 图数, 但压缩报告缺少 '保留原 JPEG 数': ${pxd_report:-<未找到>}"
-            exit 1
-        fi
-        bench_q=(-r "${RESTORE_RESULTS}/${QUANT_TAG}.txt" \
-                 -b "${base_imgs}" \
-                 -q "${IQA_CSV}" \
-                 -Q "${IQA_RESULTS}/%s/${QUANT_TAG}.txt")
+        bench_q+=(-q "${IQA_CSV}" \
+                  -Q "${IQA_RESULTS}/%s/${QUANT_TAG}.txt")
         if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
             bench_q+=(-t "${DATASET_TOTAL_IMGS[$ds]}")
         fi
@@ -334,8 +350,9 @@ for ds in "${SELECTED_DATASETS[@]}"; do
         -c "${RESULTS}/per_image.csv" \
         -g "${RESULTS}/hist.csv")
     echo "  结果: ${RESULTS}/summary.txt, per_image.csv, hist.csv"
+    echo "  结果: ${RESTORE_RESULTS}/${QUANT_TAG}.txt" \
+         "(恢复时延, 含 base / 不含 base / 仅 base, 均到像素)"
     if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-        echo "  结果: ${RESTORE_RESULTS}/${QUANT_TAG}.txt (恢复时延, 得到像素为止)"
         for im in "${IQA_METHODS[@]}"; do
             echo "  结果: ${IQA_RESULTS}/${im}/${QUANT_TAG}.txt (iqa/${im}, 还原像素直评)"
         done
@@ -345,6 +362,6 @@ done
 echo ""
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/pxdedup/"
-echo "  (compress/ compress_results/ abs_delta_results;"
-echo "   指定 -q 时另有 restore_results/ iqa_results/)"
+echo "  (compress/ compress_results/ restore_results/ abs_delta_results;"
+echo "   指定 -q 时另有 iqa_results/)"
 echo "============================================================"

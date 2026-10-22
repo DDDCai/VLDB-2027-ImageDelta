@@ -54,6 +54,16 @@ void (*restore_stats_hook)(const char *rel_path, const image_t *img,
  * ——bench_abs_delta 的统计口径本就是重编码前像素, 编码落盘纯属开销 */
 int g_restore_write_top = 1;
 
+/* bench 统一时延口径 "恢复 = 解码出像素" 的开关 (默认 0)。置 1 后,
+ * 产物为 DCT 的方法 (imdedup) 在顶层恢复时于编码落盘之前把 DCT 立即
+ * IDCT 解码为像素, 并把像素产出时刻写入 g_restore_pixel_ready_ms;
+ * bench_restore 的时延样本止于该时刻 (恢复 jpg 仍按 g_restore_write_top
+ * 产出, 供 iqa 使用, 但其编码/落盘不计入恢复时延)。 */
+int g_restore_decode_top_pixels = 0;
+
+/* 最近一次顶层恢复的像素产出时刻 (CLOCK_MONOTONIC, ms; 0 = 未做) */
+double g_restore_pixel_ready_ms = 0.0;
+
 static int is_cmp_file(const char *name);
 
 /* .jxl 后缀判定 (--jxl-base 模式的 base 落盘形态) */
@@ -477,9 +487,13 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     image_t  *out_img = NULL;
     const char *enc_path = write_jpg ? output_path : NULL;
 
-    /* 根据差量方法调用相应的恢复函数 */
+    /* 根据差量方法调用相应的恢复函数。
+     * decode_pixels: 仅顶层 + bench 开启像素口径时, imdedup 在编码前
+     * 追加 DCT→像素解码 (bench 的 "restore" 止于像素) */
+    int decode_pixels = (depth == 0 && g_restore_decode_top_pixels) ? 1 : 0;
     if (cmp.diff_method == METHOD_IMDEDUP) {
-        ret = restore_by_imdedup(enc_path, &cmp, base_prod, cur_bw, cur_bh, &out_dct);
+        ret = restore_by_imdedup(enc_path, &cmp, base_prod, cur_bw, cur_bh,
+                                 &out_dct, decode_pixels);
     } else if (cmp.diff_method == METHOD_COMPASS) {
         ret = restore_by_compass(enc_path, &cmp, base_prod, cur_bw, cur_bh,
                                  &out_dct, &out_img);

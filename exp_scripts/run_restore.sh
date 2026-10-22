@@ -5,15 +5,28 @@
 # 1) 批量恢复 (默认): 调用 bin/image_dedup -r 递归恢复 cmp 目录/单个 cmp:
 #      exp_scripts/run_restore.sh -d <cmp目录|单个.cmp> -o <恢复输出目录>
 # 2) bench_restore (单图恢复时延基准, 箱线图统计):
-#      exp_scripts/run_restore.sh -B -d <cmp目录|单个.cmp> -o <恢复输出目录> \
-#          [-c <csv>] [-s <summary>] [-n <每图重复>] [-w <预热遍数>] \
-#          [-b <base图数|auto>] [-j]
+#      exp_scripts/run_restore.sh -B -d <cmp目录|单个.cmp> [-o <恢复输出目录>] \
+#          [-i <原图数据集目录>] [-c <csv>] [-s <summary>] \
+#          [-n <每图重复>] [-w <预热遍数>] [-b <base图数|auto>] [-j]
+#      -B 下 -o 可省略: 省略即不重编码/不落盘, 恢复止于像素 (imdedup 等
+#      无损方法的实验口径); 需要恢复 jpg 供 iqa 时再给 -o。
 #
-# bench 统计两段口径 (summary 同文件两段):
-#   [含 base]   样本 = 被压缩 cmp 的单图恢复时延 + 仅作 base 的未压缩图
-#               (无差量、不产生 cmp, 恢复时延计 0ms), 即完整数据集口径,
-#               与 recompress 类方法 (全部图片都压缩) 对比时口径一致;
-#   [不含 base] 仅被压缩 cmp 的单图恢复时延 (旧口径, 键名加 nonbase_ 前缀)。
+# 恢复统一口径 "解码出像素": imdedup 的 cmp 恢复产物是 DCT; 省略 -o 时
+# bench 在 IDCT 出像素后即结束 (不重编码 JPEG、不落盘), 给 -o 时保持常规
+# 恢复语义 (恢复 jpg 供 iqa)。仅作 base 的未压缩图给出 -i 后逐张从原
+# JPEG 解码出像素并计时, 计入 [含 base] 与 [仅 base] (不再按 0ms 计)。
+#
+# 少数原图本项目的解码器明确不支持 (4 分量 CMYK/YCCK、Cb/Cr 采样不一致
+# 等), 压缩端对同一批图同样跳过 (不计入数据集); bench 对这些 base 原图
+# 只告警并从统计中跳过, 不判为流水线失败 (summary 的 fail 字段仍如实记录);
+# 仅当给了 -i 却一张 base 都解不出时才以非 0 退出。
+#
+# bench 统计三段口径 (summary 同文件三段):
+#   [含 base]   样本 = 被压缩 cmp 解码到像素的时延 + 仅作 base 的未压缩图
+#               从原 JPEG 解码到像素的时延 (-i 时实测; 未给 -i 按 0ms 占位),
+#               即完整数据集口径;
+#   [不含 base] 仅被压缩 cmp 的单图恢复时延 (键名加 nonbase_ 前缀);
+#   [仅 base]   仅保留原图 JPEG 解码到像素 (键名加 base_ 前缀, 归因段)。
 # base 图数默认 auto: 从 <输入>/compress.log (run_compress.sh 产物) 的
 # "总图片数: T (base: B, 非base: M)" 行解析; 解析不到按 0 计 (只有 run_compress.sh
 # 的压缩输出目录才有该日志, 单文件输入/手工构造的数据集无日志时退化为旧口径)。
@@ -30,6 +43,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 INPUT=""                    # -d: cmp 数据集目录 (递归) 或单个 .cmp
 OUT_DIR=""                  # -o: 恢复输出目录
+ORIG_DIR=""                 # -i: 原图数据集目录 (bench 定位 base 并解码计时)
 BENCH=0                     # 1 = bench_restore 模式
 RESTORE_BIN="./bin/image_dedup"
 BENCH_BIN="./bin/bench_restore"
@@ -70,34 +84,37 @@ usage() {
     echo "  批量恢复 (默认):"
     echo "    $0 -d <cmp目录|单个.cmp> -o <恢复输出目录>"
     echo "  bench_restore (单图恢复时延基准):"
-    echo "    $0 -B -d <cmp目录|单个.cmp> -o <恢复输出目录> [-c <csv>] [-s <summary>] [-n <每图重复>] [-w <预热遍数>] [-b <base图数|auto>]"
+    echo "    $0 -B -d <cmp目录|单个.cmp> [-o <恢复输出目录>] [-i <原图目录>] [-c <csv>] [-s <summary>] [-n <每图重复>] [-w <预热遍数>] [-b <base图数|auto>]"
     echo "选项:"
     echo "  -d <路径>     输入: cmp 数据集目录 (递归收集 .cmp) 或单个 .cmp 文件 (必须)"
-    echo "  -o <目录>     恢复输出目录 (必须)"
+    echo "  -o <目录>     恢复输出目录 (批量恢复必须; -B 可省略 = 不落盘, 止于像素)"
+    echo "  -i <目录>     [bench] 原图数据集目录: 定位仅作 base 的未压缩图并逐张"
+    echo "                JPEG 解码出像素计时 (未给时 base 仍按 0ms 占位)"
     echo "  -B            bench_restore 模式 (默认: 批量恢复模式)"
     echo "  -c <csv>      [bench] 逐样本明细 CSV (默认: 不生成)"
     echo "  -s <summary>  [bench] 箱线图统计 summary (默认: 不生成)"
     echo "  -n <次数>     [bench] 每张图重复恢复次数 (默认: 1)"
     echo "  -w <遍数>     [bench] 预热遍数 (默认: 0 不预热)"
-    echo "  -b <张数>     [bench] 仅作 base 的未压缩图张数 (恢复时延计 0ms, 计入"
-    echo "                summary 含 base 段; 每张按 -n 重复数计样本)。"
+    echo "  -b <张数>     [bench] 仅作 base 的未压缩图张数: 给 -i 时逐张解码出"
+    echo "                像素并计时 (无 base_images.txt 时亦作差集定位与校验);"
+    echo "                未给 -i 时按 0ms 占位计入含 base 段。"
     echo "                默认 auto: 从 <输入>/compress.log 解析, 解析不到按 0 计;"
     echo "                显式给数字则覆盖, -b 0 关闭 (仅统计 cmp)"
     echo "  -j            [bench] jxl-base 模式: 同时收集并实测 .jxl base 的解码"
     echo "                恢复时延 (读文件+JXL解码+落盘)。口径与默认模式同构:"
-    echo "                含 base = 全体 (cmp+jxl 实测 + 回退jpg 计 0ms, -b 即"
-    echo "                回退张数, auto 解析通常为 0); 不含 base = 非base"
-    echo "                (cmp+jxl 全实测); 另附仅 jxl 段供代价归因"
+    echo "                含 base = 全体 (cmp+jxl + 保留原图, 全部实测),"
+    echo "                不含 base = 非base (cmp+jxl), 另附仅 base 与仅 jxl 段"
     echo "  -h            显示帮助"
     exit 0
 }
 
 # ==================== 主逻辑 ====================
 
-while getopts "d:o:Bc:s:n:w:b:jh" opt; do
+while getopts "d:o:i:Bc:s:n:w:b:jh" opt; do
     case $opt in
         d) INPUT="$OPTARG" ;;
         o) OUT_DIR="$OPTARG" ;;
+        i) ORIG_DIR="$OPTARG" ;;
         B) BENCH=1 ;;
         c) CSV="$OPTARG" ;;
         s) SUMMARY="$OPTARG" ;;
@@ -115,8 +132,10 @@ shift $((OPTIND - 1))
 cd "$(dirname "$0")/.."
 
 # ---- 公共参数校验 ----
-if [ -z "${INPUT}" ] || [ -z "${OUT_DIR}" ]; then
-    echo "错误: 必须通过 -d 指定输入 (-d), -o 指定恢复输出目录 (-o)"
+# -B 模式可省略 -o (不重编码/不落盘, 恢复止于像素); 批量恢复必须给 -o
+if [ -z "${INPUT}" ] || { [ "${BENCH}" = 0 ] && [ -z "${OUT_DIR}" ]; } ||
+   { [ "${BENCH}" = 1 ] && [ "${JXL_MODE}" = 1 ] && [ -z "${OUT_DIR}" ]; }; then
+    echo "错误: -d 指定输入 (-d) 必须; 批量恢复与 -B -j 需 -o 指定恢复输出目录"
     exit 1
 fi
 
@@ -133,11 +152,12 @@ if [ "${BENCH}" = 1 ]; then
         "${SCRIPT_DIR}/build.sh" -t bench_restore
     fi
 
-    # 与批量恢复一致: 清空重建输出目录。bench 统计虽不依赖输出目录
-    # (时延来自进程内计时, 输出文件为覆盖写), 但流水线中该目录会被
-    # iqa 使用, 残留的旧恢复图会被误评分
-    rm -rf "${OUT_DIR}"
-    mkdir -p "${OUT_DIR}"
+    # 清空重建输出目录 (仅落盘模式): bench 统计不依赖输出目录, 但流水线中
+    # 该目录会被 iqa 使用, 残留的旧恢复图会被误评分
+    if [ -n "${OUT_DIR}" ]; then
+        rm -rf "${OUT_DIR}"
+        mkdir -p "${OUT_DIR}"
+    fi
 
     # base 图数 (0ms 样本, 仅计入含 base 口径): 默认 auto 从
     # <输入>/compress.log 解析; -b <N> 显式覆盖, -b 0 关闭 (仅统计实测)。
@@ -163,7 +183,9 @@ if [ "${BENCH}" = 1 ]; then
             ;;
     esac
 
-    BENCH_CMD=("${BENCH_BIN}" -d "${INPUT}" -o "${OUT_DIR}")
+    BENCH_CMD=("${BENCH_BIN}" -d "${INPUT}")
+    if [ -n "${OUT_DIR}" ]; then BENCH_CMD+=(-o "${OUT_DIR}"); fi
+    if [ -n "${ORIG_DIR}" ]; then BENCH_CMD+=(-i "${ORIG_DIR}"); fi
     if [ -n "${CSV}" ]; then BENCH_CMD+=(-c "${CSV}"); fi
     if [ -n "${SUMMARY}" ]; then BENCH_CMD+=(-s "${SUMMARY}"); fi
     if [ -n "${REPS}" ]; then BENCH_CMD+=(-n "${REPS}"); fi
@@ -173,13 +195,21 @@ if [ "${BENCH}" = 1 ]; then
 
     echo "模式: bench_restore (单图恢复时延基准)$( [ "${JXL_MODE}" = 1 ] && echo ' [jxl-base 模式]' )"
     echo "输入: ${INPUT}"
-    echo "输出: ${OUT_DIR}"
-    echo "base 图: ${BASE_N} 张 (仅作 base 的未压缩图, 计 0ms; 来源: ${BASE_SRC})"
+    if [ -n "${OUT_DIR}" ]; then
+        echo "输出: ${OUT_DIR}"
+    else
+        echo "输出: (不落盘, 恢复止于像素)"
+    fi
+    if [ -n "${ORIG_DIR}" ]; then
+        echo "base 图: ${BASE_N} 张 (仅作 base 的未压缩图, 从原 JPEG 解码出像素并计时; 来源: ${BASE_SRC})"
+    else
+        echo "base 图: ${BASE_N} 张 (仅作 base 的未压缩图, 未给 -i 时按 0ms 占位; 来源: ${BASE_SRC})"
+    fi
     echo "[bench] 运行..."
     time "${BENCH_CMD[@]}"
 
     if [ -n "${CSV}" ]; then echo "明细 CSV:     ${CSV}"; fi
-    if [ -n "${SUMMARY}" ]; then echo "统计 summary: ${SUMMARY} (含 base / 不含 base 两段)"; fi
+    if [ -n "${SUMMARY}" ]; then echo "统计 summary: ${SUMMARY} (含 base / 不含 base / 仅 base 三段)"; fi
 else
     # ==================== 批量恢复模式 ====================
     if [ ! -x "${RESTORE_BIN}" ]; then

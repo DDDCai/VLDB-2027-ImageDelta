@@ -123,7 +123,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean iqa bench_restore bench_abs_delta bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean iqa bench_restore bench_abs_delta bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -162,6 +162,21 @@ bench_abs_delta: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_AD_OBJ) \
 	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
 
 $(OBJ_DIR)/bench_abs_delta.o: $(BENCH_AD_SRC) $(BUILD_FLAGS_STAMP)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# jxl 相关实验 (realworld/jxl.sh / abs_delta/jxl_base.sh) 专用恢复 bench:
+# 复用主程序全部对象 (.cmp 冷恢复), 仅替换 main。.jxl 的恢复 = JXL 解码出
+# 整张图的像素 (RGB8, 全分辨率), 时延止于全部像素产出, 不做 JPEG 重建/
+# 编码与落盘; .jxl 不计算 iqa (DCT 域无损), iqa/|Δ| 仅对 .cmp 计算。
+# -r 输出四段恢复时延 (含 base/不含 base/仅 cmp/仅 jxl)
+BENCH_JXL_SRC = bench/bench_restore_jxl.c
+BENCH_JXL_OBJ = $(OBJ_DIR)/bench_restore_jxl.o
+
+bench_restore_jxl: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_JXL_OBJ) \
+                   iqa/iqa_psnr.c iqa/iqa_ssim.c | dirs
+	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
+
+$(OBJ_DIR)/bench_restore_jxl.o: $(BENCH_JXL_SRC) $(BUILD_FLAGS_STAMP)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # ------------------------------------------------------------
@@ -270,13 +285,24 @@ BENCH_XD_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -DDEBUG_PRINTF=0 
                   -DXDELTA_FEATURE_BUCKET_MAX=$(XDELTA_FEATURE_BUCKET_MAX) \
                   -DXDELTA_CHAIN_MAX_DEPTH=$(XDELTA_CHAIN_MAX_DEPTH) \
                   -DXDELTA_BASE_CACHE_MAX=$(XDELTA_BASE_CACHE_MAX) \
-                  -Ixdelta -Ixdelta/third_party \
+                  -Ixdelta -Ixdelta/third_party -I$(JPEG_TURBO_DIR)/include \
                   $(shell pkg-config --cflags glib-2.0)
 XD_LDFLAGS = $(LDFLAGS) -Lxdelta/third_party -lxdelta -llzma
 
 bench_restore_xdelta: bench/bench_restore_xdelta.c xdelta-objs | dirs
 	$(CC) $(BENCH_XD_CFLAGS) -o $(BIN_DIR)/$@ \
 	      bench/bench_restore_xdelta.c $(XD_OBJS) $(XD_LDFLAGS)
+
+# ------------------------------------------------------------
+#  JPEG 重压缩 (jpeg-re) 恢复时延 bench
+#  recompress naive 的输出目录就是最终 jpg (成功重压缩 + 回退保留原图),
+#  逐张 "读文件 + libjpeg 解码到像素" 计时; 不重编码、不落盘。
+# ------------------------------------------------------------
+BENCH_JPEG_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
+                    -I$(JPEG_TURBO_DIR)/include
+
+bench_restore_jpeg: bench/bench_restore_jpeg.c | dirs
+	$(CC) $(BENCH_JPEG_CFLAGS) -o $(BIN_DIR)/$@ $< $(LDFLAGS)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<

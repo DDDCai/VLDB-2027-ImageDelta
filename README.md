@@ -159,6 +159,7 @@ make bench_abs_delta                    # absolute-delta statistics benchmark (m
 make bench_restore_pxdedup              # restore latency, PXDedup baseline
 make bench_abs_delta_pxdedup            # absolute-delta statistics, PXDedup baseline
 make bench_restore_recompress           # restore latency, jxl/jpegls/mlic baselines
+make bench_restore_jxl                  # restore latency for jxl experiments (JXL decoded to pixels)
 make bench_abs_delta_jpegls             # absolute-delta statistics, JPEG-LS baseline
 make bench_restore_xdelta               # restore latency, xdelta3 baseline
 make pxdedup-objs recompress-objs xdelta-objs
@@ -173,6 +174,7 @@ bin/bench_abs_delta              delta statistics benchmark (main method)
 bin/bench_restore_pxdedup        latency benchmark (PXDedup baseline)
 bin/bench_abs_delta_pxdedup      delta statistics benchmark (PXDedup baseline)
 bin/bench_restore_recompress     latency benchmark (recompression baselines)
+bin/bench_restore_jxl            latency benchmark (jxl experiments; JXL decode to pixels)
 bin/bench_abs_delta_jpegls       delta statistics benchmark (JPEG-LS baseline)
 bin/bench_restore_xdelta         latency benchmark (xdelta3 baseline)
 pxdedup/bin/pxdedup              PXDedup baseline
@@ -299,7 +301,7 @@ exp_scripts/realworld/compass.sh -q psnr,ssim -d mix,seed-data-edit
 # Each baseline on the same datasets
 exp_scripts/realworld/pxdedup.sh -q psnr
 exp_scripts/realworld/imdedup.sh -q psnr
-exp_scripts/realworld/jxl.sh     -q psnr
+exp_scripts/realworld/jxl.sh     -q psnr     # lossless: latency to pixels; IQA counted as perfect, not computed
 exp_scripts/realworld/jls.sh     -q psnr     # JPEG-LS, sweeps NEAR = 0/5/10/20
 exp_scripts/realworld/mlic.sh    -q psnr
 exp_scripts/realworld/xdelta.sh  -q psnr

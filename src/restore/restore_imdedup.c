@@ -4,12 +4,58 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <zstd.h>
 #include <jpeglib.h>
 #include "../include/image_dedup.h"
 #include "common/image_utils.h"
 #include "restore_common.h"
 #include "restore_methods.h"
+
+/* ============================================================
+ *  bench 像素口径 "恢复 = 解码出像素"
+ *
+ *  imdedup 的恢复产物是 DCT 系数 (再由 JPEG head 编码为 jpg 落盘)。
+ *  bench 统一以 "解码出像素" 定义 restore: decode_pixels=1 时, 在编码
+ *  落盘之前立即 IDCT 得到三平面 YCbCr 像素, 并把产出时刻写入
+ *  g_restore_pixel_ready_ms —— 时延统计止于此, 编码/落盘不计入。
+ *  像素本身只用于计时 (bench 的 |Δ|/iqa 走各自的统计路径), 随即释放。
+ * ============================================================ */
+static double imdedup_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+/* DCT 系数 + 原 JPEG head → 三平面像素 (与 JPEG 解码 raw_data_out
+ * 逐位一致, 见 jpeg_decode_pixels3_from_dct_coeffs) */
+static int imdedup_dct_to_pixels(const dct_coeff_t *dct,
+                                 const uint8_t *head, size_t head_len,
+                                 image_t **img_out)
+{
+    if (!dct || !head || head_len == 0)
+        return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr         jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, head, head_len);
+
+    image_t *img = NULL;
+    int ok = (jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK &&
+              jpeg_decode_pixels3_from_dct_coeffs(&cinfo, dct, &img) == 0 &&
+              img != NULL);
+    jpeg_destroy_decompress(&cinfo);
+
+    if (!ok) {
+        if (img) image_destroy(img);
+        return -1;
+    }
+    *img_out = img;
+    return 0;
+}
 
 extern uint8_t *cmp_decompress_plane(const uint8_t *src, size_t src_len,
                                       size_t expected_len, int method,
@@ -110,7 +156,7 @@ static void imdedup_apply_tail_fix(const char *path, uint64_t orig_size,
 int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
                        const restore_product_t *base,
                        const int cur_bw[3], const int cur_bh[3],
-                       dct_coeff_t **out_dct)
+                       dct_coeff_t **out_dct, int decode_pixels)
 {
     /* 1. 解压指令流 */
     if (!cmp->cmds_comp || cmp->cmds_comp_len == 0) {
@@ -288,12 +334,28 @@ int restore_by_imdedup(const char *output_path, const cmp_data_t *cmp,
         cmds_pos += 13;
     }
 
-    /* 4. 编码为 JPG (中间图不落盘时 output_path 为 NULL, 仅产出内存产物) */
+    /* 3.8 bench 像素口径: 恢复出 DCT 后立即继续解码到像素, 时延止于此。
+     * imdedup 为无损方法, 恢复目标就是像素: 不再重编码 JPEG、不落盘,
+     * 一张图得到像素即结束。像素只用于计时, 释放不计入时延。 */
+    if (decode_pixels) {
+        image_t *px = NULL;
+        if (imdedup_dct_to_pixels(cur_dct, cmp->jpeg_head,
+                                  cmp->jpeg_head_len, &px) == 0) {
+            g_restore_pixel_ready_ms = imdedup_now_ms();
+            image_destroy(px);
+        } else {
+            fprintf(stderr, "[restore:imdedup] bench 像素解码失败, "
+                            "时延按恢复返回时刻计\n");
+        }
+    }
+
+    /* 4. 编码为 JPG (仅常规恢复语义; bench 像素口径 decode_pixels 下
+     * 已在 3.8 结束, 不再重编码与落盘) */
     int ret = 0;
-    if (output_path)
+    if (!decode_pixels && output_path)
         ret = encode_jpeg_from_dct(output_path, cur_dct,
                                    cmp->jpeg_head, cmp->jpeg_head_len);
-    if (ret == 0 && output_path && has_tail)
+    if (ret == 0 && !decode_pixels && output_path && has_tail)
         imdedup_apply_tail_fix(output_path, orig_size, tail4);
 
     /* 产物外传: DCT 所有权移交父层, 免去落盘后重解码 */

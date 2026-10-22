@@ -3,6 +3,15 @@
 # abs_delta 实验: compass pixel 模式的恢复像素绝对差量分布
 #   逐量化系数 (build) x 逐数据集 (compress (-m pixel) -> bench_abs_delta)
 #
+# 恢复口径 (统一 "restore = 解码出像素", 与 abs_delta/jxl_base.sh 一致):
+#   - 每张图实测 "从该文件得到像素所需时间": cmp 冷恢复止于得到还原像素,
+#     不做 JPEG 重编码/落盘;
+#   - 回退/保留为原 JPEG 的 base 图 (压缩端未产生 cmp, 保留在原数据集)
+#     也必须解码成像素: bench 从原 JPEG 解码出像素并计时 (不再按 0ms 计),
+#     计入 [含 base] 与 [仅 base] 归因段;
+#   - 时延统计始终产出 (restore_results), 三段: [含 base] 全体实测 /
+#     [不含 base] 仅 cmp / [仅 base] 仅保留原图 JPEG 解码。
+#
 # 与 realworld/compass.sh 的区别:
 #   - 压缩策略固定 pixel (纯像素模式: 匹配成功一律 SIGNED_QUANT 像素差量,
 #     即使满足无损条件也不走 DCT_SUB)
@@ -14,21 +23,21 @@
 #     内联完成三件事 —— 每解码一个 cmp 得到还原像素, 立刻 (1) 统计与原图
 #     的像素差量绝对值 |Δ| 分布, (2) 在还原像素 Y 平面 vs 原图解码 Y 平面
 #     上直接计算 iqa (iqa 工具同款实现: JPEG 灰度解码输出即 Y 平面, 免去
-#     重编码/落盘/再解码), (3) 采样恢复时延 (钩子入口时刻 - 恢复起始时刻
-#     = "得到还原产物" 为止, 不含原图解码/统计/iqa, 无重编码与落盘;
-#     DCT_SUB 无损路径的 iqa 按无损常量精确计入); 不指定则纯 |Δ| 分布实验
+#     重编码/落盘/再解码), (3) 采样恢复时延 (止于得到像素); DCT_SUB 无损
+#     路径的 iqa 按无损常量精确计入; 不指定 -q 则仅 |Δ| 分布 + 时延实验
 #   - 旧流程 (已废弃, 输出备份于 restore_with_reencode/): 先全部解码 ->
 #     重编码 jpg 落盘 (-o) -> 单独跑恢复 bench (时延含编码与落盘) -> 全部
 #     恢复完成后 iqa.sh 对落盘 jpg 评分 (含重压缩二次损失); 新流程单次
-#     恢复同时产出 |Δ| 统计 + 时延 + iqa, 三者口径全部止于重编码前像素
+#     恢复同时产出 |Δ| 统计 + 时延 + iqa, 三者口径全部止于像素
 #
 # 用法:
 #   exp_scripts/abs_delta/compass.sh [-q <iqa方法>[,<iqa方法>]] \
 #                                    [-d <数据集名>[,<数据集名>...]]
 #   -q 可选, 仅 psnr|ssim (alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级
-#   直评流程不兼容); 指定后同一次恢复额外输出恢复时延统计 (得到像素为止)
-#   与逐方法 iqa, 一次运行产出 compress_results / restore_results /
-#   iqa_results / abs_delta_results 四份结果
+#   直评流程不兼容); 指定后同一次恢复额外输出逐方法 iqa。恢复时延统计
+#   (含 base / 不含 base / 仅 base, 均止于像素) 始终产出, 一次运行产出
+#   compress_results / restore_results / abs_delta_results (指定 -q 时另有
+#   iqa_results)
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
 # 可选数据集 (-d, 逗号分隔多个, all = 全部):
@@ -41,9 +50,10 @@
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
 #   <数据集>/compress/                            压缩输出 (cmp 文件, 每轮运行前清空重建)
 #   <数据集>/compass/compress_results/q<量化>/    压缩实验日志 (经 EXP_STATS_DIR 从 exp_results 重定向)
-#   <数据集>/compass/restore_results/q<量化>/summary.txt  bench 恢复时延统计
-#                                                 (仅 -q; 止于得到还原像素,
-#                                                 无重编码与落盘, 无恢复 jpg)
+#   <数据集>/compass/restore_results/q<量化>/
+#     summary.txt     恢复时延箱线图统计 (三段: 含 base / 不含 base /
+#                     仅 base; 全部止于得到像素, 无重编码与落盘)
+#     bench_samples.csv 逐样本明细 (cmp,depth,rep,ms; 含保留原图解码行)
 #   <数据集>/compass/iqa_results/q<量化>/<方法>/summary.txt  iqa 评估输出
 #                                                 (仅 -q; bench 内联直评,
 #                                                 格式与 iqa.sh 汇总一致)
@@ -53,8 +63,8 @@
 #     per_image.csv   逐图明细 (rel,depth,pixels,mean/max/p99/非零率)
 #     hist.csv        |Δ| 直方图 (abs_diff,count_y,count_all, 0..255 全行, 供画分布图)
 #   (results 统计结果之上套一层方法目录 compass/, 后续其他方法的结果并列
-#    放 <数据集>/<方法>/ 下, 互不覆盖; restore_results/ 与 iqa_results/
-#    仅在 -q 指定 iqa 时产生; 无 restore/ 目录 —— 不落盘恢复 jpg)
+#    放 <数据集>/<方法>/ 下, 互不覆盖; restore_results/ 始终产生,
+#    iqa_results/ 仅在 -q 指定 iqa 时产生; 无 restore/ 目录 —— 不落盘恢复 jpg)
 #   (量化 = QUANT_DIVS 数组内容, 默认 10)
 
 set -euo pipefail
@@ -69,7 +79,7 @@ EXP_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUANT_DIVS=(2 3 4 5 6 10)                       # 依次测试的量化系数 (编译期宏, 每轮全量重编)
+QUANT_DIVS=(10)                       # 依次测试的量化系数 (编译期宏, 每轮全量重编)
 COMPRESS_MODE="auto"                 # 压缩策略
 
 IQA_METHOD=""                         # -q iqa 方法原始输入 (可选, 逗号分隔)
@@ -121,10 +131,11 @@ usage() {
     echo "用法: $0 [-q <iqa方法>[,<iqa方法>]] [-d <数据集名>[,<数据集名>...]]"
     echo "选项:"
     echo "  -q <方法>     IQA 方法 psnr|ssim (可选, 仅此两种), 逗号分隔可多个;"
+    echo "                none = 不跑 iqa;"
     echo "                指定后同一次恢复 (bench) 内联完成: 每解码一个 cmp 得到"
     echo "                还原像素即统计 |Δ| 分布 + 直接计算 iqa + 采样恢复时延"
     echo "                (得到像素为止), 不再 JPEG 重编码与落盘恢复 jpg;"
-    echo "                不指定则仅 |Δ| 分布实验"
+    echo "                不指定则仅 |Δ| 分布 + 恢复时延实验"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: ${DEFAULT_DATASETS[*]}),"
     echo "                all = 全部, 可选:"
     for ds in "${ALL_DATASET_NAMES[@]}"; do
@@ -135,9 +146,10 @@ usage() {
     echo "      DELTA_QUANT_DIV = ${QUANT_DIVS[*]} (见脚本配置区 QUANT_DIVS 数组)"
     echo "      逐个全量重编, 每轮对每个数据集执行 compress (-m pixel) ->"
     echo "      bench_abs_delta (重编码前还原像素 vs 原图的 |Δ| 分布统计,"
-    echo "      跳过重编码与落盘; 指定 -q 时同一次恢复额外输出恢复时延统计与"
-    echo "      逐方法 iqa, 均不落盘恢复 jpg); 结果输出到 EXP_DIR 下该数据集"
-    echo "      专门目录 <数据集>/compass/"
+    echo "      跳过重编码与落盘)。恢复统一口径 = 解码出像素: 恢复时延始终输出"
+    echo "      (含 base / 不含 base / 仅 base), 回退保留为原 JPEG 的图也从原图"
+    echo "      解码出像素并计入; 指定 -q 时同一次恢复额外输出逐方法 iqa。"
+    echo "      结果输出到 EXP_DIR 下该数据集专门目录 <数据集>/compass/"
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录), 各数据集专门目录建在其下"
     exit 0
@@ -159,15 +171,22 @@ shift $((OPTIND - 1))
 EXP_DIR="$(abspath "${EXP_DIR:-$PWD}")"
 
 # 解析 -q: 逗号分隔展开为数组 (可选; 非空时启用时延 + 内联 iqa);
-# bench 内联直评仅支持 psnr|ssim
-if [ -n "${IQA_METHOD}" ]; then
+# bench 内联直评仅支持 psnr|ssim; none = 显式关闭 iqa
+if [ "${IQA_METHOD}" = "none" ]; then
+    IQA_METHODS=()
+elif [ -n "${IQA_METHOD}" ]; then
     IFS=',' read -r -a IQA_METHODS <<< "${IQA_METHOD}"
     for im in "${IQA_METHODS[@]}"; do
         case "${im}" in
             psnr|ssim) ;;
+            none)
+                echo "错误: -q none 不能与其他 iqa 方法混用"
+                exit 1
+                ;;
             *)
                 echo "错误: 不支持的 iqa 方法 '${im}' (bench 内联直评仅支持 psnr|ssim;"
-                echo "      alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级直评流程不兼容)"
+                echo "      alex/vgg/squeeze 需落盘恢复图 + torch, 与像素级直评流程不兼容;"
+                echo "      none = 不跑 iqa)"
                 exit 1
                 ;;
         esac
@@ -204,7 +223,7 @@ mkdir -p "${EXP_DIR}"
 
 echo "量化系数: ${QUANT_DIVS[*]}"
 echo "压缩策略: ${COMPRESS_MODE} (固定: compass 纯像素模式)"
-echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评, 不落盘恢复图)" || echo '未指定 (-q 不跑 iqa)' )"
+echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评, 不落盘恢复图)" || echo 'none (-q none 或未指定, 不跑 iqa)' )"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 
@@ -244,9 +263,9 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         RESTORE_RESULTS="${DS_DIR}/compass/restore_results/q${qdiv}"
         IQA_RESULTS="${DS_DIR}/compass/iqa_results/q${qdiv}"
         rm -rf "${COMPRESS_OUT}"
-        mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" "${RESULTS}"
+        mkdir -p "${COMPRESS_OUT}" "${COMPRESS_RESULTS}" "${RESULTS}" \
+                 "${RESTORE_RESULTS}"
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-            mkdir -p "${RESTORE_RESULTS}"
             for im in "${IQA_METHODS[@]}"; do mkdir -p "${IQA_RESULTS}/${im}"; done
         fi
 
@@ -261,25 +280,26 @@ for qdiv in "${QUANT_DIVS[@]}"; do
         EXP_STATS_DIR="${COMPRESS_RESULTS}" \
             "${EXP_SCRIPTS}/run_compress.sh" -d "${DS_PATH}" -o "${COMPRESS_OUT}" -m "${COMPRESS_MODE}"
 
-        # [3/3] 恢复 + 统计 + iqa: bench_abs_delta 逐 cmp 冷恢复, 单次恢复
-        # 在重编码前内存还原像素上完成: |Δ| 分布统计 (始终) + 恢复时延采样
-        # (得到还原产物为止) + 内联 iqa (仅 -q, DCT_SUB 无损路径按无损
-        # 常量精确计入); 不进行 JPEG 重编码与落盘, 不产出恢复 jpg。
-        # 恢复失败以非 0 退出, set -e 直接终止流水线
+        # [3/3] 恢复 + 统计 + 时延 + iqa: bench_abs_delta 逐 cmp 冷恢复,
+        # 单次恢复在重编码前内存还原像素上完成: |Δ| 分布统计 (始终) +
+        # 恢复时延采样 (始终, 止于得到像素) + 内联 iqa (仅 -q, DCT_SUB
+        # 无损路径按无损常量精确计入); 不进行 JPEG 重编码与落盘。
+        #
+        # 恢复统一口径 "解码出像素": bench 按 <压缩输出>/base_images.txt
+        # 定位未进入输出、保留为原 JPEG 的图, 逐张从原图解码出像素并计时
+        # —— 其恢复时间计入统计, 不再按 0ms 处理。
         #
         # -q 附加参数:
-        #   -r restore_results/q<量化>/summary.txt  时延统计 (bench_restore
-        #                                           同格式)
         #   -t <数据集总图片数>  iqa 含 base 口径 (base = 总数 - 恢复数,
         #                        同旧流程 iqa.sh -b 语义; 未登记不传)
         #   -q <方法列表> -Q <输出模板>  逐方法 iqa 输出
         #                                iqa_results/q<量化>/<方法>/summary.txt
         echo "[restore/abs_delta] ${ds} (量化: ${qdiv})"
-        bench_or=()
+        bench_or=(-r "${RESTORE_RESULTS}/summary.txt" \
+                  -C "${RESTORE_RESULTS}/bench_samples.csv")
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-            bench_or=(-r "${RESTORE_RESULTS}/summary.txt" \
-                      -q "${IQA_CSV}" \
-                      -Q "${IQA_RESULTS}/%s/summary.txt")
+            bench_or+=(-q "${IQA_CSV}" \
+                       -Q "${IQA_RESULTS}/%s/summary.txt")
             if [ -n "${DATASET_TOTAL_IMGS[$ds]:-}" ]; then
                 bench_or+=(-t "${DATASET_TOTAL_IMGS[$ds]}")
             fi
@@ -292,8 +312,9 @@ for qdiv in "${QUANT_DIVS[@]}"; do
             -c "${RESULTS}/per_image.csv" \
             -g "${RESULTS}/hist.csv")
         echo "  结果: ${RESULTS}/summary.txt, per_image.csv, hist.csv"
+        echo "  结果: ${RESTORE_RESULTS}/summary.txt, bench_samples.csv" \
+             "(恢复时延, 含 base / 不含 base / 仅 base, 均到像素)"
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
-            echo "  结果: ${RESTORE_RESULTS}/summary.txt (恢复时延, 得到像素为止)"
             for im in "${IQA_METHODS[@]}"; do
                 echo "  结果: ${IQA_RESULTS}/${im}/summary.txt (iqa/${im}, 还原像素直评)"
             done
@@ -304,6 +325,6 @@ done
 echo ""
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/"
-echo "  (compress/ compass/{compress_results,abs_delta_results};"
-echo "   指定 -q 时另有 compass/{restore_results,iqa_results})"
+echo "  (compress/ compass/{compress_results,abs_delta_results,restore_results};"
+echo "   指定 -q 时另有 compass/iqa_results)"
 echo "============================================================"

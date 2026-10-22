@@ -23,9 +23,10 @@
  *     逐像素比较 |Δ|; 恢复像素误差由 JPEG-LS 标准保证 |Δ| <= NEAR
  *     (编码输入像素域), 本 bench 实测其在 [0,NEAR] 上的分布形状。
  *   - 回退文件 (压缩端未减小/灰度/解码失败, 内容为原 JPEG 字节, magic
- *     不匹配): 恢复与原图逐位一致 (同一解码器同一输入), 按全零差量纳入
- *     分布, 保证覆盖全部 .jls 产物, 不因回退产生选择偏差 (回退张数单独
- *     计数 fallback_count)。
+ *     不匹配): 恢复 = JPEG 解码出像素 (统一口径 "恢复 = 解码出像素"),
+ *     实测其解码时延并计入 [含 base] 与 [仅 fallback] 段 (不再按 0ms
+ *     计); 像素与原图逐位一致, |Δ| 仍按全零差量纳入分布, 保证覆盖全部
+ *     .jls 产物, 不因回退产生选择偏差 (回退张数单独计数 fallback_count)。
  *   - 原图相对路径: rel ("sub/x.jls") → <orig>/sub/x + 后缀回退
  *     (.jpg/.jpeg 大小写各尝试, 与其他 bench_abs_delta 一致)。
  *
@@ -48,8 +49,8 @@
  *               JPEG-LS 逐图独立重压缩, 无引用链) + 附加列
  *               "restore_ms,is_fallback[,score_<方法>...]" (时延/回退
  *               标记/逐图 iqa 分值, 供 jls.sh -j 并行分片经
- *               merge_bench.py 精确合并; 回退行 restore_ms=0 且
- *               score 列留空)
+ *               merge_bench.py 精确合并; 回退行 restore_ms 为实测
+ *               JPEG 解码到像素的耗时, score 列留空)
  *   -g csv:     直方图 "abs_diff,count_y,count_all" (0..255 全行, 供画
  *               分布图; 两口径聚合全部成功比较图)
  *   -Q iqa:     逐方法 iqa 输出 (文件格式与 iqa.sh 汇总一致: 头部说明 +
@@ -62,7 +63,10 @@
  *       [-c <逐图csv>] [-g <直方图csv>] [-w <预热遍数>] \
  *       [-q <iqa方法>[,<iqa方法>]] [-Q <iqa输出路径模板>] [-t <总图片数>]
  *
- *   -r 时延统计: 恢复时延 (ms) 箱线图统计, 止于得到解码还原像素
+ *   -r 时延统计: 每张图实测 "从该文件得到像素所需时间":
+ *               JPLS = 三平面解码到像素; 回退文件 = JPEG 解码到像素。
+ *               三段: [含 base] / [不含 base] (nonbase_) / [仅 fallback]
+ *               (fallback_)
  *   -q/-Q/-t:   -q iqa 方法 (仅 psnr|ssim; alex/vgg/squeeze 需落盘恢复图
  *               + torch, 与像素级直评流程不兼容); -Q 输出路径模板 (%s =
  *               方法名代入, 如 ".../iqa_results/near9/%s/summary.txt");
@@ -129,17 +133,30 @@ static size_t  g_ns          = 0;
 /* 逐图明细 CSV (main 打开, 逐图追加) */
 static FILE *g_csvf = NULL;
 
-/* ---- 恢复时延样本 (-r 登记, 口径见文件头: 止于得到解码还原像素;
- *      仅 JPLS 被压缩图实测, 回退文件不实测, 按 0ms 计入 [含 base]) ---- */
-static double *g_restore_ms  = NULL;   /* 逐图样本 (main 按 jls 总数分配) */
-static size_t  g_ns_r        = 0;      /* 已登记样本数 */
-static double  g_restore_sum = 0.0;    /* 样本总和 (ms, 供 throughput) */
+/* ---- 恢复时延样本 (-r 登记, 统一口径: "从该文件得到像素所需时间") ----
+ * JPLS 被压缩图: 读文件 + 解析 + 三平面解码出像素;
+ * 回退文件 (内容为原 JPEG 字节): 读文件 + JPEG 解码出像素, 同样实测
+ * (不再按 0ms 计), 另入归因数组供 [仅 fallback] 段。
+ * [含 base] = 两类全部实测; [不含 base] = 仅 JPLS 被压缩图。 */
+static double *g_restore_ms   = NULL;  /* JPLS 逐图样本 (main 按 jls 总数分配) */
+static size_t  g_ns_r         = 0;     /* JPLS 已登记样本数 */
+static double *g_fallback_ms  = NULL;  /* 回退文件样本 (JPEG 解码到像素) */
+static size_t  g_ns_fb        = 0;     /* 回退已登记样本数 */
+static double  g_restore_sum  = 0.0;   /* 全部实测样本总和 (ms, 供 throughput) */
 
 static void add_restore_sample(double ms)
 {
     if (!g_restore_ms || g_ns_r >= g_cmp_total)
         return;
     g_restore_ms[g_ns_r++] = ms;
+    g_restore_sum += ms;
+}
+
+static void add_fallback_sample(double ms)
+{
+    if (!g_fallback_ms || g_ns_fb >= g_cmp_total)
+        return;
+    g_fallback_ms[g_ns_fb++] = ms;
     g_restore_sum += ms;
 }
 
@@ -445,7 +462,8 @@ static void compare_and_accumulate(const char *rel, const image_t *orig,
             /* depth 恒 0: JPEG-LS 逐图独立重压缩, 无引用链。
              * 尾部附加列 (restore_ms/is_fallback/score_*) 供 -j 并行分片
              * 经 merge_bench.py 精确合并 (时延/iqa 分位从逐图样本重算);
-             * 回退文件 restore_ms=0 且 score 列留空, 语义即 base */
+             * 回退文件 restore_ms = JPEG 解码到像素的实测耗时,
+             * score 列留空, 语义即 base */
             fprintf(g_csvf, "%s,%d,%zu,%.6f,%d,%.6f,%.8f,%.6f,%d,%.3f,%d",
                     rel, 0, n_y, mean_y, max_y, p99_y,
                     n_y ? (double)(n_y - zero_y) / (double)n_y : 0.0,
@@ -473,9 +491,10 @@ static void compare_and_accumulate(const char *rel, const image_t *orig,
 
 /* ============================================================
  *  单个 .jls 处理: 读取 → 分派 (回退 / JPLS) → 与原图比较
- *  恢复时延样本 (-r) = (读取 + 解析 + 三平面解码) 一段, 即 "得到重
- *  编码前解码还原像素" 为止 —— 原图解码 / |Δ| 比较 / iqa 不计时,
- *  无重编码与落盘; 回退文件不实测 (按 0ms 计入 [含 base] 口径)
+ *  恢复时延样本 (-r) 统一口径 "从该文件得到像素所需时间":
+ *    JPLS  = 读取 + 解析 + 三平面解码出像素;
+ *    回退  = 读取 + JPEG 解码出像素 (实测, 不再按 0ms)。
+ *  原图解码 / |Δ| 比较 / iqa 不计时, 无重编码与落盘。
  *  返回 0 成功 (完成比较或全零记录), -1 失败 (解码/解析错误)
  * ============================================================ */
 static int process_one(const bench_ent_t *e)
@@ -500,14 +519,22 @@ static int process_one(const bench_ent_t *e)
     memcpy(&magic, data, 4);
 
     if (magic != JPEGLS_MAGIC) {
-        /* ---- 回退文件: 内容为原 JPEG 字节 (压缩端未减小/灰度/解码失败),
-         *     恢复与原图逐位一致 → 按全零差量纳入分布。恢复即原文件本身,
-         *     不落盘透传 (纯拷贝无意义, 徒增实验时间; restore 目录只含
-         *     被压缩图, 供 iqa 以 总图片数-恢复图片数 区分 base); 恢复
-         *     时延不计实测, 按 0ms 样本计入 [含 base] 口径 (同
-         *     bench_restore_pxdedup 的 base: 保留原 JPEG, 时延实为 0) ---- */
+        /* ---- 回退文件: 内容为原 JPEG 字节 (压缩端未减小/灰度/解码失败)。
+         *     统一恢复口径 = 解码出像素: 这里对回退 JPEG 字节做一次完整
+         *     JPEG 解码 (止于像素产出), 时延实测并计入 [含 base] 与
+         *     [仅 fallback] 段 (不再按 0ms 计)。像素与原图逐位一致,
+         *     |Δ| 仍按全零记录 (不重复做原图比对, iqa 语义仍为 base)。 ---- */
         g_fallback++;
-        g_cur_restore_ms = 0.0;   /* 回退文件恢复 = 直接使用原文件, 0ms */
+        image_t *fb = NULL;
+        int fb_ok = (jpeg_decode_to_pixels(data, size, &fb) == 0 && fb != NULL);
+        /* 时延止于像素产出 (读文件 + 魔数判定 + JPEG 解码) */
+        g_cur_restore_ms = bench_now_ms() - t0;
+        if (fb) image_destroy(fb);
+        if (!fb_ok)
+            fprintf(stderr, "[bench] 回退 .jls 的 JPEG 解码失败, 按已耗时计入: %s\n",
+                    e->abs);
+        if (g_restore_ms)
+            add_fallback_sample(g_cur_restore_ms);
 
         /* 原图解码 (计时外) + 全零差量记录 */
         char orig_path[BENCH_PATH_MAX * 2];
@@ -756,15 +783,18 @@ static int save_summary(const char *path, double wall_s)
     return (have_y && have_all) ? 0 : -1;
 }
 
-/* 恢复时延 summary: 含 base / 不含 base 两段 key=value (格式与
- * bench_restore_pxdedup 一致)。首段 [含 base] 键名与旧版单口径一致,
- * 尾段 [不含 base] 键名加 nonbase_ 前缀; total_* 与 throughput 为实测
- * 汇总 (仅 JPLS 被压缩图), 两段相同, 只写一次。
- * 键名中的 total_* 系列与 throughput_* 为实测汇总 (不含回退 0ms) */
+/* 恢复时延 summary: 含 base / 不含 base / 仅 fallback 三段 key=value。
+ * 统一时延口径 = "从该文件得到像素所需时间":
+ *   JPLS 被压缩图 = 读文件 + 解析 + 三平面解码出像素;
+ *   回退文件 = 读文件 + JPEG 解码出像素 (实测, 不再 0ms);
+ *   [含 base] 全体 = 两类全部实测; [不含 base] 仅 JPLS; [仅 fallback] 归因。
+ * total_ 系列与 throughput 为全部实测样本汇总。 */
 static int restore_summary_save(const char *path,
                                 const bench_box_t *b_with,     /* 可 NULL */
                                 const bench_box_t *b_without,  /* 可 NULL */
-                                int fail, size_t ok_imgs, double wall_s)
+                                const bench_box_t *b_fallback, /* 可 NULL */
+                                int fail, size_t ok_all,
+                                size_t ok_fb, int fail_fb, double wall_s)
 {
     FILE *f = fopen(path, "w");
     if (!f) {
@@ -772,21 +802,27 @@ static int restore_summary_save(const char *path,
         return -1;
     }
     fprintf(f, "# bench_abs_delta_jpegls 恢复时延统计 (单位: ms, 全部按所有样本计算)\n");
-    fprintf(f, "# 时延口径: 止于得到重编码前解码还原像素 (无重编码与落盘, 不含\n");
-    fprintf(f, "#           原图解码 / |Δ| 统计 / iqa); wall_s/总耗时含统计与 iqa 开销\n");
+    fprintf(f, "# 统一口径: 每张图实测 \"从该文件得到像素所需时间\" (无重编码与落盘,\n");
+    fprintf(f, "#   不含原图解码 / |Δ| 统计 / iqa); wall_s/总耗时含统计与 iqa 开销\n");
     if (b_with) {
-        fprintf(f, "# [含 base] 时延分位含回退文件 (保留原 JPEG 字节, 恢复 = 直接\n");
-        fprintf(f, "# 使用原文件, 各计 0ms 样本, 张数见 fallback_count)\n");
-        bench_box_save_block(f, b_with, "", fail, wall_s);
+        fprintf(f, "# [含 base] 全体 = JPLS 被压缩图 + 回退文件, 全部实测\n");
+        bench_box_save_block(f, b_with, "", fail + fail_fb, wall_s);
         fprintf(f, "fallback_count=%zu\n", g_fallback);
     }
     fprintf(f, "total_time_s=%.2f\n", wall_s);
-    fprintf(f, "total_images=%zu\n", ok_imgs);
+    fprintf(f, "total_images=%zu\n", ok_all);
+    fprintf(f, "jpls_images=%zu\n", ok_all - ok_fb);
     fprintf(f, "throughput_imgs_per_s=%.3f\n",
-            wall_s > 0.0 ? (double)ok_imgs / wall_s : 0.0);
+            wall_s > 0.0 ? (double)ok_all / wall_s : 0.0);
     if (b_without) {
         fprintf(f, "# [不含 base] 仅 JPLS 被压缩图的单图恢复时延 (键名加 nonbase_ 前缀)\n");
         bench_box_save_block(f, b_without, "nonbase_", fail, wall_s);
+    }
+    if (b_fallback) {
+        fprintf(f, "# [仅 fallback] 仅回退文件 (内容为原 JPEG 字节) 的 JPEG 解码到像素\n");
+        fprintf(f, "#   (键名加 fallback_ 前缀; 归因段)\n");
+        bench_box_save_block(f, b_fallback, "fallback_", fail_fb, wall_s);
+        fprintf(f, "fallback_images=%zu\n", ok_fb);
     }
     fclose(f);
     return 0;
@@ -1041,8 +1077,9 @@ static void usage(void)
            "          [-q <iqa方法>[,...]] [-Q <iqa输出路径模板>] [-t <总图片数>]\n"
            "  逐 .jls 三平面 JPEG-LS 解码, 在重编码之前解码还原像素上统计与\n"
            "  原图的 |Δ| 分布 (像素级直方图 + 按图箱线图); 回退文件按全零差量\n"
-           "  纳入分布; 跳过重编码与落盘, -r 输出含 base / 不含 base 两段恢复\n"
-           "  时延 summary (止于得到解码还原像素, 格式同 bench_restore_pxdedup),\n"
+           "  纳入分布; 跳过重编码与落盘, -r 输出恢复时延 summary\n"
+           "  (统一口径 \"从该文件得到像素所需时间\": 含 base / 不含 base /\n"
+           "  仅 fallback 三段; 回退文件 JPEG 解码出像素并实测, 不再 0ms),\n"
            "  -q 在解码还原像素 Y 平面上直接计算 iqa (仅 psnr|ssim, 回退文件\n"
            "  不打分, 在含 base 口径按无损计入); -c 逐图 csv 行尾附加\n"
            "  restore_ms/is_fallback/score 列 (供 jls.sh -j 并行分片合并)\n");
@@ -1143,8 +1180,10 @@ int main(int argc, char *argv[])
            "[bench]       回退文件 (保留原 JPEG 字节) 按全零差量纳入分布\n");
     printf("[bench] 跳过重编码与落盘 (不产出恢复 jpg)\n");
     if (restore_sum)
-        printf("[bench] 恢复时延: 止于得到重编码前解码还原像素 (不含原图解码/统计/iqa),\n"
-               "[bench]       回退文件不实测, 按 0ms 计入含 base 口径\n");
+        printf("[bench] 恢复时延: 每张图实测 \"从该文件得到像素所需时间\" "
+               "(不含原图解码/统计/iqa),\n"
+               "[bench]       回退文件同样 JPEG 解码出像素并计时 "
+               "(含 base / 不含 base / 仅 fallback 三段)\n");
     if (g_iqa_on[0] || g_iqa_on[1])
         printf("[bench] 内联 iqa (%s%s%s): 重编码前解码还原像素 Y 平面 vs 原图解码 "
                "Y 平面, 不落盘恢复图\n",
@@ -1171,8 +1210,9 @@ int main(int argc, char *argv[])
         return 1;
     }
     if (restore_sum) {
-        g_restore_ms = malloc(g_cmp_total * sizeof(double));
-        if (!g_restore_ms) {
+        g_restore_ms  = malloc(g_cmp_total * sizeof(double));
+        g_fallback_ms = malloc(g_cmp_total * sizeof(double));
+        if (!g_restore_ms || !g_fallback_ms) {
             fprintf(stderr, "[bench] 时延样本缓冲分配失败\n");
             return 1;
         }
@@ -1264,46 +1304,52 @@ int main(int argc, char *argv[])
         bench_box_free(&b);
     }
 
-    /* ---- 恢复时延 (-r): 含 base / 不含 base 两段口径 (格式与
-     * bench_restore_pxdedup 一致) —— 时延样本止于得到解码还原像素;
-     * [含 base] 样本 = JPLS 实测 + 回退文件 0ms (保留原 JPEG 字节,
-     * 恢复 = 直接使用原文件, 时延实为 0); [不含 base] 仅 JPLS 实测。
-     * total_* 与 throughput 为实测汇总 (仅被压缩图) ---- */
+    /* ---- 恢复时延 (-r): 统一 "从该文件得到像素所需时间" ----
+     * [含 base] = JPLS 解码 + 回退文件 JPEG 解码, 全部实测;
+     * [不含 base] = 仅 JPLS 被压缩图; [仅 fallback] = 仅回退文件。 */
     if (g_restore_ms) {
         int fail = (int)g_restore_fail;
-        bench_box_t box_with, box_without;
+        bench_box_t box_with, box_without, box_fb;
         int have_without = (g_ns_r > 0) &&
                            bench_box_compute(g_restore_ms, g_ns_r, &box_without) == 0;
+        int have_fb = (g_ns_fb > 0) &&
+                      bench_box_compute(g_fallback_ms, g_ns_fb, &box_fb) == 0;
         int have_with = 0;
         double *with = NULL;
-        if (g_ns_r + g_fallback > 0)
-            with = malloc((g_ns_r + g_fallback) * sizeof(double));
+        if (g_ns_r + g_ns_fb > 0)
+            with = malloc((g_ns_r + g_ns_fb) * sizeof(double));
         if (with) {
             if (g_ns_r > 0)
                 memcpy(with, g_restore_ms, g_ns_r * sizeof(double));
-            for (size_t i = 0; i < g_fallback; i++)
-                with[g_ns_r + i] = 0.0;
-            have_with = bench_box_compute(with, g_ns_r + g_fallback, &box_with) == 0;
+            if (g_ns_fb > 0)
+                memcpy(with + g_ns_r, g_fallback_ms, g_ns_fb * sizeof(double));
+            have_with = bench_box_compute(with, g_ns_r + g_ns_fb, &box_with) == 0;
         }
         if (have_with)
-            bench_box_print_tag("含 base", &box_with, g_fallback, fail,
+            bench_box_print_tag("含 base (JPLS + 回退)", &box_with, 0, fail,
                                 g_restore_sum / 1e3);
         if (have_without)
-            bench_box_print_tag("不含 base", &box_without, 0, fail,
+            bench_box_print_tag("不含 base (仅 JPLS)", &box_without, 0, fail,
                                 g_restore_sum / 1e3);
-        if (restore_sum && (have_with || have_without)) {
+        if (have_fb)
+            bench_box_print_tag("仅 fallback (JPEG 解码到像素)", &box_fb, 0, 0,
+                                g_restore_sum / 1e3);
+        if (restore_sum && (have_with || have_without || have_fb)) {
             if (restore_summary_save(restore_sum,
                                      have_with ? &box_with : NULL,
                                      have_without ? &box_without : NULL,
-                                     fail, g_ns_r,
+                                     have_fb ? &box_fb : NULL,
+                                     fail, g_ns_r + g_ns_fb,
+                                     g_ns_fb, 0,
                                      g_restore_sum / 1e3) == 0)
-                printf("[bench] 恢复时延统计 (得到像素为止): %s (含 base / 不含 base 两段)\n",
-                       restore_sum);
+                printf("[bench] 恢复时延统计 (得到像素为止): %s"
+                       " (含 base / 不含 base / 仅 fallback 三段)\n", restore_sum);
             else
                 rc = 1;
         }
         if (have_with)    bench_box_free(&box_with);
         if (have_without) bench_box_free(&box_without);
+        if (have_fb)      bench_box_free(&box_fb);
         free(with);
     }
 
@@ -1330,7 +1376,7 @@ int main(int argc, char *argv[])
 
     free(g_s_mean_y); free(g_s_max_y); free(g_s_p99_y);
     free(g_s_mean_all); free(g_s_max_all);
-    free(g_restore_ms);
+    free(g_restore_ms); free(g_fallback_ms);
     for (int m = 0; m < IQA_NMETHODS; m++) free(g_iqa_scores[m]);
     /* 解码失败 / 无有效统计样本时以非 0 退出 (实验脚本 set -e 感知) */
     return (rc != 0 || g_restore_fail > 0) ? 1 : 0;

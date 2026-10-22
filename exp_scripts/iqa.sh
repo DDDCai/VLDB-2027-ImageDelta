@@ -3,10 +3,11 @@
 # IQA 统一评估脚本 - 支持多种图像质量评估方法
 #
 # 用法:
-#   ./run_iqa.sh -i <input_dir> -o <original_dir> -m <method> [-b <总图片数>]
+#   ./run_iqa.sh -i <input_dir> -o <original_dir> -m <method>[,<method>...] [-b <总图片数>]
 #
 # 方法:
-#   psnr, ssim          - C 实现的 IQA (iqa/bin/iqa)
+#   psnr, ssim          - C 实现的 IQA (iqa/bin/iqa); 逗号分隔可多个,
+#                         共用同一次灰度解码同时计算 (如 -m psnr,ssim)
 #   alex, vgg, squeeze  - Python LPIPS (iqa/lpips_torch.py)
 #   diff                - diff 逐文件比对原始 JPEG 二进制
 #
@@ -44,6 +45,7 @@ set -euo pipefail
 RUN_START_NS="$(date +%s%N 2>/dev/null || echo 0)"
 
 # 脚本位于 exp_scripts/, 项目根目录为其上一级
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IQA_SRC_DIR="${PROJECT_ROOT}/iqa"
 IQA_BIN_DIR="${PROJECT_ROOT}/iqa/bin"
@@ -54,17 +56,25 @@ JPEG_TURBO_DIR="${PROJECT_ROOT}/libjpeg-turbo-1.5.2/install-simd"
 INPUT_DIR=""
 ORIG_DIR=""
 METHOD=""
+METHODS=()                  # -m 逗号分隔展开; psnr/ssim 一次解码同时计算
 TOTAL_IMGS=""               # -b: 数据集总图片数 (空 = 不给, 不计 base)
 BASE_BYTES=0                # -B: 恢复图与原图逐位一致即 base (压缩端回退未压缩)
 VERBOSE=0
+SCORES_FILE=""              # -S: 复用已有逐文件分值 (跳过解码, 仅供 psnr/ssim)
+SUMMARY_TPL=""              # -Q: 汇总输出路径模板 (%s = 方法名)
+DUMP_SCORES=""              # -D: 仅跑 C 打分并写逐图分值 (分片并行用)
+BUILD_ONLY=0                # -K: 只编译 C 打分工具后退出
 
 usage() {
-    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method> [-b <总图片数> | -B] [-v]"
+    echo "用法: $0 -i <input_dir> -o <original_dir> -m <method>[,<method>...] [-b <总图片数> | -B] [-v] [-Q <模板>]"
     echo ""
     echo "选项:"
     echo "  -i <目录>    待评估图片目录 (例如 restore 输出目录)"
     echo "  -o <目录>    原始图片目录 (ground truth)"
-    echo "  -m <方法>    IQA 方法: psnr | ssim | alex | vgg | squeeze | diff"
+    echo "  -m <方法>    IQA 方法, 逗号分隔可多个: psnr | ssim | alex | vgg | squeeze | diff"
+    echo "               psnr/ssim 合并为一次解码同时计算"
+    echo "  -Q <模板>    汇总输出路径模板 (%s 代入方法名), 例如 .../%s/summary.txt"
+    echo "  -S <文件>    使用已有逐文件分值 (psnr/ssim; 跳过解码, 内部使用)"
     echo "  -b <总图片数> 数据集总图片数 (仅 \"含 base\" 口径的箱线图数据用)。给了则"
     echo "                base 图数 = 总图片数 - 恢复图片数 (input 目录的 jpg/jpeg"
     echo "                数, 即非 base 图数), base 图按无损计入 (psnr=100 dB,"
@@ -96,7 +106,7 @@ usage() {
     exit 0
 }
 
-while getopts "i:o:m:b:Bvh" opt; do
+while getopts "i:o:m:b:BvQ:S:D:Kh" opt; do
     case $opt in
         i) INPUT_DIR="$OPTARG" ;;
         o) ORIG_DIR="$OPTARG" ;;
@@ -104,12 +114,17 @@ while getopts "i:o:m:b:Bvh" opt; do
         b) TOTAL_IMGS="$OPTARG" ;;
         B) BASE_BYTES=1 ;;
         v) VERBOSE=1 ;;
+        Q) SUMMARY_TPL="$OPTARG" ;;
+        S) SCORES_FILE="$OPTARG" ;;
+        D) DUMP_SCORES="$OPTARG" ;;
+        K) BUILD_ONLY=1 ;;
         h) usage ;;
         *) usage ;;
     esac
 done
 
-if [ -z "${INPUT_DIR}" ] || [ -z "${ORIG_DIR}" ] || [ -z "${METHOD}" ]; then
+if [ "${BUILD_ONLY}" != 1 ] \
+    && { [ -z "${INPUT_DIR}" ] || [ -z "${ORIG_DIR}" ] || [ -z "${METHOD}" ]; }; then
     echo "错误: -i, -o, -m 均为必选参数"
     usage
 fi
@@ -174,6 +189,30 @@ compile_iqa() {
     echo "      编译完成: ${IQA_BIN}"
 }
 
+# 按需编译 C 打分工具 (psnr/ssim)
+ensure_iqa_bin() {
+    local need=0
+    if [ ! -f "${IQA_BIN}" ] \
+        || [ "${IQA_SRC_DIR}/main.c" -nt "${IQA_BIN}" ] \
+        || [ "${IQA_SRC_DIR}/iqa_psnr.c" -nt "${IQA_BIN}" ] \
+        || [ "${IQA_SRC_DIR}/iqa_ssim.c" -nt "${IQA_BIN}" ]; then
+        need=1
+    fi
+    if [ ! -f "${IQA_BUILD_STAMP}" ] \
+        || [ "$(cat "${IQA_BUILD_STAMP}" 2>/dev/null)" != "IQA_DEBUG_PER_IMAGE" ]; then
+        need=1
+    fi
+    if [ "${need}" = 1 ]; then
+        compile_iqa
+    fi
+}
+
+# -K: 仅编译 C 工具 (供并行分片在启动前统一预编译, 避免并发编译)
+if [ "${BUILD_ONLY}" = 1 ]; then
+    ensure_iqa_bin
+    exit 0
+fi
+
 # ---- 参数校验 ----
 if [ ! -d "${INPUT_DIR}" ]; then
     echo "错误: input 目录不存在: ${INPUT_DIR}"
@@ -184,22 +223,164 @@ if [ ! -d "${ORIG_DIR}" ]; then
     exit 1
 fi
 
+# ---- 方法列表解析/去重 ----
+IFS=',' read -r -a _RAW_METHODS <<< "${METHOD}"
+METHODS=()
+for _m in "${_RAW_METHODS[@]}"; do
+    _m="${_m// /}"
+    _m="${_m//$'\t'/}"
+    [ -z "${_m}" ] && continue
+    case "${_m}" in
+        psnr|ssim|alex|vgg|squeeze|diff) ;;
+        *)
+            echo "错误: 未知方法 '${_m}' (支持: psnr, ssim, alex, vgg, squeeze, diff)"
+            exit 1
+            ;;
+    esac
+    _dup=0
+    for _x in ${METHODS[@]+"${METHODS[@]}"}; do
+        [ "${_x}" = "${_m}" ] && _dup=1
+    done
+    [ "${_dup}" = 1 ] && continue
+    METHODS+=("${_m}")
+done
+if [ ${#METHODS[@]} -eq 0 ]; then
+    echo "错误: -m 未指定有效方法"
+    exit 1
+fi
+METHOD="${METHODS[0]}"
+
+# -D: 只跑 C 打分并把“逐图分值 + 汇总块”写到文件 (分片并行用), 不做统计
+if [ -n "${DUMP_SCORES}" ]; then
+    if [ -n "${SCORES_FILE}" ]; then
+        echo "错误: -D 与 -S 不能同时使用"
+        exit 1
+    fi
+    for _m in "${METHODS[@]}"; do
+        case "${_m}" in
+            psnr|ssim) ;;
+            *) echo "错误: -D 仅支持 psnr/ssim (收到 ${_m})"; exit 1 ;;
+        esac
+    done
+    ensure_iqa_bin
+    mkdir -p "$(dirname "${DUMP_SCORES}")"
+    _base_arg=()
+    [ "${BASE_BYTES}" = 1 ] && _base_arg=(--base-bytes)
+    _csv="$(IFS=,; echo "${METHODS[*]}")"
+    "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${_csv}" \
+        ${_base_arg[@]+"${_base_arg[@]}"} > "${DUMP_SCORES}"
+    exit 0
+fi
+
+# -S 复用分值仅支持单个 psnr/ssim
+if [ -n "${SCORES_FILE}" ]; then
+    if [ ${#METHODS[@]} -ne 1 ]; then
+        echo "错误: -S 一次只能复用一个方法的分值"
+        exit 1
+    fi
+    case "${METHOD}" in
+        psnr|ssim) ;;
+        *) echo "错误: -S 仅支持 psnr/ssim"; exit 1 ;;
+    esac
+    if [ ! -f "${SCORES_FILE}" ]; then
+        echo "错误: -S 分值文件不存在: ${SCORES_FILE}"
+        exit 1
+    fi
+fi
+
+# ---- 多方法: psnr/ssim 合并为一次解码; 其他方法各自执行 ----
+# 父进程只负责 C 方法的一次性解码与调度, 汇总仍由子进程按单方法生成
+if [ ${#METHODS[@]} -gt 1 ]; then
+    C_METHODS=()
+    for _m in "${METHODS[@]}"; do
+        case "${_m}" in
+            psnr|ssim) C_METHODS+=("${_m}") ;;
+        esac
+    done
+
+    TMP_SCORES=""
+    TMP_SCORE_DIR=""
+    _wall_s=""
+    if [ ${#C_METHODS[@]} -gt 0 ]; then
+        ensure_iqa_bin
+        TMP_SCORES="$(mktemp)"
+        _base_arg=()
+        [ "${BASE_BYTES}" = 1 ] && _base_arg=(--base-bytes)
+        _csv="$(IFS=,; echo "${C_METHODS[*]}")"
+        _t0="$(date +%s%N 2>/dev/null || echo 0)"
+        "${IQA_BIN}" "${ORIG_DIR}" "${INPUT_DIR}" "${_csv}" \
+            ${_base_arg[@]+"${_base_arg[@]}"} > "${TMP_SCORES}"
+        _t1="$(date +%s%N 2>/dev/null || echo 0)"
+        _wall_s="$(awk -v a="${_t0}" -v b="${_t1}" \
+            'BEGIN { if (a <= 0 || b <= 0 || b < a) print ""; else printf "%.2f", (b - a) / 1e9 }')"
+        # 拆成每个方法一份: 逐图分值 + 该方法的汇总块 (以 #METHOD 分段)
+        TMP_SCORE_DIR="$(mktemp -d)"
+        for _m in "${C_METHODS[@]}"; do
+            _sf="${TMP_SCORE_DIR}/${_m}.scores"
+            grep -E "  ${_m} = " "${TMP_SCORES}" > "${_sf}" || true
+            awk -v want="${_m}" '
+                /^#METHOD / { cur = $2; next }
+                cur == want { print }
+            ' "${TMP_SCORES}" >> "${_sf}"
+        done
+    fi
+
+    if [ -n "${SUMMARY_TPL}" ]; then
+        case "${SUMMARY_TPL}" in
+            *%s*) ;;
+            *) echo "错误: 多方法时 -Q 模板必须包含 %s"; exit 1 ;;
+        esac
+    fi
+
+    for _m in "${METHODS[@]}"; do
+        _args=(-i "${INPUT_DIR}" -o "${ORIG_DIR}" -m "${_m}")
+        [ -n "${TOTAL_IMGS}" ] && _args+=(-b "${TOTAL_IMGS}")
+        [ "${BASE_BYTES}" = 1 ] && _args+=(-B)
+        [ "${VERBOSE}" = 1 ] && _args+=(-v)
+        _is_c=0
+        for _x in "${C_METHODS[@]}"; do
+            [ "${_x}" = "${_m}" ] && _is_c=1
+        done
+        if [ "${_is_c}" = 1 ]; then
+            _args+=(-S "${TMP_SCORE_DIR}/${_m}.scores")
+        fi
+
+        if [ -n "${SUMMARY_TPL}" ]; then
+            _target="${SUMMARY_TPL//%s/${_m}}"
+            mkdir -p "$(dirname "${_target}")"
+            if [ "${_is_c}" = 1 ] && [ -n "${_wall_s}" ]; then
+                IQA_WALL_S="${_wall_s}" \
+                    "${SCRIPT_PATH}" "${_args[@]}" > "${_target}"
+            else
+                "${SCRIPT_PATH}" "${_args[@]}" > "${_target}"
+            fi
+            echo "  结果: ${_target}"
+        else
+            echo ""
+            echo "============================================================"
+            echo "  方法: ${_m}"
+            echo "============================================================"
+            if [ "${_is_c}" = 1 ] && [ -n "${_wall_s}" ]; then
+                IQA_WALL_S="${_wall_s}" "${SCRIPT_PATH}" "${_args[@]}"
+            else
+                "${SCRIPT_PATH}" "${_args[@]}"
+            fi
+        fi
+    done
+    if [ -n "${TMP_SCORES}" ]; then
+        rm -f "${TMP_SCORES}"
+    fi
+    if [ -n "${TMP_SCORE_DIR}" ]; then
+        rm -rf "${TMP_SCORE_DIR}"
+    fi
+    exit 0
+fi
+
+# ---- 单方法: 编译/依赖检查 ----
 case "${METHOD}" in
     psnr|ssim)
-        _needs_recompile=0
-        if [ ! -f "${IQA_BIN}" ] \
-            || [ "${IQA_SRC_DIR}/main.c" -nt "${IQA_BIN}" ] \
-            || [ "${IQA_SRC_DIR}/iqa_psnr.c" -nt "${IQA_BIN}" ] \
-            || [ "${IQA_SRC_DIR}/iqa_ssim.c" -nt "${IQA_BIN}" ]; then
-            _needs_recompile=1
-        fi
-        # 编译选项变化 (如新增 IQA_DEBUG_PER_IMAGE) 也需要重新编译
-        if [ ! -f "${IQA_BUILD_STAMP}" ] \
-            || [ "$(cat "${IQA_BUILD_STAMP}" 2>/dev/null)" != "IQA_DEBUG_PER_IMAGE" ]; then
-            _needs_recompile=1
-        fi
-        if [ "${_needs_recompile}" = 1 ]; then
-            compile_iqa
+        if [ -z "${SCORES_FILE}" ]; then
+            ensure_iqa_bin
         fi
         ;;
     alex|vgg|squeeze)
@@ -210,11 +391,14 @@ case "${METHOD}" in
         ;;
     diff)
         ;;
-    *)
-        echo "错误: 未知方法 '${METHOD}' (支持: psnr, ssim, alex, vgg, squeeze, diff)"
-        exit 1
-        ;;
 esac
+
+# ---- 单方法 -Q: 汇总写入模板指定文件 ----
+if [ -n "${SUMMARY_TPL}" ]; then
+    _target="${SUMMARY_TPL//%s/${METHOD}}"
+    mkdir -p "$(dirname "${_target}")"
+    exec > "${_target}"
+fi
 
 # ---- 统计输入 (递归遍历所有子目录): 恢复图片数 = 非 base 图数 ----
 IMG_COUNT=$(find "${INPUT_DIR}" \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)
@@ -280,6 +464,16 @@ TMP_OUT="$(mktemp)"
 TMP_SORTED="$(mktemp)"
 trap 'rm -f "${TMP_OUT}" "${TMP_SORTED}"' EXIT
 
+if [ -n "${SCORES_FILE}" ]; then
+    # -S: 复用父进程一次解码得到的“逐图分值 + 汇总块”, 仅做统计, 不再解码
+    # (父进程按方法拆分, 因此这里无需再按方法过滤)
+    cp "${SCORES_FILE}" "${TMP_OUT}"
+    if [ "${VERBOSE}" = 1 ]; then
+        cat "${TMP_OUT}"
+    else
+        grep -v ' = ' "${TMP_OUT}" || true
+    fi
+else
 case "${METHOD}" in
     psnr|ssim)
         base_arg=()
@@ -345,6 +539,7 @@ case "${METHOD}" in
         echo "  汇总: ${total} 文件, ${same} 相同, ${diff_count} 不同, ${missing} 跳过"
         ;;
 esac
+fi
 
 # ---- -B: 从工具输出提取 base 张数 (恢复图与原图逐位一致, 执行后回填) ----
 if [ "${BASE_BYTES}" = 1 ]; then
@@ -494,19 +689,32 @@ if [ -n "${DISTORT_MODE}" ]; then
 fi
 
 # ---- 总运行时间 ----
-_run_end_ns="$(date +%s%N 2>/dev/null || echo 0)"
-echo ""
-awk -v s="${RUN_START_NS}" -v e="${_run_end_ns}" '
-BEGIN {
-    if (s <= 0 || e <= 0 || e < s) {
-        print "  总运行时间  : N/A (date 不支持纳秒)"
-        exit
-    }
-    d = (e - s) / 1e9
-    if (d < 60)
-        printf "  总运行时间  : %.2f 秒\n", d
-    else
-        printf "  总运行时间  : %d 分 %.1f 秒\n", int(d / 60), d % 60
-}'
+# 分片并行时由调用方通过 IQA_WALL_S 传入实际打分墙钟时间 (各分片同时运行,
+# 单进程 -S 统计耗时没有意义)
+if [ -n "${IQA_WALL_S:-}" ]; then
+    echo ""
+    awk -v d="${IQA_WALL_S}" '
+    BEGIN {
+        if (d < 60)
+            printf "  总运行时间  : %.2f 秒\n", d
+        else
+            printf "  总运行时间  : %d 分 %.1f 秒\n", int(d / 60), d % 60
+    }'
+else
+    _run_end_ns="$(date +%s%N 2>/dev/null || echo 0)"
+    echo ""
+    awk -v s="${RUN_START_NS}" -v e="${_run_end_ns}" '
+    BEGIN {
+        if (s <= 0 || e <= 0 || e < s) {
+            print "  总运行时间  : N/A (date 不支持纳秒)"
+            exit
+        }
+        d = (e - s) / 1e9
+        if (d < 60)
+            printf "  总运行时间  : %.2f 秒\n", d
+        else
+            printf "  总运行时间  : %d 分 %.1f 秒\n", int(d / 60), d % 60
+    }'
+fi
 
 echo ""

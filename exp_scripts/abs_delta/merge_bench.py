@@ -12,7 +12,10 @@
     含 base 口径按无损常量计入 (同 save_iqa_file)
   - 计数键 (cmp_total/restored_ok/restore_fail/fallback_count/compare_ok/
     compare_fail/wall_s) 各分片求和; JPLS 恢复图片数取各分片 restore
-    summary 的 total_images (bench 的 g_ns_r == g_jpls_ok, 精确)
+    summary 的 jpls_images (旧分片无该键时按 CSV 非回退行数)
+  - 恢复时延三段: [含 base] = 全部实测 (JPLS + 回退文件), [不含 base]
+    = JPLS, [仅 fallback] = 回退文件; 回退行 restore_ms 为实测 JPEG
+    解码到像素的耗时 (不再 0ms)
 用法:
   merge_bench.py --parts D1 D2 ... --methods none|psnr[,ssim] --near <n> \
                  --total-imgs <N> --cmp-dir <显示用> --orig-dir <显示用> \
@@ -381,11 +384,13 @@ def main():
                if m.strip() and m.strip() != "none"]
     parts = [p for p in args.parts if p]
 
-    # ---- 分片 summary 计数求和 + restore.txt 的 total_images (JPLS 数) ----
+    # ---- 分片 summary 计数求和 + restore.txt 的 jpls_images (JPLS 数) ----
+    # 注: restore.txt 的 total_images 现在是 "全部实测样本" (JPLS + 回退),
+    # iqa 的恢复图片数需取 jpls_images (旧分片无该键时按 CSV 非回退行数回退)
     sums = {k: 0 for k in SUM_INT_KEYS}
     wall_s = 0.0
     jpls_ok = 0
-    have_rtxt = False
+    have_jpls = False
     for p in parts:
         kv = load_kv(os.path.join(p, "summary.txt"))
         for k in SUM_INT_KEYS:
@@ -393,13 +398,15 @@ def main():
         wall_s += float(kv.get("wall_s", "0").split()[0])
         rtxt = os.path.join(p, "restore.txt")
         if os.path.exists(rtxt):
-            jpls_ok += int(float(load_kv(rtxt).get("total_images", "0").split()[0]))
-            have_rtxt = True
+            rkv = load_kv(rtxt)
+            if "jpls_images" in rkv:
+                jpls_ok += int(float(rkv["jpls_images"].split()[0]))
+                have_jpls = True
 
     # ---- per_image.csv ----
     header, rows = load_csv(parts)
-    if not have_rtxt:
-        # 分片未落 -r 时回退: 非回退行数 (维度不匹配等罕见情形会少计)
+    if not have_jpls:
+        # 分片未落 -r 或无 jpls_images 时回退: 非回退行数
         jpls_ok = sum(1 for r in rows if r.get("is_fallback", "0") == "0")
     fallback_count = sums["fallback_count"]
     os.makedirs(os.path.dirname(os.path.abspath(args.out_csv)), exist_ok=True)
@@ -465,26 +472,33 @@ def main():
     ms_all = [fcol(r, "restore_ms") for r in rows]
     ms_nb = [fcol(r, "restore_ms") for r in rows
              if r.get("is_fallback", "0") == "0"]
+    ms_fb = [fcol(r, "restore_ms") for r in rows
+             if r.get("is_fallback", "0") == "1"]
     r_time_s = sum(ms_all) / 1e3
     os.makedirs(os.path.dirname(os.path.abspath(args.out_restore)), exist_ok=True)
     with open(args.out_restore, "w") as f:
         f.write("# bench_abs_delta_jpegls 恢复时延统计 (单位: ms, 全部按所有样本计算)\n")
-        f.write("# 时延口径: 止于得到重编码前解码还原像素 (无重编码与落盘, 不含\n")
-        f.write("#           原图解码 / |Δ| 统计 / iqa); wall_s/总耗时含统计与 iqa 开销\n")
+        f.write("# 统一口径: 每张图实测 \"从该文件得到像素所需时间\" (无重编码与落盘,\n")
+        f.write("#   不含原图解码 / |Δ| 统计 / iqa); wall_s/总耗时含统计与 iqa 开销\n")
         if ms_all:
-            f.write("# [含 base] 时延分位含回退文件 (保留原 JPEG 字节, 恢复 = 直接\n")
-            f.write("# 使用原文件, 各计 0ms 样本, 张数见 fallback_count)\n")
+            f.write("# [含 base] 全体 = JPLS 被压缩图 + 回退文件, 全部实测\n")
             fmt_box_block(f, "", box_stats(ms_all), sums["restore_fail"],
                           r_time_s)
             f.write("fallback_count=%d\n" % fallback_count)
         f.write("total_time_s=%.2f\n" % r_time_s)
-        f.write("total_images=%d\n" % jpls_ok)
+        f.write("total_images=%d\n" % len(rows))
+        f.write("jpls_images=%d\n" % jpls_ok)
         f.write("throughput_imgs_per_s=%.3f\n"
-                % (jpls_ok / r_time_s if r_time_s > 0 else 0.0))
+                % (len(rows) / r_time_s if r_time_s > 0 else 0.0))
         if ms_nb:
             f.write("# [不含 base] 仅 JPLS 被压缩图的单图恢复时延 (键名加 nonbase_ 前缀)\n")
             fmt_box_block(f, "nonbase_", box_stats(ms_nb), sums["restore_fail"],
                           r_time_s)
+        if ms_fb:
+            f.write("# [仅 fallback] 仅回退文件 (内容为原 JPEG 字节) 的 JPEG 解码到像素\n")
+            f.write("#   (键名加 fallback_ 前缀; 归因段)\n")
+            fmt_box_block(f, "fallback_", box_stats(ms_fb), 0, r_time_s)
+            f.write("fallback_images=%d\n" % len(ms_fb))
 
     # ---- iqa 逐方法输出 (复刻 save_iqa_file, 格式与 iqa.sh 汇总一致) ----
     if not methods:

@@ -290,14 +290,60 @@ static void dir_cleanup(void)
     g_stack_cap = 0;
 }
 
+/* 一次解码可同时计算的多个方法的状态 (psnr/ssim) */
+typedef struct {
+    const char *name;
+    iqa_func_t  func;
+    double      mid_threshold;
+    double      threshold;
+    double      perfect;
+    const char *unit;
+    double      sum;
+    double      sum_np;
+    int         np_cnt;
+    int         count;
+    int         bad;
+    int         mid_cnt;
+    int         good_cnt;
+    int         perfect_cnt;
+} iqa_sel_t;
+
+/* 输出单个方法的汇总 (格式与旧版单方法输出完全一致) */
+static void print_summary(const iqa_sel_t *m, int base_mode, int base_cnt)
+{
+    printf("\n");
+    if (base_mode)
+        printf("  base 图 (与原图逐位一致, 记为 base): %d 张\n", base_cnt);
+    if (m->count > 0) {
+        printf("  均值 (全部 %d%s 文件): %.4f%s\n", m->count,
+               base_mode ? " 非base" : "", m->sum / m->count, m->unit);
+        if (m->np_cnt > 0)
+            printf("  均值 (排除 %d 张完全一致, %d 文件): %.4f%s\n",
+                   m->perfect_cnt, m->np_cnt, m->sum_np / m->np_cnt, m->unit);
+        else
+            printf("  排除完全一致后无差异样本\n");
+        printf("  质量分段:\n");
+        printf("    较差 (%s < %.2f)          : %d 张\n",
+               m->name, m->mid_threshold, m->bad);
+        printf("    中等 (%.2f ≤ %s < %.2f) : %d 张\n",
+               m->mid_threshold, m->name, m->threshold, m->mid_cnt);
+        printf("    达标 (%s ≥ %.2f)         : %d 张\n",
+               m->name, m->threshold, m->good_cnt);
+        if (m->perfect >= 0.0)
+            printf("  完全一致 (等于 %.2f): %d 张\n", m->perfect, m->perfect_cnt);
+    } else {
+        printf("\n  无有效比较\n");
+    }
+}
+
 int main(int argc, char **argv)
 {
     /* 统一设置 OpenMP 线程数 (编译期宏 COMPASS_NTHREADS, 见 omp_threads.h) */
     setup_omp_threads();
 
     if (argc != 4 && !(argc == 5 && strcmp(argv[4], "--base-bytes") == 0)) {
-        fprintf(stderr, "用法: %s <original_dir> <restore_dir> <method> [--base-bytes]\n", argv[0]);
-        fprintf(stderr, "  method: psnr | ssim\n");
+        fprintf(stderr, "用法: %s <original_dir> <restore_dir> <method[,method...]> [--base-bytes]\n", argv[0]);
+        fprintf(stderr, "  method: psnr | ssim (逗号分隔可在一次解码中同时计算)\n");
         fprintf(stderr, "  --base-bytes: 恢复图与原图逐位一致的文件记为 base (压缩端\n");
         fprintf(stderr, "      回退保留原 JPEG 字节、未真正压缩的图), 跳过打分仅计数\n");
         fprintf(stderr, "  LPIPS: python3 iqa/lpips_torch.py <a> <b> [alex|vgg|squeeze]\n");
@@ -306,31 +352,64 @@ int main(int argc, char **argv)
 
     const char *orig_dir    = argv[1];
     const char *restore_dir = argv[2];
-    const char *method_name = argv[3];
+    const char *methods_arg = argv[3];
     const int   base_mode   = (argc == 5);   /* --base-bytes */
 
-    /* 查找方法 */
-    iqa_func_t iqa_func = NULL;
-    double mid_threshold = 0.0;
-    double threshold = 0.0;
-    double perfect_val = -1.0;   /* -1 表示无完美统计 */
-    const char *unit = "";
-    for (int i = 0; i < iqa_method_count; i++) {
-        if (strcasecmp(iqa_methods[i].name, method_name) == 0) {
-            iqa_func = iqa_methods[i].func;
-            mid_threshold = iqa_methods[i].mid_threshold;
-            threshold = iqa_methods[i].threshold;
-            perfect_val = iqa_methods[i].perfect;
-            if (strcasecmp(method_name, "psnr") == 0)
-                unit = " dB";
-            break;
-        }
+    /* 解析逗号分隔的方法列表: 同一次解码内计算全部指定方法 */
+    iqa_sel_t sels[8];
+    int nsel = 0;
+    char *methods_dup = strdup(methods_arg);
+    if (!methods_dup) {
+        fprintf(stderr, "[iqa] 内存分配失败\n");
+        return 1;
     }
-    if (!iqa_func) {
-        fprintf(stderr, "[iqa] 未知方法: %s (支持:", method_name);
-        for (int i = 0; i < iqa_method_count; i++)
-            fprintf(stderr, " %s", iqa_methods[i].name);
-        fprintf(stderr, ")\n");
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(methods_dup, ",", &saveptr);
+         tok; tok = strtok_r(NULL, ",", &saveptr)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        char *end = tok + strlen(tok);
+        while (end > tok && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        if (*tok == '\0')
+            continue;
+
+        const iqa_method_t *meta = NULL;
+        for (int i = 0; i < iqa_method_count; i++) {
+            if (strcasecmp(iqa_methods[i].name, tok) == 0) {
+                meta = &iqa_methods[i];
+                break;
+            }
+        }
+        if (!meta) {
+            fprintf(stderr, "[iqa] 未知方法: %s (支持:", tok);
+            for (int i = 0; i < iqa_method_count; i++)
+                fprintf(stderr, " %s", iqa_methods[i].name);
+            fprintf(stderr, ")\n");
+            free(methods_dup);
+            return 1;
+        }
+        /* 去重: 同名方法只算一次 */
+        int dup = 0;
+        for (int i = 0; i < nsel; i++)
+            if (sels[i].func == meta->func) { dup = 1; break; }
+        if (dup)
+            continue;
+        if (nsel >= (int)(sizeof(sels) / sizeof(sels[0]))) {
+            fprintf(stderr, "[iqa] 方法数量过多\n");
+            free(methods_dup);
+            return 1;
+        }
+        iqa_sel_t *s = &sels[nsel++];
+        memset(s, 0, sizeof(*s));
+        s->name = meta->name;
+        s->func = meta->func;
+        s->mid_threshold = meta->mid_threshold;
+        s->threshold = meta->threshold;
+        s->perfect = meta->perfect;
+        s->unit = (strcasecmp(meta->name, "psnr") == 0) ? " dB" : "";
+    }
+    free(methods_dup);
+    if (nsel == 0) {
+        fprintf(stderr, "[iqa] 未指定有效方法\n");
         return 1;
     }
 
@@ -352,15 +431,7 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        double   sum          = 0.0;   /* 全部样本累计 (包含完全一致) */
-        double   sum_np       = 0.0;   /* 非完全一致样本累计 */
-        int      np_cnt       = 0;     /* 非完全一致样本数 */
-        int      count        = 0;
         int      base_cnt     = 0;     /* --base-bytes: 与原图逐位一致 (未压缩) 的文件数 */
-        int      bad          = 0;   /* 低于 mid_threshold 的较差文件数 */
-        int      mid_cnt      = 0;   /* 位于 [mid_threshold, threshold) 的中等文件数 */
-        int      good_cnt     = 0;   /* 达到 threshold 的达标文件数 */
-        int      perfect_cnt  = 0;   /* 等于完美分值 (完全一致) 的文件数 */
         struct dirent *ent;
 
         for (;;) {
@@ -427,24 +498,28 @@ int main(int argc, char **argv)
                     continue;
                 }
 
-                double score = iqa_func(po, pr, wo, ho);
+                /* 同一对像素缓冲只解码一次, 依次计算所有指定方法 */
+                for (int mi = 0; mi < nsel; mi++) {
+                    iqa_sel_t *s = &sels[mi];
+                    double score = s->func(po, pr, wo, ho);
 #ifdef IQA_DEBUG_PER_IMAGE
-                printf("  %-40s  %s = %.4f%s\n", rel, method_name, score, unit);
+                    printf("  %-40s  %s = %.4f%s\n", rel, s->name, score, s->unit);
 #endif
-                sum += score;
-                count++;
-                if (score < mid_threshold)
-                    bad++;
-                else if (score < threshold)
-                    mid_cnt++;
-                else
-                    good_cnt++;
-                if (perfect_val >= 0.0 &&
-                    score >= perfect_val - 1e-9 && score <= perfect_val + 1e-9)
-                    perfect_cnt++;
-                else {
-                    sum_np += score;
-                    np_cnt++;
+                    s->sum += score;
+                    s->count++;
+                    if (score < s->mid_threshold)
+                        s->bad++;
+                    else if (score < s->threshold)
+                        s->mid_cnt++;
+                    else
+                        s->good_cnt++;
+                    if (s->perfect >= 0.0 &&
+                        score >= s->perfect - 1e-9 && score <= s->perfect + 1e-9)
+                        s->perfect_cnt++;
+                    else {
+                        s->sum_np += score;
+                        s->np_cnt++;
+                    }
                 }
 
                 free(po); free(pr);
@@ -456,28 +531,12 @@ int main(int argc, char **argv)
 
         dir_cleanup();
 
-        printf("\n");
-        if (base_mode)
-            printf("  base 图 (与原图逐位一致, 记为 base): %d 张\n", base_cnt);
-        if (count > 0) {
-            printf("  均值 (全部 %d%s 文件): %.4f%s\n", count,
-                   base_mode ? " 非base" : "", sum / count, unit);
-            if (np_cnt > 0)
-                printf("  均值 (排除 %d 张完全一致, %d 文件): %.4f%s\n",
-                       perfect_cnt, np_cnt, sum_np / np_cnt, unit);
-            else
-                printf("  排除完全一致后无差异样本\n");
-            printf("  质量分段:\n");
-            printf("    较差 (%s < %.2f)          : %d 张\n",
-                   method_name, mid_threshold, bad);
-            printf("    中等 (%.2f ≤ %s < %.2f) : %d 张\n",
-                   mid_threshold, method_name, threshold, mid_cnt);
-            printf("    达标 (%s ≥ %.2f)         : %d 张\n",
-                   method_name, threshold, good_cnt);
-            if (perfect_val >= 0.0)
-                printf("  完全一致 (等于 %.2f): %d 张\n", perfect_val, perfect_cnt);
-        } else {
-            printf("\n  无有效比较\n");
+        /* 单方法保持旧输出; 多方法用 #METHOD 标记分段, 便于 iqa.sh
+         * 拆分出每个方法的“逐图分值 + 汇总块”供统计复用 */
+        for (int mi = 0; mi < nsel; mi++) {
+            if (nsel > 1)
+                printf("#METHOD %s\n", sels[mi].name);
+            print_summary(&sels[mi], base_mode, base_cnt);
         }
     }
 

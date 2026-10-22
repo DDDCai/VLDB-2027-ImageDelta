@@ -213,11 +213,6 @@ typedef int  (*compress_init_fn)(void);
 typedef void (*compress_cleanup_fn)(void);
 typedef int  (*compress_process_fn)(pipe_item_t *item);
 
-/* ---- Restore 函数指针 ---- */
-typedef int  (*restore_fn)(const char *output_path, const void *cmp_data,
-                           const dct_coeff_t *base_dct,
-                           const int cur_bw[3], const int cur_bh[3]);
-
 /* 方法描述结构 */
 typedef struct {
     int              method_id;        /* METHOD_xxx */
@@ -241,9 +236,6 @@ typedef struct {
     compress_init_fn    comp_init;
     compress_cleanup_fn comp_cleanup;
     compress_process_fn comp_process;
-
-    /* Restore 子方法 */
-    restore_fn          restore;
 
     /* 压缩器 ID (写入 cmp 文件, 用于恢复时选择解压算法) */
     int                 compress_method_id;
@@ -744,6 +736,17 @@ extern void (*restore_stats_hook)(const char *rel_path, const image_t *img,
  * bench_abs_delta 置 0: 顶层恢复只产出内存像素供统计, 跳过重编码与
  * 落盘——统计口径本就是重编码前像素, 编码写盘纯属开销) */
 extern int g_restore_write_top;
+
+/* bench 统一时延口径 "恢复 = 解码出像素" 的开关 (restore.c 定义,
+ * 默认 0 = 常规恢复语义)。置 1 后, 顶层恢复产物为 DCT 的方法
+ * (imdedup) 在编码落盘之前先 IDCT 解码为像素, 并把像素产出时刻写入
+ * g_restore_pixel_ready_ms —— bench_restore 的时延样本止于该时刻
+ * (编码/落盘只为 iqa 产出恢复 jpg, 不计入恢复时延)。 */
+extern int    g_restore_decode_top_pixels;
+
+/* 最近一次顶层恢复的 "像素产出" 时刻 (CLOCK_MONOTONIC, ms;
+ * 0 = 本次恢复未做 DCT→像素解码, bench 应以恢复返回时刻计时) */
+extern double g_restore_pixel_ready_ms;
 
 /* cmp 数据解析结构 (统一, 供恢复模式使用) */
 typedef struct {

@@ -20,6 +20,30 @@ static const uint16_t std_lum_table[64] = {
 };
 
 /* ============================================================
+ *  像素模型支持判定
+ *
+ *  image_t 是 "Y 全尺寸 + Cb/Cr 共用同一色度尺寸" 的三平面模型, 故只
+ *  接受 1/3 分量且 3 分量时 Cb/Cr 采样因子一致:
+ *    - 4 分量 (CMYK/YCCK) 无 YCbCr 语义, raw_data_out 下 libjpeg 按
+ *      num_components 索引行指针数组, 只给 3 路会越界写;
+ *    - Cb/Cr 采样不一致 (如 Y=2x2 / Cb=1x1 / Cr=2x2) 时, libjpeg 按各
+ *      分量自身宽度写行缓冲, 而 cr_buf 是按 Cb 尺寸分配的 → 越界写并
+ *      破坏堆 (实测该变体在后续 free 时 abort)。
+ *  不可支持的图由压缩端回退保留原 JPEG; bench 侧按 "解码器不支持的
+ *  变体" 跳过, 不计为流水线失败。
+ * ============================================================ */
+static int jpeg_planes_supported(const struct jpeg_decompress_struct *cinfo)
+{
+    if (cinfo->num_components < 1 || cinfo->num_components > 3)
+        return 0;
+    if (cinfo->num_components == 3 &&
+        (cinfo->comp_info[1].h_samp_factor != cinfo->comp_info[2].h_samp_factor ||
+         cinfo->comp_info[1].v_samp_factor != cinfo->comp_info[2].v_samp_factor))
+        return 0;
+    return 1;
+}
+
+/* ============================================================
  *  JPEG 解码为 YCbCr 像素 (raw_data_out 模式)
  * ============================================================ */
 
@@ -40,11 +64,9 @@ int jpeg_decode_to_pixels(const uint8_t *data, size_t data_len, image_t **image_
         return -1;
     }
 
-    /* pxdedup 三路(Y/Cb/Cr)架构仅支持 1/3 分量。4 分量 (CMYK/YCCK) 图在
-     * raw_data_out 模式下, libjpeg 会按 num_components 索引行指针数组,
-     * 只提供 3 路将发生越界写 (段错误), 故直接拒绝;
+    /* 三平面模型只支持 1/3 分量且 Cb/Cr 采样一致 (详见上方判定注释);
      * decode 失败后条目流转到 write 阶段自动回退保留原始 JPEG。 */
-    if (cinfo.num_components < 1 || cinfo.num_components > 3) {
+    if (!jpeg_planes_supported(&cinfo)) {
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
@@ -500,6 +522,14 @@ int jpeg_decode_to_dct(const uint8_t *data, size_t data_len,
         jpeg_destroy_decompress(&cinfo);
         return -1;
     }
+    /* Cb/Cr 采样因子不一致: 三平面模型无法表示 (色度共用尺寸), 且像素
+     * 重建会越界写, 与 4 分量同处理 —— 回退保留原图 */
+    if (!jpeg_planes_supported(&cinfo)) {
+        fprintf(stderr, "[pipe_dct_decode] Cb/Cr 采样因子不一致 (不支持的变体), 跳过: %s\n",
+                filepath ? filepath : "?");
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
 
     jvirt_barray_ptr *coef_arrays = jpeg_read_coefficients(&cinfo);
     if (!coef_arrays) {
@@ -654,6 +684,11 @@ int jpeg_decode_pixels_from_dct_coeffs(struct jpeg_decompress_struct *cinfo,
                                        image_t **image_out)
 {
     if (!cinfo || !dct || !image_out)
+        return -1;
+
+    /* 与 jpeg_decode_to_pixels 同口径: 三平面模型不支持的变体直接拒绝
+     * (正常流程在 dct_decode 阶段已拦下, 此处为防御性检查) */
+    if (!jpeg_planes_supported(cinfo))
         return -1;
 
     /* 1. IDCT 前置 (范围限制表 / 量化表 latch / IDCT 引擎) */
