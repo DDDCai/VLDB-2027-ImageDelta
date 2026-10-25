@@ -1,14 +1,22 @@
 #!/bin/bash
 #
 # abs_delta 实验: JPEG 重压缩基线 (recompress naive, DCT 域重新量化)
-#   逐真实数据集 (recompress -> restore bench -> iqa), 每个质量下降幅度各跑一遍。
+#   逐真实数据集 (recompress -> restore/abs_delta bench -> iqa),
+#   每个质量下降幅度各跑一遍。
 #
 # 方法说明:
 #   - recompress -m naive: 估计原图质量 Q, 令 Q' = clamp(Q - drop, 1, 100-drop),
 #     在 DCT 域按新量化表重新量化后熵编码 (不解码到像素, 不做 IDCT/FDCT)
-#   - 输出目录本身就是最终 jpg; 恢复 = 把这些 jpg 解码出像素。bench_restore_jpeg
-#     逐张实测 "读文件 + JPEG 解码到像素" 的时延, 压缩端回退保留的原图也一并
-#     实测 (它们同样是恢复目标), 不重编码、不落盘
+#   - 输出目录本身就是最终 jpg; 恢复 = 把这些 jpg 解码出像素。恢复统一
+#     口径 = 解码出像素, 单遍 bench 内完成: bench_abs_delta_jpeg 逐张实测
+#     "读文件 + JPEG 解码到像素" 的时延 (压缩端回退保留的原图也一并实测,
+#     它们同样是恢复目标), 同一次解码在计时之后与原图同口径解码像素逐像素
+#     比较 |Δ|, 统计误差分布 —— 与 compass.sh / jls.sh 的单遍 abs_delta
+#     模式一致, 不额外多解码一遍; 不重编码、不落盘
+#   - |Δ| 分布输出与 compass.sh / jxl_base.sh 同格式的
+#     abs_delta_results/q<drop>/{summary.txt,per_image.csv,hist.csv};
+#     回退保留原图与原始文件逐字节一致, |Δ| 恒 0, 按全零差量纳入分布
+#     (张数记 fallback_count, 逐图 csv 的 is_fallback 列可排除)
 #   - 多个 iqa 方法一次传入: psnr/ssim 共用同一次灰度解码 (iqa.sh 内部
 #     合并), 不再逐方法重复解码全部图片
 #   - IQA 再按文件清单分片并行 (IQA_SHARDS, 上限 4): 各分片 symlink 输入树
@@ -20,8 +28,10 @@
 #
 # 与 jxl.sh 的区别:
 #   - 方法为 naive (JPEG 重压缩), 有变量: QUALITY_DROPS 数组逐个质量下降幅度
-#     循环, 每个 drop 压缩一遍后立刻 restore bench + iqa
-#   - 恢复产物就是 jpg 本身, 恢复 bench 只做 JPEG 解码到像素 (无解压/差量)
+#     循环, 每个 drop 压缩一遍后立刻 restore/abs_delta bench + iqa
+#   - 恢复产物就是 jpg 本身, 单遍 bench 在同一次解码内完成时延采样与 |Δ|
+#     统计 (无解压/差量, 不额外多解码一遍; 原图解码与比较在计时之后, 不进入
+#     时延口径)
 #   - recompress 不支持 EXP_STATS_DIR 重定向, 压缩统计固定写
 #     <项目根>/exp_results/<时间>+naive.txt, 压缩完成后拷贝最新一份
 #   - 编译只做一次 (naive 的 drop 是运行时参数, 不是编译期宏)
@@ -30,10 +40,10 @@
 #   exp_scripts/abs_delta/jpeg_re.sh -q <iqa方法>[,<iqa方法>] [-d <数据集名>[,<数据集名>...]]
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
-# 只重跑恢复 bench (不重复 re-jpeg 重压缩, 产物已存在时):
+# 只重跑 restore/abs_delta bench (不重复 re-jpeg 重压缩, 产物已存在时):
 #   exp_scripts/abs_delta/jpeg_re.sh -k -q none -d mix
 #   (-k 复用 <数据集>/jpeg-re/recompressed/ 下已有重压缩产物, 只重跑
-#    restore bench / 可选 iqa; 不传 -q none 则同时重跑 iqa)
+#    时延 + |Δ| 单遍 bench / 可选 iqa; 不传 -q none 则同时重跑 iqa)
 #
 # 可选数据集 (-d, 逗号分隔多个, all = 全部):
 #   seed-data-edit  ${HOME}/data/seed-data-edit
@@ -50,6 +60,12 @@
 #   <数据集>/jpeg-re/restore_results/q<drop>/
 #     summary.txt                                  恢复时延箱线图统计 (jpg 解码到像素)
 #     bench_samples.csv                            逐样本明细 (jpg,rep,ms)
+#   <数据集>/jpeg-re/abs_delta_results/q<drop>/
+#     summary.txt     |Δ| 分布统计: 计数 + 像素级 (Y 平面 / 全平面) 分位数
+#                     + 按图箱线图 (mean/max/P99 各一组) (key=value)
+#     per_image.csv   逐图明细 (rel,pixels,mean/max/p99/非零率,is_fallback)
+#     hist.csv        |Δ| 直方图 (abs_diff,count_y,count_all, 0..255 全行,
+#                     供画分布图)
 #   <数据集>/jpeg-re/iqa_results/q<drop>/<方法>/summary.txt  iqa 评估输出
 #   (results 统计结果之上套一层方法目录 jpeg-re/, 与 compass / jxl 等并列互不覆盖)
 
@@ -76,7 +92,7 @@ SKIP_COMPRESS=false                   # -k: 跳过 re-jpeg 重压缩, 复用已�
 
 # 二进制与文件路径
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
-BENCH_BIN="${PROJECT_ROOT}/bin/bench_restore_jpeg"
+BENCH_BIN="${PROJECT_ROOT}/bin/bench_abs_delta_jpeg"   # 单遍: 时延 + |Δ| 分布
 EXP_RESULTS_DIR="${PROJECT_ROOT}/exp_results"
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序, 路径用户可用 -d 挑选)
@@ -231,18 +247,19 @@ usage() {
     echo "选项:"
     echo "  -q <方法>     IQA 方法 psnr|ssim|alex|vgg|squeeze|diff (必须),"
     echo "                逗号分隔可多个; psnr/ssim 一次解码同时计算;"
-    echo "                none = 不跑 iqa (只做压缩 + 恢复 bench)"
+    echo "                none = 不跑 iqa (只做压缩 + 恢复时延/|Δ| 分布)"
     echo "  -d <名称>     数据集名, 逗号分隔可多个 (默认: all = 全部), 可选:"
     for ds in "${DATASET_NAMES[@]}"; do
         echo "                ${ds} -> ${DATASET_PATHS[$ds]}"
     done
     echo "  -k            跳过 re-jpeg 重压缩, 复用 <数据集>/jpeg-re/recompressed"
-    echo "                已有产物 (只重跑 restore bench / iqa)"
+    echo "                已有产物 (只重跑 restore/abs_delta bench / iqa)"
     echo "  -h            显示帮助"
     echo "说明: 方法固定 JPEG 重压缩 (recompress naive, DCT 域重新量化),"
-    echo "      质量下降幅度 ${QUALITY_DROPS[*]} 逐个循环; 每轮 compress 后先跑"
-    echo "      恢复 bench (输出 jpg 全部解码到像素并计时, 含回退保留原图),"
-    echo "      再做 iqa"
+    echo "      质量下降幅度 ${QUALITY_DROPS[*]} 逐个循环; 每轮 compress 后跑"
+    echo "      一次 bench_abs_delta_jpeg (输出 jpg 全部解码到像素并计时, 含回退"
+    echo "      保留原图; 同次解码在计时之后统计与原图的 |Δ| 分布, 与 compass"
+    echo "      同格式), 最后做 iqa"
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录), 各数据集专门目录建在其下"
     echo "  IQA_SHARDS    IQA 分片并行数 (默认: 4, 上限 4; 1 = 串行)"
@@ -376,22 +393,23 @@ mkdir -p "${EXP_DIR}"
 echo "方法:     JPEG 重压缩 (recompress naive: DCT 域重新量化)"
 echo "质量下降: ${QUALITY_DROPS[*]} (逐个循环)"
 echo "恢复口径: 重压缩输出 jpg 全部解码到像素并计时 (含回退保留原图)"
+echo "误差分布: 输出 jpg vs 原图 逐像素 |Δ| (Y 平面 / 全平面, 含回退原图 |Δ|=0)"
 echo "压缩:     $( [ "${SKIP_COMPRESS}" = true ] && echo '跳过 (-k, 复用已有产物)' || echo 'recompress -m naive (DCT 域重新量化)' )"
 echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (重压缩输出直接评估)" || echo 'none (-q none, 不跑 iqa)' )"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 
 # ---- 编译: recompress (naive 的 drop 是运行时参数, 只编译一次) +
-#      恢复时延 bench (逐 jpg 解码到像素) ----
+#      恢复/|Δ| 单遍 bench (逐 jpg 解码到像素并计时, 同次解码统计误差) ----
 echo ""
-echo "[build] 编译 (recompress + bench_restore_jpeg)..."
+echo "[build] 编译 (recompress + bench_abs_delta_jpeg)..."
 make_quiet -C "${PROJECT_ROOT}/recompress" clean
 make_quiet -C "${PROJECT_ROOT}/recompress"
 if [ ! -x "${RC_BIN}" ]; then
     echo "错误: 编译产物缺失: ${RC_BIN}"
     exit 1
 fi
-make_quiet -C "${PROJECT_ROOT}" bench_restore_jpeg
+make_quiet -C "${PROJECT_ROOT}" bench_abs_delta_jpeg
 if [ ! -x "${BENCH_BIN}" ]; then
     echo "错误: 编译产物缺失: ${BENCH_BIN}"
     exit 1
@@ -403,7 +421,7 @@ if [ ${#IQA_METHODS[@]} -gt 0 ] && [ "${IQA_C_ONLY}" = 1 ] && \
     "${EXP_SCRIPTS}/iqa.sh" -K > /dev/null
 fi
 
-# ---- 质量下降幅度 x 数据集 双层循环 (压缩 -> 恢复 bench -> iqa) ----
+# ---- 质量下降幅度 x 数据集 双层循环 (压缩 -> restore/abs_delta bench -> iqa) ----
 for DROP in "${QUALITY_DROPS[@]}"; do
     QDIR="q${DROP}"
     echo ""
@@ -416,11 +434,13 @@ for DROP in "${QUALITY_DROPS[@]}"; do
         DS_DIR="${EXP_DIR}/${ds}"
 
         # 各数据集专门目录: 重压缩输出落 <数据集>/jpeg-re/recompressed/
-        # (每轮重建; -k 时保留并复用, 供 restore bench 与 iqa); results 之上
-        # 套 jpeg-re/ 且按 drop 分一级 q<drop>/, 与 compass / jxl 等并列互不覆盖
+        # (每轮重建; -k 时保留并复用, 供 restore/abs_delta bench 与 iqa);
+        # results 之上套 jpeg-re/ 且按 drop 分一级 q<drop>/, 与 compass / jxl
+        # 等并列互不覆盖
         WORK_OUT="${DS_DIR}/jpeg-re/recompressed"
         COMPRESS_RESULTS="${DS_DIR}/jpeg-re/compress_results/${QDIR}"
         RESTORE_RESULTS="${DS_DIR}/jpeg-re/restore_results/${QDIR}"
+        AD_RESULTS="${DS_DIR}/jpeg-re/abs_delta_results/${QDIR}"
         IQA_RESULTS="${DS_DIR}/jpeg-re/iqa_results/${QDIR}"
         if [ "${SKIP_COMPRESS}" = true ]; then
             # 复用已有重压缩产物 (-k): 只校验产物存在, 不删除/不重建目录
@@ -432,7 +452,8 @@ for DROP in "${QUALITY_DROPS[@]}"; do
         else
             rm -rf "${WORK_OUT}"
         fi
-        mkdir -p "${WORK_OUT}" "${COMPRESS_RESULTS}" "${RESTORE_RESULTS}"
+        mkdir -p "${WORK_OUT}" "${COMPRESS_RESULTS}" "${RESTORE_RESULTS}" \
+            "${AD_RESULTS}"
         for im in "${IQA_METHODS[@]}"; do mkdir -p "${IQA_RESULTS}/${im}"; done
 
         echo ""
@@ -442,7 +463,7 @@ for DROP in "${QUALITY_DROPS[@]}"; do
 
         # [1/3] 重压缩: naive 直接输出 jpg (成功重压缩 + 回退保留原图);
         # 统计写 exp_results/<时间>+naive.txt, 完成后拷贝最新一份到结果目录。
-        # -k 时整段跳过, 直接复用 WORK_OUT 下已有产物 (只重跑 bench/iqa)
+        # -k 时整段跳过, 直接复用 WORK_OUT 下已有产物 (只重跑 bench/统计/iqa)
         if [ "${SKIP_COMPRESS}" = true ]; then
             echo "[recompress] 跳过 (-k), 复用 ${WORK_OUT}"
             echo "  请确认该产物由 drop=${DROP} 生成 (脚本不校验产物对应的 drop)"
@@ -462,14 +483,26 @@ for DROP in "${QUALITY_DROPS[@]}"; do
             cp "${WORK_OUT}/run.log" "${COMPRESS_RESULTS}/run.log"
         fi
 
-        # [2/3] 恢复 bench: 重压缩输出本身就是最终 jpg, 恢复 = 解码出像素。
-        # 逐张实测 "读文件 + JPEG 解码到像素" 的时延; 压缩端回退保留的原图
-        # 也在输出目录中, 一并实测 (不区分 base/nonbase, 全部图片都要解码),
+        # [2/3] 恢复 + |Δ| 统计 + 时延: 重压缩输出本身就是最终 jpg, 恢复 =
+        # 解码出像素。单遍 bench 逐张实测 "读文件 + JPEG 解码到像素" 的时延
+        # (压缩端回退保留的原图也在输出目录中, 一并实测, 全部图片都要解码),
+        # 同一次解码在计时之后与原始数据集同名 jpg 的 raw YCbCr 解码像素
+        # (色度不上采样, 与压缩端/iqa ground truth 同源) 逐像素比较 |Δ| ——
+        # 与 compass.sh / jls.sh 的单遍 abs_delta 流程一致, 不额外多解码一遍,
         # 不重编码/不落盘。
-        echo "[restore/bench] ${ds} (drop=${DROP})"
-        "${BENCH_BIN}" -d "${WORK_OUT}" \
-            -s "${RESTORE_RESULTS}/summary.txt" \
-            -c "${RESTORE_RESULTS}/bench_samples.csv"
+        # |Δ| 输出与 compass.sh / jxl_base.sh 同格式 (summary / per_image /
+        # hist), 供误差分布图与分位数对比; 回退保留原图与原始文件逐字节
+        # 一致, |Δ| 恒 0, 按全零差量纳入分布 (张数记 fallback_count,
+        # per_image.csv 的 is_fallback 列可排除)。
+        echo "[restore/abs_delta] ${ds} (drop=${DROP})"
+        "${BENCH_BIN}" -d "${WORK_OUT}" -i "${DS_PATH}" \
+            -r "${RESTORE_RESULTS}/summary.txt" \
+            -C "${RESTORE_RESULTS}/bench_samples.csv" \
+            -s "${AD_RESULTS}/summary.txt" \
+            -c "${AD_RESULTS}/per_image.csv" \
+            -g "${AD_RESULTS}/hist.csv"
+        echo "  结果: ${AD_RESULTS}/summary.txt, per_image.csv, hist.csv" \
+             "(输出 jpg vs 原图, 逐像素 |Δ|)"
         echo "  结果: ${RESTORE_RESULTS}/summary.txt, bench_samples.csv" \
              "(恢复时延, jpg 解码到像素)"
 
@@ -478,7 +511,7 @@ for DROP in "${QUALITY_DROPS[@]}"; do
         # 正常参与打分)。
         # psnr/ssim 且 IQA_SHARDS>1 时按文件清单分片 (最多 4 片) 并行打分,
         # 再由 merge_iqa_scores.py 合并逐图分值, iqa.sh -S 只做统计。
-        # -q none: 整段跳过, 只保留压缩 + 恢复 bench 结果。
+        # -q none: 整段跳过, 只保留压缩 + 恢复 bench + |Δ| 分布结果。
         if [ ${#IQA_METHODS[@]} -gt 0 ]; then
             _iqa_mode="串行"
             if [ "${IQA_C_ONLY}" = 1 ] && [ "${IQA_SHARDS}" -gt 1 ]; then
@@ -514,6 +547,6 @@ echo ""
 echo "============================================================"
 echo "  全部完成! 各数据集结果位于 ${EXP_DIR}/<数据集>/jpeg-re/"
 echo "  (recompressed/ compress_results/q<drop>/ restore_results/q<drop>/"
-echo "   iqa_results/q<drop>/<方法>/)"
+echo "   abs_delta_results/q<drop>/ iqa_results/q<drop>/<方法>/)"
 echo "  质量下降幅度: ${QUALITY_DROPS[*]}"
 echo "============================================================"

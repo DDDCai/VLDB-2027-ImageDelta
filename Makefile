@@ -123,7 +123,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean iqa bench_restore bench_abs_delta bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean iqa bench_restore bench_abs_delta bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_abs_delta_jpeg bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -302,6 +302,16 @@ BENCH_JPEG_CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE \
                     -I$(JPEG_TURBO_DIR)/include
 
 bench_restore_jpeg: bench/bench_restore_jpeg.c | dirs
+	$(CC) $(BENCH_JPEG_CFLAGS) -o $(BIN_DIR)/$@ $< $(LDFLAGS)
+
+# ------------------------------------------------------------
+#  JPEG 重压缩 (jpeg-re) 恢复时延 + 恢复像素绝对差量分布统计:
+#  单遍解码内完成时延采样 (-r/-C) 与 |Δ| 统计 (-s/-c/-g): 恢复 jpg
+#  与原图 jpg 均按 raw YCbCr 解码 (色度不上采样) 后逐像素比较,
+#  输出与 bench_abs_delta 同格式的 summary/per_image/hist (原图解码
+#  与比较在计时之后, 不计入时延); 回退保留原图逐字节一致, |Δ| 记 0
+# ------------------------------------------------------------
+bench_abs_delta_jpeg: bench/bench_abs_delta_jpeg.c | dirs
 	$(CC) $(BENCH_JPEG_CFLAGS) -o $(BIN_DIR)/$@ $< $(LDFLAGS)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
