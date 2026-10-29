@@ -39,6 +39,7 @@ localfeat_cfg_t g_localfeat_cfg = {
     .ratio     = 0.95f,
     .min_votes = 4,
     .tol       = 4.0f,
+    .d4        = 1,
     .python    = NULL,
     .device    = "auto",
 };
@@ -147,7 +148,7 @@ int localfeat_init(void)
         }
 
         char shm_fd_s[16], shm_sz_s[16], topk_s[16], k_s[16], vt_s[16];
-        char ratio_s[32], mv_s[16], tol_s[32];
+        char ratio_s[32], mv_s[16], tol_s[32], d4_s[8];
         snprintf(shm_fd_s, sizeof shm_fd_s, "%d", g_lf_shm_fd);
         snprintf(shm_sz_s, sizeof shm_sz_s, "%u", LF_SHM_SIZE);
         snprintf(topk_s, sizeof topk_s, "%d", g_localfeat_cfg.topk);
@@ -156,6 +157,7 @@ int localfeat_init(void)
         snprintf(ratio_s, sizeof ratio_s, "%.6g", (double)g_localfeat_cfg.ratio);
         snprintf(mv_s, sizeof mv_s, "%d", g_localfeat_cfg.min_votes);
         snprintf(tol_s, sizeof tol_s, "%.6g", (double)g_localfeat_cfg.tol);
+        snprintf(d4_s, sizeof d4_s, "%d", g_localfeat_cfg.d4 ? 1 : 0);
 
         execl(lf_python_path(), lf_python_path(),
               PROJECT_ROOT_DIR "/localfeat/worker.py",
@@ -167,6 +169,7 @@ int localfeat_init(void)
               "--ratio",     ratio_s,
               "--min-votes", mv_s,
               "--tol",       tol_s,
+              "--d4",        d4_s,
               "--device",    (g_localfeat_cfg.device && g_localfeat_cfg.device[0])
                              ? g_localfeat_cfg.device : "auto",
               "--shm-fd",    shm_fd_s,
@@ -194,11 +197,13 @@ int localfeat_init(void)
 
     g_mutex_init(&g_lf_mutex);
     g_lf_on = 1;
-    printf("[localfeat] worker 就绪: extractor=%s index=%s device=%s topk=%d min_votes=%d\n",
+    printf("[localfeat] worker 就绪: extractor=%s index=%s device=%s topk=%d "
+           "min_votes=%d tol=%.4g d4=%d\n",
            g_localfeat_cfg.extractor, g_localfeat_cfg.index,
            (g_localfeat_cfg.device && g_localfeat_cfg.device[0])
                ? g_localfeat_cfg.device : "auto",
-           g_localfeat_cfg.topk, g_localfeat_cfg.min_votes);
+           g_localfeat_cfg.topk, g_localfeat_cfg.min_votes,
+           (double)g_localfeat_cfg.tol, g_localfeat_cfg.d4 ? 1 : 0);
     return 0;
 }
 

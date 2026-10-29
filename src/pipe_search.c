@@ -291,7 +291,8 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
      * 基线会因为与检测器无关的原因崩掉。成本计入本方法。 */
     if (item->lf_match.valid && item->image && item->held_base->image) {
         int rx = tox, ry = toy;
-        lf_refine_offset(item->image, item->held_base->image, &rx, &ry);
+        lf_refine_offset(item->image, item->held_base->image, rot, flip,
+                         &rx, &ry);
         tox = (int16_t)rx;
         toy = (int16_t)ry;
     }

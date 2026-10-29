@@ -9,6 +9,17 @@
   * 换 XFeat -> SIFT 只改 --extractor, C 侧零改动 (dim 由 EXTRACT 回传);
   * 像素经 memfd 共享内存传入, 避免 1.5 MB/图 的管道拷贝记在基线账上。
 
+D4 (rot/flip) 枚举 (--d4, 默认开):
+  与 compass 同口径的 8 个对称变换, 但只在"恒等朝向检索失败"时才枚举,
+  命中即停 —— 未发生几何变换的图 (约占一半) 不付 D4 的钱。
+  * XFeat 描述子不旋转不变: 每个朝向要真的把图转过去重跑前向 (成本计入
+    QUERY 的耗时 t_query); 需要重算时从原文件解码一次像素;
+  * SIFT 描述子旋转不变: 旋转朝向只变换关键点坐标 (零成本); 镜像朝向
+    仍要重算描述子 (见 extractors/sift.py)。
+  QUERY 回传的 rot/flip 是"应作用于 base 的变换" (恒等朝向命中时为 0/0),
+  语义与 compass 的 trans_rot/trans_flip 一致 (rot: 顺时针 rot*90°,
+  flip: 其后水平翻转), offset 语义: cur 坐标 + offset = base_t 坐标。
+
 协议 (小端):
   req : u8 cmd [+ 载荷]
   resp: u8 status(0=ok) [+ 载荷]
@@ -36,12 +47,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from extractors.sift import SiftExtractor          # noqa: E402
 from extractors.xfeat import XFeatExtractor        # noqa: E402
 from index.base import ExactIndex, HnswIndex       # noqa: E402
-from verify import ratio_filter, vote_translation  # noqa: E402
+from verify import (D4_ORIENTS, d4_c_transform, d4_point,  # noqa: E402
+                    d4_point_inverse, ratio_filter, vote_translation)
 
 CMD_EXTRACT, CMD_QUERY, CMD_PUBLISH, CMD_UNPUBLISH, CMD_STATS, CMD_EXIT = 1, 2, 3, 4, 5, 9
 
 EXTRACTORS = {"xfeat": XFeatExtractor, "sift": SiftExtractor}
 INDEXES = {"exact": ExactIndex, "hnsw": HnswIndex}
+
+MISS = (False, 0.0, 0, 0, 0, 0, "")
 
 # 协议独占 stdout: 先把真 fd 复制出来, 再把 fd 1 指向 stderr。
 # 否则模型加载时的 print() (XFeat 会打 "loading weights from") 会污染协议流。
@@ -95,6 +109,7 @@ class Worker:
         self.paths = []                 # img_id -> path
         self.path2id = {}               # path -> img_id
         self.feats = {}                 # img_id -> (xy, desc)
+        self.img_dims = {}              # img_id -> (w, h): D4 坐标变换需要
         self.published = set()          # img_id
 
         self.shm = None
@@ -149,6 +164,7 @@ class Worker:
         rgb = self._planes_to_rgb(w, h, cw, ch)
         xy, desc, _score = self.ex.extract(rgb, self.args.topk)
         self.feats[img_id] = (xy, desc)
+        self.img_dims[img_id] = (w, h)
         self.t_extract += time.time() - t
         self.n_extract += 1
         return xy.shape[0], self.dim
@@ -169,59 +185,124 @@ class Worker:
         self.published.discard(img_id)
         self.index.remove(img_id)
 
-    def query(self, path):
+    def _candidates(self, desc_q):
+        """检索 -> ratio -> 按图聚合, 返回 [(cand_id, pi, pj), ...] (票数降序)。"""
         a = self.args
-        t = time.time()
-        img_id = self.path2id.get(path)
-        if img_id is None or img_id not in self.feats:
-            self.t_query += time.time() - t
-            return False, 0.0, 0, 0, 0, 0, ""
-
-        xy_cur, desc_cur = self.feats[img_id]
-        if xy_cur.shape[0] < a.min_votes:
-            self.t_query += time.time() - t
-            return False, 0.0, 0, 0, 0, 0, ""
-
         _dbg = os.environ.get("LF_DEBUG")
-        if _dbg: print(f"[dbg] query start {path} kp={xy_cur.shape[0]}", file=sys.stderr, flush=True)
-        sims, vids = self.index.search(desc_cur, a.k)
-        if _dbg: print(f"[dbg] search done {sims.shape}", file=sys.stderr, flush=True)
+        sims, vids = self.index.search(desc_q, a.k)
         if sims.shape[1] == 0:
-            self.t_query += time.time() - t
-            return False, 0.0, 0, 0, 0, 0, ""
+            return []
 
-        if _dbg: print("[dbg] ratio start", file=sys.stderr, flush=True)
         keep_i, keep_vid, _keep_sim = ratio_filter(
             sims, vids, a.ratio, self._alive, self._img_of, a.min_sim)
-        if _dbg: print(f"[dbg] ratio done pairs={len(keep_vid)}", file=sys.stderr, flush=True)
+        if _dbg: print(f"[dbg] pairs={len(keep_vid)}", file=sys.stderr, flush=True)
         if not keep_vid:
-            self.t_query += time.time() - t
-            return False, 0.0, 0, 0, 0, 0, ""
+            return []
 
         # 按图片聚合 -> 取匹配数最多的若干张做几何投票
         buckets = {}
         for i, vid in zip(keep_i, keep_vid):
             buckets.setdefault(self._img_of(vid), []).append((i, self._kp_of(vid)))
-        cands = sorted(buckets.items(), key=lambda kv: len(kv[1]), reverse=True)[: a.verify_top]
+        cands = sorted(buckets.items(), key=lambda kv: len(kv[1]),
+                       reverse=True)[: a.verify_top]
+        return [(cand_id, np.fromiter((p[0] for p in pairs), np.int32, len(pairs)),
+                 np.fromiter((p[1] for p in pairs), np.int32, len(pairs)))
+                for cand_id, pairs in cands]
 
+    def _vote(self, cands, xy_q, rot, flip):
+        """在 (cur 帧, base_t 帧) 里投票, 返回 (cand_id, votes, ox, oy) 或 None。
+
+        xy_q 已是 cur 原生帧坐标; base 关键点按 (rot,flip) 精确逆变换到
+        base_t 帧 (按各自图像尺寸, 见 verify.d4_point_inverse)。
+        """
+        a = self.args
+        c_rot, c_flip = d4_c_transform(rot, flip)
         best = None
-        for cand_id, pairs in cands:
-            xy_base, _ = self.feats.get(cand_id, (None, None))
-            if xy_base is None:
+        for cand_id, pi, pj in cands:
+            feats = self.feats.get(cand_id)
+            dims = self.img_dims.get(cand_id)
+            if feats is None or dims is None:
                 continue
-            pi = np.fromiter((p[0] for p in pairs), np.int32, len(pairs))
-            pj = np.fromiter((p[1] for p in pairs), np.int32, len(pairs))
-            if _dbg: print(f"[dbg] vote start img={cand_id} pairs={len(pairs)}", file=sys.stderr, flush=True)
-            votes, ox, oy = vote_translation(xy_cur, xy_base, pi, pj, a.tol)
-            if _dbg: print(f"[dbg] vote done votes={votes}", file=sys.stderr, flush=True)
+            xy_base = feats[0]
+            if rot or flip:
+                # base 关键点 -> base_t 帧 (按 base 尺寸做正向变换)
+                xy_base = d4_point(xy_base, dims[0], dims[1], c_rot, c_flip)
+            votes, ox, oy = vote_translation(xy_q, xy_base, pi, pj, a.tol)
             if best is None or votes > best[1]:
                 best = (cand_id, votes, ox, oy)
+        return best
 
-        self.t_query += time.time() - t
-        if best is None or best[1] < a.min_votes:
-            return False, 0.0, 0, 0, 0, 0, ""
+    def _hit(self, best, rot, flip):
+        """把投票结果翻译成 C 侧口径: 作用于 base 的变换 + 已对齐的 offset。"""
         cand_id, votes, ox, oy = best
-        return True, float(votes), 0, 0, ox, oy, self.paths[cand_id]
+        c_rot, c_flip = d4_c_transform(rot, flip)
+        return True, float(votes), c_rot, c_flip, ox, oy, self.paths[cand_id]
+
+    @staticmethod
+    def _read_rgb(path):
+        import cv2
+        img = cv2.imread(path)
+        if img is None:
+            return None
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    def query(self, path):
+        t = time.time()
+        try:
+            return self._query(path)
+        finally:
+            self.t_query += time.time() - t
+
+    def _query(self, path):
+        a = self.args
+        img_id = self.path2id.get(path)
+        feats = self.feats.get(img_id) if img_id is not None else None
+        if feats is None:
+            return MISS
+        xy_n, desc_n = feats
+        if xy_n.shape[0] < a.min_votes:
+            return MISS
+
+        # 恒等朝向: 直接复用 feature 阶段已提好的特征 (零额外成本)
+        cands_n = self._candidates(desc_n)
+        best = self._vote(cands_n, xy_n, 0, 0)
+        if best is not None and best[1] >= a.min_votes:
+            return self._hit(best, 0, 0)
+        if not a.d4:
+            return MISS
+
+        # 其余 7 个 D4 朝向: 恒等失败才枚举, 命中即停
+        # (顺序见 verify.D4_ORIENTS: 先纯旋转, 再带水平翻转)
+        #
+        # 是否要重算描述子:
+        #   - CNN 描述子 (XFeat): 每个朝向都要真的变换图像后重跑一次提取;
+        #   - 旋转不变描述子 (SIFT): 旋转朝向复用同一批配对, 只有镜像朝向
+        #     需要重算 (flip_needs_reextract)。
+        # 像素按需解码: 需要重算时才读原文件, 且整个枚举过程只读一次。
+        rgb = None
+        w_c, h_c = self.img_dims.get(img_id, (0, 0))
+        for rot, flip in D4_ORIENTS[1:]:
+            reextract = (not self.ex.desc_rotation_invariant) or \
+                        (flip and self.ex.flip_needs_reextract)
+            if reextract:
+                if rgb is None:
+                    rgb = self._read_rgb(path)
+                    if rgb is None:
+                        print(f"[worker] D4 需要像素但解码失败: {path}",
+                              file=sys.stderr)
+                        return MISS
+                xy_o, desc_o, _sc = self.ex.extract_oriented(rgb, a.topk, rot, flip)
+                if xy_o is None or xy_o.shape[0] < a.min_votes:
+                    continue
+                # 𝒪_g 帧 -> cur 原生帧 (按 cur 尺寸精确逆变换)
+                xy_q = d4_point_inverse(xy_o, w_c, h_c, rot, flip)
+                cands = self._candidates(desc_o)
+            else:
+                xy_q, cands = xy_n, cands_n
+            best = self._vote(cands, xy_q, rot, flip)
+            if best is not None and best[1] >= a.min_votes:
+                return self._hit(best, rot, flip)
+        return MISS
 
     def stats(self):
         n_vec = len(self.index)
@@ -328,6 +409,7 @@ def selftest(args):
         w.t_extract += time.time() - t
         w.n_extract += 1
         w.feats[img_id] = (xy, desc)
+        w.img_dims[img_id] = (img.shape[1], img.shape[0])
         # 先查后发布: 与主流水线一致 (commit 才 publish), 否则会匹配到自己
         hit, votes, _r, _f, ox, oy, base = w.query(p)
         w.publish(p)
@@ -357,6 +439,8 @@ def main():
     ap.add_argument("--min-sim", type=float, default=0.0)
     ap.add_argument("--min-votes", type=int, default=4)
     ap.add_argument("--tol", type=float, default=4.0)
+    ap.add_argument("--d4", type=int, default=1, choices=(0, 1),
+                    help="D4 (旋转/翻转) 枚举: 1=开 (恒等失败才枚举), 0=关")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--shm-fd", type=int, default=-1)
     ap.add_argument("--shm-size", type=int, default=0)

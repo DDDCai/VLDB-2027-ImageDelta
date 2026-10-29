@@ -1,4 +1,11 @@
-"""XFeat 适配 (唯一依赖 torch 的提取器)。"""
+"""XFeat 适配 (唯一依赖 torch 的提取器)。
+
+D4 朝向 (extract_oriented): XFeat 是普通卷积网络, 只有平移等变、没有旋转
+等变 —— 把描述子图整体旋转与"把图真的转过去再前向一次"并不等价 (实测特征
+通道语义不一致, 余弦相似度仅 ~0.4), 因此每个朝向都必须真的重跑一次前向。
+成本按 8 倍检测计, 但 worker 按"恒等优先 + 命中即停"惰性枚举, 未变换的图
+(约占一半) 不额外付费。
+"""
 
 import os
 import sys
@@ -6,7 +13,7 @@ import sys
 import numpy as np
 import torch
 
-from .base import Extractor
+from .base import Extractor, orient_rgb
 
 _XFEAT_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "third_party", "accelerated_features")
@@ -16,6 +23,7 @@ _XFEAT_ROOT = os.path.abspath(
 class XFeatExtractor(Extractor):
     name = "xfeat"
     dim = 64
+    desc_rotation_invariant = False
 
     def __init__(self, device=None):
         if _XFEAT_ROOT not in sys.path:
@@ -54,6 +62,10 @@ class XFeatExtractor(Extractor):
         return (np.ascontiguousarray(kp, dtype=np.float32),
                 self._normalize(desc),
                 np.ascontiguousarray(score, dtype=np.float32))
+
+    def extract_oriented(self, rgb, top_k, rot, flip):
+        """朝向帧 𝒪_g 里的特征: 先把图按 (rot, flip) 变换, 再走同一条提取。"""
+        return self.extract(orient_rgb(rgb, rot, flip), top_k)
 
     def _empty(self):
         return (np.zeros((0, 2), np.float32),

@@ -28,6 +28,7 @@ typedef struct {
     float ratio;             /* ratio test 阈值 */
     int   min_votes;         /* 接受匹配所需最小票数 */
     float tol;               /* 平移一致性容差 (像素) */
+    int   d4;                /* D4 (旋转/翻转) 枚举: 1=开 (恒等失败才枚举), 0=关 */
     const char *python;      /* 解释器路径 (NULL = 用 env LF_PYTHON) */
     const char *device;      /* auto|cpu|cuda|cuda:N (auto = 有 GPU 就用; SIFT 忽略) */
 } localfeat_cfg_t;
@@ -59,7 +60,10 @@ int  localfeat_query(const char *path, char *base_out, size_t base_size,
 void localfeat_report(void);
 
 /* 平移精化: 用两图 Y 平面做 SAD 整数搜索, 把 worker 给的粗偏移
- * (±3px 关键点量化抖动) 钉到精确像素。成本计入本基线。 */
-void lf_refine_offset(const image_t *cur, const image_t *base, int *ox, int *oy);
+ * (±3px 关键点量化抖动) 钉到精确像素。成本计入本基线。
+ * rot/flip 为 C 侧变换 (base_t = T(base)), 非恒等时 SAD 在 base_t 帧
+ * 里按 T^-1 取样 (见 search_match_local.c)。 */
+void lf_refine_offset(const image_t *cur, const image_t *base,
+                      int rot, int flip, int *ox, int *oy);
 
 #endif /* LOCALFEAT_H */

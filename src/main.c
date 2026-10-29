@@ -34,6 +34,7 @@ static void print_usage(const char *prog)
     fprintf(stderr, "      --lf-verify-top N            进入几何投票的候选图数 (默认 10)\n");
     fprintf(stderr, "      --lf-ratio F                 ratio test 阈值 (默认 0.95)\n");
     fprintf(stderr, "      --lf-min-votes N             接受匹配的最小票数 (默认 4)\n");
+    fprintf(stderr, "      --lf-d4 0|1                  D4 旋转/翻转枚举 (默认 1; 恒等失败才枚举)\n");
     fprintf(stderr, "      --lf-tol F                   平移一致性容差, 像素 (默认 1)\n");
     fprintf(stderr, "      --lf-python PATH             worker 解释器路径\n");
     fprintf(stderr, "      --lf-device <auto|cpu|cuda[:N]>  特征提取设备 (默认 auto; SIFT 忽略)\n");
@@ -92,6 +93,8 @@ int main(int argc, char *argv[])
             g_localfeat_cfg.min_votes = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--lf-tol") == 0 && i + 1 < argc) {
             g_localfeat_cfg.tol = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-d4") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.d4 = atoi(argv[++i]) ? 1 : 0;
         } else if (strcmp(argv[i], "--lf-python") == 0 && i + 1 < argc) {
             g_localfeat_cfg.python = argv[++i];
         } else if (strcmp(argv[i], "--lf-device") == 0 && i + 1 < argc) {

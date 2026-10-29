@@ -20,6 +20,11 @@
 #   -v <票数>        接受匹配的最小票数 (默认 4)
 #   -g <设备>        特征提取设备 auto|cpu|cuda|cuda:N (默认 auto; 仅影响耗时,
 #                    不改变结果口径 —— 不同设备的浮点差异可能让个别匹配翻转)
+#   -D <0|1>         D4 (旋转/翻转) 枚举开关 (默认 1)。开启后检索先试恒等朝向,
+#                    失败再枚举其余 7 个朝向 (先 3 个纯旋转, 再 4 个带水平翻转),
+#                    命中即停。XFeat 每个朝向要重跑一次前向 (成本计入检索耗时),
+#                    SIFT 描述子旋转不变, 枚举几乎免费。
+#   -T <px>          平移一致性容差覆盖 (默认按提取器取表: xfeat=10, sift=4)
 #   两个列表逐个执行 (提取器外层 x 索引内层), 每个组合单独出结果:
 #   <数据集>/localfeat/<提取器>/<索引>/...
 #   其余参数见配置区 LF_* 变量。
@@ -36,7 +41,13 @@
 # 规模提醒 (实测单图成本外推):
 #   - 全量必须配 -i hnsw: exact 单次查询约 8 s (9.1M 向量), 全量不可行;
 #   - XFeat 约 30 ms/图 (V100) 或 200 ms/图 (CPU); SIFT 为 CPU 实现, 约 190 ms/图;
-#   - 端到端单数据集: XFeat+hnsw+GPU 约 4~6 h; SIFT 单数据集提取本身约 15 h。
+#   - D4 开启时, 未发生几何变换的图 (约一半) 只走恒等朝向, 不额外付费;
+#     需要枚举的图平均多跑 3~4 个朝向, XFeat 每个朝向约一次前向
+#     (再加一次原文件解码), 平摊下来约 +1.5~2x 检测成本; SIFT 的旋转朝向
+#     零成本, 但镜像朝向要重算描述子 (~135 ms/图, 约 22% 的图会走到),
+#     平摊约 +1x 检测成本;
+#   - 端到端单数据集: XFeat+hnsw+GPU 约 4~6 h (D4 开启约 8~10 h);
+#     SIFT 单数据集提取本身约 15 h。
 #   脚本在选中全量数据集时会把上述提醒打印出来 (不阻塞执行)。
 #
 # 用法:
@@ -44,7 +55,7 @@
 #                                  [-d <数据集名>[,<数据集名>...]] \
 #                                  [-e <提取器列表>] [-i <索引列表>] [-v <票数>] \
 #                                  [-m auto|dct|pixel] [-Q <量化系数>] \
-#                                  [-g auto|cpu|cuda[:N]]
+#                                  [-g auto|cpu|cuda[:N]] [-D 0|1] [-T <容差px>]
 #   结果根目录 EXP_DIR 默认为当前工作目录, 可用环境变量 EXP_DIR=<目录> 覆盖
 #
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
@@ -82,7 +93,18 @@ LF_K=10                              # 每描述子近邻数
 LF_VERIFY_TOP=10                     # 进入几何投票的候选图数
 LF_RATIO=0.95                        # ratio test 阈值
 LF_MIN_VOTES=4                       # 接受匹配的最小票数
-LF_TOL=4                             # 平移一致性容差 (px); XFeat 关键点有 ±3px 量化抖动
+LF_D4=1                              # D4 (旋转/翻转) 枚举: 1=开 (恒等朝向失败才枚举,
+                                     # 命中即停), 0=旧口径 (只认平移, 旋转集必失)
+LF_TOL_OVERRIDE=""                   # -T: 统一容差覆盖 (空 = 按提取器取下面的表)
+LF_TOL_DEFAULT=4                     # 未登记的提取器用这个
+declare -A LF_TOL_BY_EXTRACTOR=(     # 平移一致性容差 (px)
+    # XFeat 关键点在 1/8 分辨率热图上取 argmax, 坐标有 ±3~4px 抖动; 裁剪变体的
+    # 内容只是平移, 但容差 4px 会把票全筛掉 (实测 tol=4 只有 3/40 能过,
+    # tol=8 有 19/40)。对齐精度由 C 侧 SAD 精化兜底, 容差只做接受门限。
+    [xfeat]=10
+    # SIFT 关键点亚像素精度, 4px 足够; 放宽反而引入误匹配
+    [sift]=4
+)
 LF_DEVICE="auto"                     # 特征提取设备: auto|cpu|cuda|cuda:0 (SIFT 忽略)
                                      # auto = 有 GPU 用 GPU; cpu 用于无卡机器/复现 CPU 成本
 
@@ -138,9 +160,11 @@ usage() {
     echo "  -m <策略>     压缩策略 auto|dct|pixel (默认 ${COMPRESS_MODE})"
     echo "  -Q <系数>     DELTA_QUANT_DIV (默认 ${QUANT_DIVS[*]}, 逗号分隔可多个)"
     echo "  -g <设备>     特征提取设备 auto|cpu|cuda|cuda:N (默认 ${LF_DEVICE})"
+    echo "  -D <0|1>      D4 (旋转/翻转) 枚举开关 (默认 ${LF_D4}; 恒等朝向失败才枚举)"
+    echo "  -T <px>       平移一致性容差覆盖 (默认按提取器: xfeat=${LF_TOL_BY_EXTRACTOR[xfeat]}, sift=${LF_TOL_BY_EXTRACTOR[sift]})"
     echo "  -h            显示帮助"
-    echo "说明: 检测器 = 局部特征 (XFeat/SIFT) + 向量检索 + 位移中位数投票;"
-    echo "      不做 D4 适配 (rot/flip 恒为 0), 旋转变体的检出率即为该基线结论。"
+    echo "说明: 检测器 = 局部特征 (XFeat/SIFT) + 向量检索 + 位移中位数投票 + D4 枚举;"
+    echo "      D4 开启时旋转变体也参与匹配 (XFeat 每朝向重跑一次前向, 成本计入检索),"
     echo "      差量/压缩/恢复复用 compass 全链路, 指标可与 compass 并排比较。"
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录)"
@@ -205,15 +229,27 @@ warn_scale() {
             echo "    ! SIFT 为 CPU 实现 (~190 ms/图): 单数据集提取约 15 h"
         fi
     done
-    echo "    · XFeat (GPU ~30 ms/图) + hnsw: 单数据集约 4~6 h, 三个约 15 h"
+    if [ "${LF_D4}" = "1" ]; then
+        echo "    ! D4 已开启: XFeat 每个未命中朝向都要重跑前向, 全量约 +1.5~2x 提取成本"
+    fi
+    echo "    · XFeat (GPU ~30 ms/图) + hnsw: 单数据集约 4~6 h (D4 约 8~10 h), 三个约 15 h"
     echo "    · 全量会触发 item_table LRU 逐出与 reload, 吞吐低于 tiny"
     echo "============================================================"
     echo ""
 }
 
+# 该提取器的平移一致性容差 (px): -T 覆盖 > 分提取器表 > 默认
+lf_tol_of() {
+    if [ -n "${LF_TOL_OVERRIDE}" ]; then
+        printf '%s\n' "${LF_TOL_OVERRIDE}"
+        return
+    fi
+    printf '%s\n' "${LF_TOL_BY_EXTRACTOR[$1]:-${LF_TOL_DEFAULT}}"
+}
+
 # ==================== 主逻辑 ====================
 
-while getopts "q:d:e:i:v:m:Q:g:h" opt; do
+while getopts "q:d:e:i:v:m:Q:g:T:D:h" opt; do
     case $opt in
         q) IQA_METHOD="$OPTARG" ;;
         d) SELECTED_RAW="$OPTARG" ;;
@@ -223,6 +259,8 @@ while getopts "q:d:e:i:v:m:Q:g:h" opt; do
         m) COMPRESS_MODE="$OPTARG" ;;
         Q) QUANT_DIVS=() ; IFS=',' read -r -a QUANT_DIVS <<< "$OPTARG" ;;
         g) LF_DEVICE="$OPTARG" ;;
+        T) LF_TOL_OVERRIDE="$OPTARG" ;;
+        D) LF_D4="$OPTARG" ;;
         h) usage ;;
         *) usage ;;
     esac
@@ -242,6 +280,7 @@ for ix in "${LF_INDEXES[@]}"; do
 done
 case "${COMPRESS_MODE}" in auto|dct|pixel) ;; *) echo "错误: 未知压缩策略 '${COMPRESS_MODE}' (可选: auto|dct|pixel)"; exit 1 ;; esac
 case "${LF_DEVICE}" in auto|cpu|cuda|cuda:[0-9]*) ;; *) echo "错误: 未知设备 '${LF_DEVICE}' (可选: auto|cpu|cuda|cuda:N)"; exit 1 ;; esac
+case "${LF_D4}" in 0|1) ;; *) echo "错误: -D 只接受 0|1 (D4 枚举开关)"; exit 1 ;; esac
 
 # 解析 -q: 逗号分隔展开为数组; none = 显式关闭
 if [ "${IQA_METHOD}" = "none" ]; then
@@ -290,6 +329,10 @@ warn_scale
 
 echo "提取器:   ${LF_EXTRACTORS[*]} (topk=${LF_TOPK}, k=${LF_K}, min_votes=${LF_MIN_VOTES})"
 echo "向量索引: ${LF_INDEXES[*]}"
+echo "D4 枚举:  ${LF_D4} (1=旋转/翻转 8 朝向, 恒等失败才枚举; 0=只认平移)"
+for ex in "${LF_EXTRACTORS[@]}"; do
+    echo "容差:     ${ex} -> tol=$(lf_tol_of "${ex}") px"
+done
 echo "提取设备: ${LF_DEVICE}"
 echo "量化系数: ${QUANT_DIVS[*]}"
 echo "压缩策略: ${COMPRESS_MODE}"
@@ -323,14 +366,15 @@ for qdiv in "${QUANT_DIVS[@]}"; do
     # ---- 检测器组合循环: 提取器 (外) x 索引 (内), 均为运行时参数, 无需重编 ----
     for lf_ex in "${LF_EXTRACTORS[@]}"; do
         for lf_ix in "${LF_INDEXES[@]}"; do
+            lf_tol="$(lf_tol_of "${lf_ex}")"
             LF_ARGS=(--lf-extractor "${lf_ex}" --lf-index "${lf_ix}"
                      --lf-topk "${LF_TOPK}" --lf-k "${LF_K}" --lf-verify-top "${LF_VERIFY_TOP}"
-                     --lf-ratio "${LF_RATIO}" --lf-min-votes "${LF_MIN_VOTES}" --lf-tol "${LF_TOL}"
-                     --lf-device "${LF_DEVICE}")
+                     --lf-ratio "${LF_RATIO}" --lf-min-votes "${LF_MIN_VOTES}" --lf-tol "${lf_tol}"
+                     --lf-d4 "${LF_D4}" --lf-device "${LF_DEVICE}")
 
             echo ""
             echo "============================================================"
-            echo "  检测器: ${lf_ex} + ${lf_ix}"
+            echo "  检测器: ${lf_ex} + ${lf_ix} (tol=${lf_tol}px, d4=${LF_D4})"
             echo "============================================================"
 
             # ---- 数据集循环 ----

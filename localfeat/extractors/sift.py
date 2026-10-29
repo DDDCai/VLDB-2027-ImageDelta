@@ -1,14 +1,23 @@
-"""SIFT 适配 (cv2, rootSIFT)。用于验证换提取器不改 C 侧与 worker 主循环。"""
+"""SIFT 适配 (cv2, rootSIFT)。用于验证换提取器不改 C 侧与 worker 主循环。
+
+SIFT 描述子按关键点主方向归一化, 对**旋转**不变 (90° 的整数倍更是无损),
+因此旋转朝向只需变换关键点坐标, D4 枚举几乎零成本;
+但镜像不在旋转不变性覆盖范围内 (梯度方向直方图会左右反序), 实测只做坐标
+映射时镜像子集命中率从 ~93% 掉到 ~56%, 所以 flip 朝向要重算描述子
+(flip_needs_reextract=True)。
+"""
 
 import cv2
 import numpy as np
 
-from .base import Extractor
+from .base import Extractor, orient_rgb
 
 
 class SiftExtractor(Extractor):
     name = "sift"
     dim = 128
+    desc_rotation_invariant = True
+    flip_needs_reextract = True
 
     def __init__(self, device=None):
         # 检测器按 top_k 懒建: nfeatures 直接决定 SIFT 的耗时, 固定成 8192
@@ -41,6 +50,10 @@ class SiftExtractor(Extractor):
         order = np.argsort(-score)[:top_k]
         xy, score, desc = xy[order], score[order], desc[order]
         return xy, self._normalize(desc), score
+
+    def extract_oriented(self, rgb, top_k, rot, flip):
+        """带 flip 的朝向: 必须对镜像后的图重算描述子 (旋转可直接复用)。"""
+        return self.extract(orient_rgb(rgb, rot, flip), top_k)
 
     def _empty(self):
         return (np.zeros((0, 2), np.float32),
