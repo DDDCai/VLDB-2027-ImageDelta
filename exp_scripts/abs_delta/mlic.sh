@@ -77,7 +77,7 @@ PROJECT_ROOT="$(cd "${EXP_SCRIPTS}/.." && pwd)"
 
 # ==================== 配置区 ====================
 
-QUALITIES=(1 6)                         # 依次测试的模型质量等级 (运行时 -q, 1-6)
+QUALITIES=(6)                         # 依次测试的模型质量等级 (运行时 -q, 1-6)
 FORCE_COMPRESS=0                      # 1 = 强制重跑压缩 (-f, 清空 <数据集>/compress)
 
 RC_BIN="${PROJECT_ROOT}/recompress/bin/recompress"
