@@ -14,10 +14,11 @@
  *   2. restore_stats_hook 在每张顶层图恢复成功后收到还原产物, 与原图像
  *      (数据集原始 jpg 经 jpeg_decode_file_to_pixels 的 raw YCbCr 解码,
  *      与压缩端像素管道/iqa ground truth 同源) 逐像素比较 |Δ|。
- *      SQ/旋转路径产物即还原像素; DCT_SUB 无损产物 (auto/dct 模式) 为
- *      DCT 系数, 按字节级无损语义直接记全零差量纳入分布 (恒 |Δ| = 0,
- *      不做 IDCT 重验), 保证分布覆盖全部被压缩图, 不因模式产生选择偏差;
- *      iqa 在该路径按无损常量精确计入 (像素逐位一致 ⟹ psnr=100/ssim=1)。
+ *      SQ/旋转路径产物即还原像素; DCT_SUB 无损产物 (auto/dct 模式) 只
+ *      重建 DCT 系数, 由 g_restore_decode_top_pixels 在恢复端继续 IDCT
+ *      出三平面像素后才回调 —— 时延含 IDCT (真正止于得到像素), |Δ| 与
+ *      iqa 都在真实像素上实测 (不再按全零差量/无损常量假设);
+ *      仅当 DCT→像素解码失败时才退回 "按字节级无损记全零" 的兜底。
  *
  * 统计 (全部指标按所有样本计算, 不做离群点检测与剔除):
  *   [像素级] 全部成功比较图聚合, |Δ| ∈ [0,255] 整数, 256-bin 精确直方图,
@@ -34,9 +35,10 @@
  *   不进入分布 (cmp 数量由压缩统计的 "总图片数 ... base: N" 侧写)。
  *
  * 恢复时延 (-r): 统一口径 = "从该文件得到像素所需时间"。
- *   - cmp: 逐图样本 = 钩子入口时刻 - 单次 restore_run 起始时刻, 即
+ *   - cmp: 逐图样本 = 像素产出时刻 - 单次 restore_run 起始时刻, 即
  *     "得到重编码前还原像素" 为止 (cmp 读取/解析、base 链内存重建、
- *     差量回填; 不含原图解码 / |Δ| 统计 / iqa, 无重编码与落盘);
+ *     差量回填; DCT_SUB 产物另加 IDCT 到像素, 见 g_restore_decode_top_
+ *     pixels; 不含原图解码 / |Δ| 统计 / iqa, 无重编码与落盘);
  *   - .jls 有损 base: 三平面 CharLS 解码耗时 (止于像素);
  *   - .jxl 无损 base: JXL 解码出整张图像素的耗时;
  *   - 未进入输出、保留在原数据集的 base 图: 从原 JPEG 解码出像素并实测
@@ -62,7 +64,7 @@
  *       [-l|-j] [-b <回退保留原图张数>] [-r <时延summary>] \
  *       [-C <时延逐样本csv>] [-s <summary>] [-c <逐图csv>] \
  *       [-g <直方图csv>] [-w <预热遍数>] \
- *       [-q <iqa方法>[,<iqa方法>]] [-Q <iqa输出路径模板>] [-t <总图片数>]
+ *       [-q <iqa方法>[,<iqa方法>]] [-Q <iqa输出路径|含%s模板>] [-t <总图片数>]
  *
  *   -l/.jls:    收集 .jls 有损 base (--base-codec jpegls 模式): 三平面
  *               CharLS 冷解码 vs 原图, |Δ| 与 cmp 同池计入非base 分布,
@@ -77,8 +79,9 @@
  *               -b 张数在 -i 原图目录做差集, 逐张 JPEG 解码出像素并计时;
  *               -C 输出逐样本明细 csv ("cmp,depth,rep,ms")
  *   -q/-Q/-t:   -q iqa 方法 (仅 psnr|ssim; alex/vgg/squeeze 需落盘恢复图
- *               + torch, 与像素级直评流程不兼容); -Q 输出路径模板 (%s =
- *               方法名代入, 如 ".../iqa_results/q10/%s/summary.txt");
+ *               + torch, 与像素级直评流程不兼容); -Q 输出路径, 含 %s 时按
+ *               模板以方法名代入 (如 ".../iqa_results/q10/%s/summary.txt"),
+ *               单方法时也允许直接给具体文件路径;
  *               -t 数据集总图片数 (iqa 含 base 口径: base = 总图片数 -
  *               恢复图片数, 按无损计入, 同 iqa.sh -b 语义)
  *   -w 预热: 把 cmp 目录与原图目录全部文件读入 page cache (统计吞吐
@@ -579,7 +582,9 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
      * 必然缺失 */
     const char *rel = (g_cur_rel && g_cur_rel[0]) ? g_cur_rel : rel_path;
 
-    /* DCT_SUB 无损产物 (img == NULL, auto/dct 模式): 直接记全零差量 */
+    /* DCT_SUB 无损产物 (auto/dct 模式): 恢复端开了像素口径, img 已是
+     * IDCT 后的真实还原像素 (与 |Δ|/iqa 同源); 只有 DCT→像素解码失败时
+     * 才退回 "按字节级无损记全零差量" 的兜底 (见 img == NULL 分支) */
     int zero_record = 0;
     if (!img) {
         if (!dct) {
@@ -594,7 +599,12 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
      * .jls/.jxl base 产物图由主循环直调本钩子 (g_cur_kind = ART),
      * 归入 [仅 jls/jxl] 归因段 */
     if (g_restore_ms) {
-        double ms = bench_now_ms() - g_img_t0;
+        /* 像素产出时刻: DCT 产物在本钩子之前刚由恢复端 IDCT (见
+         * g_restore_pixel_ready_ms), 像素路径/.jls/.jxl 无该记录,
+         * 以钩子入口时刻计 */
+        double t_end = (g_restore_pixel_ready_ms > 0.0)
+                       ? g_restore_pixel_ready_ms : bench_now_ms();
+        double ms = t_end - g_img_t0;
         add_restore_sample(ms, g_cur_kind);
         if (g_lcsvf)
             fprintf(g_lcsvf, "%s,%d,%d,%.3f\n", rel, g_cur_depth, 1, ms);
@@ -714,8 +724,8 @@ static void abs_delta_hook(const char *rel_path, const image_t *img,
      * iqa 工具对恢复 jpg / 原图 jpg 做灰度解码后逐像素计算, 灰度解码
      * 输出即 Y 平面样本; 此处在还原像素上直接计算 (实现与工具同码),
      * 免去重编码/落盘/再解码 —— 重压缩的二次像素损失不进入 iqa 口径。
-     * DCT_SUB 无损路径 (zero_record): 恢复图与原图字节级一致, 解码像素
-     * 必然逐位相同, 按无损常量精确计入, 不做 IDCT 重验 */
+     * DCT_SUB 路径的像素同样由恢复端 IDCT 产出后被评估 (实测, 非常量);
+     * zero_record 兜底 (DCT→像素失败) 才按无损常量计入 */
     for (int m = 0; m < IQA_NMETHODS; m++) {
         if (!g_iqa_on[m] || g_iqa_ns[m] >= bench_nents) continue;
         if (zero_record) {
@@ -1199,7 +1209,7 @@ static void usage(void)
            "          [-l|-j] [-b <保留原图张数>] [-r <时延summary>]\n"
            "          [-C <时延逐样本csv>] [-s <summary>] [-c <逐图csv>]\n"
            "          [-g <直方图csv>] [-w <预热遍数>]\n"
-           "          [-q <iqa方法>[,...]] [-Q <iqa输出路径模板>] [-t <总图片数>]\n"
+           "          [-q <iqa方法>[,...]] [-Q <iqa输出路径|含%%s模板>] [-t <总图片数>]\n"
            "  恢复逐 cmp 执行, 在重编码前内存还原像素上统计与原图的 |Δ| 分布\n"
            "  (像素级直方图 + 按图箱线图); 跳过重编码与落盘。\n"
            "  -r 统一时延口径 \"从该文件得到像素所需时间\": 含 base / 不含 base /\n"
@@ -1264,10 +1274,17 @@ int main(int argc, char *argv[])
             }
         }
     }
-    if (g_iqa_on[0] || g_iqa_on[1]) {
-        if (!iqa_tpl || !strstr(iqa_tpl, "%s")) {
-            fprintf(stderr, "[bench] 指定 -q 时必须给 -Q <输出路径模板> "
-                            "(含 %%s, 以方法名代入)\n");
+    /* -Q: 单方法时可直接给具体文件路径; 多方法必须含 %s 模板,
+     * 否则两个方法会写同一文件互相覆盖 */
+    const int n_iqa = g_iqa_on[0] + g_iqa_on[1];
+    if (n_iqa > 0) {
+        if (!iqa_tpl) {
+            fprintf(stderr, "[bench] 指定 -q 时必须给 -Q <iqa 输出路径>\n");
+            return 1;
+        }
+        if (n_iqa > 1 && !strstr(iqa_tpl, "%s")) {
+            fprintf(stderr, "[bench] 指定多个 -q 方法时 -Q 须为含 %%s 的路径模板 "
+                            "(以方法名代入, 每方法一份输出)\n");
             return 1;
         }
         snprintf(g_iqa_tpl, sizeof(g_iqa_tpl), "%s", iqa_tpl);
@@ -1348,8 +1365,8 @@ int main(int argc, char *argv[])
     if (g_jxl_mode)
         printf("[bench] .jxl 无损 base: 解码还原字节与原图逐位一致"
                " (不参与 |Δ| 统计, iqa 满分, 时延实测)\n");
-    printf("[bench] 口径: 重编码前内存还原像素 vs 原图 |Δ|; DCT_SUB 无损产物\n"
-           "[bench]       (auto/dct 模式) 直接记全零差量\n");
+    printf("[bench] 口径: 重编码前内存还原像素 vs 原图 |Δ|; DCT_SUB 产物\n"
+           "[bench]       (auto/dct 模式) 先 IDCT 出像素再统计 (时延含 IDCT)\n");
     printf("[bench] 跳过重编码与落盘 (不产出恢复 jpg)\n");
     if (restore_sum)
         printf("[bench] 恢复时延: 每张图实测 \"从该文件得到像素所需时间\"; "
@@ -1428,9 +1445,12 @@ int main(int argc, char *argv[])
 
     /* ---- 注册钩子 + 关闭顶层落盘, 逐 cmp 冷恢复 ----
      * 恢复只产出重编码前内存还原产物 (|Δ| 统计 / 时延采样 / 内联 iqa
-     * 均在钩子内完成), 编码/写盘纯属开销, 恒跳过 */
+     * 均在钩子内完成), 编码/写盘纯属开销, 恒跳过。
+     * 同时开像素口径: DCT 产物 (DCT_SUB / imdedup) 也必须 IDCT 到像素,
+     * 时延才真正止于 "得到像素", |Δ|/iqa 也在真实像素上算 */
     restore_stats_hook = abs_delta_hook;
     g_restore_write_top = 0;
+    g_restore_decode_top_pixels = 1;
 
     double t0 = bench_now_ms();
     for (size_t i = 0; i < bench_nents; i++) {
@@ -1440,8 +1460,12 @@ int main(int argc, char *argv[])
         g_cur_kind  = (bench_is_ext(bench_ents[i].rel, ".jls") ||
                        bench_is_ext(bench_ents[i].rel, ".jxl"))
                       ? LAT_KIND_ART : LAT_KIND_CMP;
-        /* 时延采样基准: 钩子入口时刻 - 本时刻 = "得到还原像素"为止 */
-        g_img_t0    = bench_now_ms();
+        /* 时延采样基准: 像素产出时刻 - 本时刻 = "得到还原像素"为止。
+         * 像素产出时刻优先取恢复端记录的 g_restore_pixel_ready_ms
+         * (DCT_SUB/imdedup 的 IDCT 完成点, 逐 entry 清零防串用), 未记录
+         * (像素路径 / .jls/.jxl) 时退回钩子入口时刻 */
+        g_img_t0 = bench_now_ms();
+        g_restore_pixel_ready_ms = 0.0;
 
         /* ---- .jls 有损 base (--base-codec jpegls): 不经差量恢复,
          * 直接三平面 CharLS 冷解码 (重编码前像素) vs 原图, 与 cmp
@@ -1647,11 +1671,15 @@ int main(int argc, char *argv[])
         }
     }
 
-    /* ---- 内联 iqa 输出 (-q): 逐方法一份, 路径模板 %s = 方法名 ---- */
+    /* ---- 内联 iqa 输出 (-q): 逐方法一份, 路径模板 %s = 方法名
+     * (单方法时 -Q 也允许直接给具体路径, 此时按字面量落盘) ---- */
     for (int m = 0; m < IQA_NMETHODS; m++) {
         if (!g_iqa_on[m]) continue;
         char path[BENCH_PATH_MAX * 2];
-        snprintf(path, sizeof(path), g_iqa_tpl, IQA_META[m].name);
+        if (strstr(g_iqa_tpl, "%s"))
+            snprintf(path, sizeof(path), g_iqa_tpl, IQA_META[m].name);
+        else
+            snprintf(path, sizeof(path), "%s", g_iqa_tpl);
         if (save_iqa_file(path, m, wall_s) == 0)
             printf("[bench] iqa (%s): %zu 图, 输出 %s\n",
                    IQA_META[m].name, g_iqa_ns[m], path);

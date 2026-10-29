@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 #include <jpeglib.h>
 #include "image_dedup.h"
 #include "common/image_utils.h"
@@ -43,9 +44,9 @@ static char g_restore_input_dir[MAX_PATH_LEN];
 
 /* bench_abs_delta 统计钩子 (默认 NULL, 常规恢复零开销): 非空时每个
  * 顶层恢复请求成功后回调一次 (见 restore_single_ex 内调用点), 传参为
- * 重编码前内存还原产物 (SQ/旋转路径三平面 image_t; DCT_SUB 无损路径
- * 为 NULL, 改传重建 DCT, 统计端按字节级无损语义记全零差量) 与 rel
- * 路径。钩子只读, 不取得所有权。 */
+ * 重编码前内存还原产物与 rel 路径。给 g_restore_decode_top_pixels 时
+ * DCT 产物 (compass DCT_SUB / imdedup) 已补齐 IDCT, img 恒为真实还原
+ * 像素 (dct 同时保留, 仅作补充信息)。钩子只读, 不取得所有权。 */
 void (*restore_stats_hook)(const char *rel_path, const image_t *img,
                            const dct_coeff_t *dct) = NULL;
 
@@ -55,14 +56,57 @@ void (*restore_stats_hook)(const char *rel_path, const image_t *img,
 int g_restore_write_top = 1;
 
 /* bench 统一时延口径 "恢复 = 解码出像素" 的开关 (默认 0)。置 1 后,
- * 产物为 DCT 的方法 (imdedup) 在顶层恢复时于编码落盘之前把 DCT 立即
- * IDCT 解码为像素, 并把像素产出时刻写入 g_restore_pixel_ready_ms;
- * bench_restore 的时延样本止于该时刻 (恢复 jpg 仍按 g_restore_write_top
- * 产出, 供 iqa 使用, 但其编码/落盘不计入恢复时延)。 */
+ * 产物为 DCT 的方法 (imdedup, compass 的 DCT_SUB 路径) 在顶层恢复时于
+ * 编码落盘之前把 DCT 立即 IDCT 解码为像素, 并把像素产出时刻写入
+ * g_restore_pixel_ready_ms; bench 的时延样本止于该时刻 (恢复 jpg 仍按
+ * g_restore_write_top 产出, 供 iqa 使用, 但其编码/落盘不计入恢复时延)。
+ * compass 的 DCT_SUB 产物 (dct 模式 / auto 的无损分支) 由本文件在恢复
+ * 返回后补齐 IDCT, 像素同时交给统计钩子。 */
 int g_restore_decode_top_pixels = 0;
 
 /* 最近一次顶层恢复的像素产出时刻 (CLOCK_MONOTONIC, ms; 0 = 未做) */
 double g_restore_pixel_ready_ms = 0.0;
+
+/* ============================================================
+ *  bench 像素口径: DCT 产物 → 三平面像素
+ *
+ *  compass DCT_SUB 产物恢复端只重建 DCT 系数; 开像素口径时继续 IDCT
+ *  出三平面像素 (jpeg_decode_pixels3_from_dct_coeffs, 与 JPEG 解码
+ *  raw_data_out 逐位一致, 色度不上采样), 使 "恢复" 真正止于得到像素:
+ *  时延样本取像素产出时刻, 像素交给统计钩子做 |Δ|/iqa。
+ * ============================================================ */
+static double restore_bench_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static int restore_dct_to_pixels(const dct_coeff_t *dct,
+                                 const uint8_t *head, size_t head_len,
+                                 image_t **img_out)
+{
+    if (!dct || !head || head_len == 0) return -1;
+
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr         jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, head, head_len);
+
+    image_t *img = NULL;
+    int ok = (jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK &&
+              jpeg_decode_pixels3_from_dct_coeffs(&cinfo, dct, &img) == 0 &&
+              img != NULL);
+    jpeg_destroy_decompress(&cinfo);
+
+    if (!ok) {
+        if (img) image_destroy(img);
+        return -1;
+    }
+    *img_out = img;
+    return 0;
+}
 
 static int is_cmp_file(const char *name);
 
@@ -503,13 +547,34 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
 
     /* 恢复成功 → 记入已恢复集合 (失败不记, 同 run 后续引用可重试) */
     if (ret == 0) {
+        /* bench 像素口径 "恢复 = 解码出像素": compass 的 DCT_SUB 产物
+         * (dct 模式 / auto 的无损分支) 恢复端只产出 DCT 系数, 此处继续
+         * IDCT 出三平面像素并记下产出时刻 —— 时延止于得到像素 (含 IDCT),
+         * 像素随 out_img 交给统计钩子实测 |Δ| / iqa (不再按全零假设)。
+         * 仅 bench 会走到这里: g_restore_decode_top_pixels 恒由 bench 置位
+         * (默认 0)。常规恢复 (image_dedup -r) 不做任何 IDCT —— DCT 直接
+         * 由 encode_jpeg_from_dct 编码成 JPEG, 得到 DCT 即完成恢复。
+         * imdedup 的 DCT→像素已在 restore_by_imdedup 内完成 (仅供计时,
+         * 像素即弃), 此处不重复解码 */
+        if (decode_pixels && !out_img && out_dct &&
+            cmp.diff_method == METHOD_COMPASS) {
+            image_t *px = NULL;
+            if (restore_dct_to_pixels(out_dct, cmp.jpeg_head,
+                                      cmp.jpeg_head_len, &px) == 0) {
+                g_restore_pixel_ready_ms = restore_bench_now_ms();
+                out_img = px;
+            } else {
+                fprintf(stderr, "[restore] bench 像素口径: DCT→像素解码失败, "
+                                "时延按恢复返回时刻计: %s\n", rel_path);
+            }
+        }
+
         rset_add(rel_path);
 
         /* 统计钩子 (bench_abs_delta): 仅顶层请求 (depth == 0) 触发一次,
          * 在产物包装/释放之前回调 —— out_img/out_dct 此刻仍指向有效数据。
-         * out_img = 重编码前内存还原像素 (SQ/旋转路径), 跳过落盘开关下
-         * 它是恢复结果的唯一产出形态; DCT_SUB 路径 out_img 为 NULL,
-         * 统计端按字节级无损语义直接记全零差量 */
+         * out_img = 重编码前内存还原像素 (SQ/旋转路径, 以及像素口径下
+         * 已 IDCT 的 DCT_SUB 路径), 是该顶层产物的唯一像素形态 */
         if (depth == 0 && restore_stats_hook)
             restore_stats_hook(rel_path, out_img, out_dct);
 

@@ -30,9 +30,10 @@
  *       chain_depth_* 按 cmp 条目统计)
  *
  * 统一时延口径 "恢复 = 解码出像素" (与 abs_delta/jxl.sh、jxl_base.sh 一致):
- *   - cmp: 恢复止于得到像素。imdedup (METHOD=3) 的恢复产物是 DCT:
- *     不给 -o (不落盘) 时, 恢复端在 IDCT 解码出像素后即结束, 不重编码
- *     JPEG、不落盘, 时延采样止于该像素产出时刻 (g_restore_pixel_ready_ms);
+ *   - cmp: 恢复止于得到像素。imdedup (METHOD=3) 与 compass 的 DCT_SUB
+ *     产物 (dct 模式 / auto 的无损分支) 恢复产物都是 DCT: 不给 -o
+ *     (不落盘) 时, 恢复端在 IDCT 解码出像素后即结束, 不重编码 JPEG、
+ *     不落盘, 时延采样止于该像素产出时刻 (g_restore_pixel_ready_ms);
  *     给 -o 时保持常规恢复语义 (编码落盘 jpg 供 iqa, 时延含编码);
  *   - 仅作 base 的未压缩图 (不产生 cmp, 压缩端保留原图): 给出 -i 原图
  *     数据集目录后, 逐张从原 JPEG 解码出像素并实测时延 (不再按 0ms
@@ -985,11 +986,13 @@ int main(int argc, char *argv[])
     int fail = 0, fail_jxl = 0;
     double t0 = now_ms();
 
-    /* 统一 "恢复 = 解码出像素": 钩子在像素产出时刻采样 (imdedup 的
-     * DCT→IDCT 在恢复端编码之前完成, 见 g_restore_decode_top_pixels)。
-     * 仅在跳过落盘 (未给 -o) 时启用: imdedup 得到像素即结束, 不重编码;
-     * 给 -o 的调用 (如 realworld/imdedup.sh 需要恢复 jpg 供 iqa) 保持
-     * 常规恢复语义 (编码落盘) 不受影响。 */
+    /* 统一 "恢复 = 解码出像素": 钩子在像素产出时刻采样 (DCT→IDCT 在恢复端
+     * 编码之前完成, 见 g_restore_decode_top_pixels; 覆盖 imdedup 与 compass
+     * 的 DCT_SUB 产物)。
+     * 仅在跳过落盘 (未给 -o) 时启用: DCT 产物得到像素即结束, 不重编码;
+     * 给 -o 的调用 (如 realworld/imdedup.sh、realworld/compass.sh 需要恢复
+     * jpg 供 iqa) 保持常规恢复语义 —— DCT 直接编码落盘 (不白做 IDCT),
+     * 时延含编码, 口径不受影响。 */
     restore_stats_hook = bench_pixel_hook;
     g_restore_decode_top_pixels = (g_restore_write_top == 0) ? 1 : 0;
 

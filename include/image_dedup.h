@@ -726,9 +726,11 @@ int restore_cmp_y_plane(const char *cmp_path, const char *input_dir,
                         uint8_t **out_y, int *out_w, int *out_h);
 
 /* bench_abs_delta 统计钩子 (restore.c 定义, 默认 NULL): 非空时每个顶层
- * 恢复请求成功后回调一次, 传参为重编码前的内存还原产物 (SQ/旋转路径
- * 三平面 image_t; DCT_SUB 无损路径为 NULL, 改传重建 DCT, 统计端按
- * 字节级无损语义记全零差量) 与 rel 路径。钩子只读, 不取得所有权。 */
+ * 恢复请求成功后回调一次, 传参为重编码前的内存还原产物与 rel 路径。
+ * 开 g_restore_decode_top_pixels 时 DCT 产物 (compass DCT_SUB /
+ * imdedup) 已由恢复端 IDCT 补齐, img 恒为真实还原像素 (dct 亦可能非空,
+ * 仅作补充信息); 未开像素口径时 DCT_SUB 路径 img 为 NULL。钩子只读,
+ * 不取得所有权。 */
 extern void (*restore_stats_hook)(const char *rel_path, const image_t *img,
                                   const dct_coeff_t *dct);
 
@@ -739,9 +741,10 @@ extern int g_restore_write_top;
 
 /* bench 统一时延口径 "恢复 = 解码出像素" 的开关 (restore.c 定义,
  * 默认 0 = 常规恢复语义)。置 1 后, 顶层恢复产物为 DCT 的方法
- * (imdedup) 在编码落盘之前先 IDCT 解码为像素, 并把像素产出时刻写入
- * g_restore_pixel_ready_ms —— bench_restore 的时延样本止于该时刻
- * (编码/落盘只为 iqa 产出恢复 jpg, 不计入恢复时延)。 */
+ * (imdedup, 以及 compass 的 DCT_SUB 路径) 先 IDCT 解码出像素, 并把
+ * 像素产出时刻写入 g_restore_pixel_ready_ms —— bench 的时延样本止于
+ * 该时刻 (编码/落盘只为 iqa 产出恢复 jpg, 不计入恢复时延); compass
+ * DCT_SUB 的像素同时交给 restore_stats_hook 供 |Δ|/iqa 实测。 */
 extern int    g_restore_decode_top_pixels;
 
 /* 最近一次顶层恢复的 "像素产出" 时刻 (CLOCK_MONOTONIC, ms;
