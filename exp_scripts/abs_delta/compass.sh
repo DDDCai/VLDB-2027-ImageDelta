@@ -44,7 +44,7 @@
 #   mix             ${HOME}/data/syn_oi/mix
 #   seed-data-edit  ${HOME}/data/seed-data-edit
 #   imagepulsev2    ${HOME}/data/imagepulsev2
-#   tb              ${HOME}/data/imdedup_plus/tb
+#   tiny-imagepulsev2  ${HOME}/data/tiny_datasets/imagepulsev2   (1000 张)
 # 默认 (不传 -d): mix,seed-data-edit,imagepulsev2
 #
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
@@ -98,23 +98,23 @@ BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 BENCH_BUILD_ARGS=(CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序)
-ALL_DATASET_NAMES=(mix seed-data-edit imagepulsev2 tb)
+ALL_DATASET_NAMES=(mix seed-data-edit imagepulsev2 tiny-imagepulsev2)
 DEFAULT_DATASETS=(mix seed-data-edit imagepulsev2)   # 不传 -d 时的默认三个
 declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/syn_oi/mix"
     [seed-data-edit]="${HOME}/data/seed-data-edit"
     [imagepulsev2]="${HOME}/data/imagepulsev2"
-    [tb]="${HOME}/data/imdedup_plus/tb"
+    [tiny-imagepulsev2]="${HOME}/data/tiny_datasets/imagepulsev2"
 )
 
 # iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
 # iqa.sh 按 base 图数 = 总图片数 - 恢复图片数 计入 (base = 未压缩图, 按无损计);
 # 未登记的数据集不传 -b, iqa 默认不含 base 统计 (两节箱线图数据相同)
 declare -A DATASET_TOTAL_IMGS=(
-    [tb]=317812
     [seed-data-edit]=204408
     [imagepulsev2]=226118
     [mix]=285133
+    [tiny-imagepulsev2]=1000
 )
 
 # ==================== 函数定义 ====================

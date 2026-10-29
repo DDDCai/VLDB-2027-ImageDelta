@@ -23,13 +23,33 @@ static const char *g_output_dir = NULL;
 static GPtrArray *g_base_paths    = NULL;   /* char* 元素, g_free 释放 */
 static gboolean   g_base_paths_on = FALSE;  /* 仅 compass 方法启用 */
 
+/* 绝对路径归一化。g_canonicalize_filename 自 glib 2.58 起才提供, 本机 glib
+ * 2.56 无该符号 (编译隐式声明、链接报 undefined reference), 故改用 realpath:
+ * realpath 会解析软链并要求路径存在, base 图在 write 阶段已成功读取, 正常
+ * 情况下存在; 失败时退回原样 (已是绝对路径) 或拼接 cwd, 保证结果仍为绝对
+ * 路径。两种来源均可用 g_free 释放 (realpath 底层为 malloc)。 */
+static char *canonicalize_filepath(const char *path)
+{
+    if (!path || !*path) return NULL;
+
+    char *abs = realpath(path, NULL);
+    if (abs) return abs;
+
+    if (path[0] == '/') return g_strdup(path);
+
+    char *cwd = g_get_current_dir();
+    abs = g_build_filename(cwd, path, NULL);
+    g_free(cwd);
+    return abs;
+}
+
 /* 记录一条 base 图片绝对路径 (write 阶段单线程调用, 无需加锁)。
  * item->filepath 通常已是绝对路径 (pipeline 输入目录为绝对路径),
- * 仍统一经 g_canonicalize_filename 归一化, 保证落盘恒为绝对路径 */
+ * 仍统一经 canonicalize_filepath 归一化, 保证落盘恒为绝对路径 */
 static void record_base_path(const pipe_item_t *item)
 {
     if (!g_base_paths_on || !g_base_paths) return;
-    char *abs = g_canonicalize_filename(item->filepath, NULL);
+    char *abs = canonicalize_filepath(item->filepath);
     if (!abs) return;
     g_ptr_array_add(g_base_paths, abs);
 }
