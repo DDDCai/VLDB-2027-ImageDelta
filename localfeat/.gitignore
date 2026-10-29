@@ -1,0 +1,5 @@
+# 运行环境与第三方依赖不入库 (按 README 重建)
+.venv/
+third_party/
+__pycache__/
+*.pyc

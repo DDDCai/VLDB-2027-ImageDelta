@@ -65,6 +65,9 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/search/search_index.c \
        $(SRC_DIR)/search/search_reload.c \
        $(SRC_DIR)/search/search_transform.c \
+       $(SRC_DIR)/search/search_match_local.c \
+       $(SRC_DIR)/feature/localfeat_client.c \
+       $(SRC_DIR)/feature/feature_localfeat.c \
        $(SRC_DIR)/pipe_diff.c \
        $(SRC_DIR)/pipe_compress.c \
        $(SRC_DIR)/pipe_write.c \

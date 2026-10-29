@@ -6,7 +6,10 @@
 #   - run_experiment.sh 通过本脚本执行压缩;
 #   - 其他实验也可直接调用:
 #       exp_scripts/run_compress.sh -d <输入目录> -o <输出目录> [-m auto|dct|pixel] \
-#                                    [-j] [-b <二进制>]
+#                                    [-j] [-b <二进制>] [-- <透传参数>...]
+#
+#   `--` 之后的参数原样透传给压缩二进制 (例如局部特征基线的
+#   `-- --lf-extractor sift --lf-min-votes 4`), 供 xfeat.sh 等实验使用。
 #
 # 行为:
 #   1. 清空并重建输出目录 (保证从干净状态开始)
@@ -40,6 +43,7 @@ usage() {
     echo "               以 .jls 近无损落盘 (Near=DELTA_QUANT_DIV-1), 反压缩放弃图"
     echo "               保留原图, 输出自包含 (默认关闭; 与 -j 互斥)"
     echo "  -b <路径>    压缩二进制路径 (默认: ./bin/image_dedup)"
+    echo "  -- <参数...> 原样透传给压缩二进制 (须放在所有选项之后)"
     echo "  -h           显示帮助"
     exit 0
 }
@@ -106,6 +110,8 @@ while getopts "d:o:m:jlb:h" opt; do
     esac
 done
 shift $((OPTIND - 1))
+# `--` 之后的参数原样透传给压缩二进制 (getopts 在 `--` 处停止解析)
+EXTRA_ARGS=("$@")
 
 if [ "${JXL_BASE}" = "1" ] && [ "${JLS_BASE}" = "1" ]; then
     echo "错误: -j (--jxl-base) 与 -l (--base-codec jpegls) 互斥, 请只用其一"
@@ -154,10 +160,16 @@ fi
 if [ "${JLS_BASE}" = "1" ]; then
     COMPRESS_CMD+=(--base-codec jpegls)
 fi
+if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
+    COMPRESS_CMD+=("${EXTRA_ARGS[@]}")
+fi
 
 echo "输入目录: ${INPUT_DIR}"
 echo "输出目录: ${OUT_DIR}"
 echo "压缩策略: ${COMPRESS_MODE:-auto (二进制默认)}$( [ "${JXL_BASE}" = "1" ] && echo ' + --jxl-base' )$( [ "${JLS_BASE}" = "1" ] && echo ' + --base-codec jpegls' )"
+if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
+    echo "透传参数: ${EXTRA_ARGS[*]}"
+fi
 
 # 压缩 (线程数已在编译期由 COMPASS_NTHREADS 宏固定, 见 config.mk)
 echo "[1/2] 压缩... (日志: ${COMPRESS_LOG})"

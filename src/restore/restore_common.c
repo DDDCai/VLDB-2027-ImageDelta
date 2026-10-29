@@ -335,7 +335,9 @@ static int cmp_parse_internal(const uint8_t *data, size_t data_len, cmp_data_t *
             break;
 
         case METHOD_COMPASS:
-            /* 非 IMDEDUP 方法共享相同的数据结构 */
+        case METHOD_LOCALFEAT:
+            /* 非 IMDEDUP 方法共享相同的数据结构 (localfeat 复用 compass
+             * 的差量布局, 只是检测器不同) */
             if (cmp_parse_non_imdedup_data(data, data_len, &offset, cmp) != 0) {
                 fprintf(stderr, "[restore] 非 IMDEDUP 数据解析失败 (method=%d)\n", cmp->diff_method);
                 return -1;

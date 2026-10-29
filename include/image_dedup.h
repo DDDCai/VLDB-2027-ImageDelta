@@ -177,6 +177,8 @@ extern base_codec_t g_base_codec;
  * 已产出的 .cmp 文件按此 ID 分发恢复。 */
 #define METHOD_IMDEDUP           3   /* DCT块去重 + zstd */
 #define METHOD_COMPASS          10   /* 旋转/翻转自适应: 特征投票检测变换, 再走 adaptive 双路径 */
+#define METHOD_LOCALFEAT        11   /* 局部特征基线 (XFeat/SIFT): 在线提特征 + 向量索引检索,
+                                      * 差量/压缩/恢复复用 compass 全链路 */
 
 #ifndef METHOD
 #define METHOD  METHOD_COMPASS
@@ -202,6 +204,23 @@ typedef struct pipe_queue_s pipe_queue_t;   /* 有界异步队列 (定义于 pip
 typedef int  (*feature_init_fn)(void);
 typedef void (*feature_cleanup_fn)(void);
 typedef int  (*feature_process_fn)(pipe_item_t *item);
+
+/* ---- 外部匹配结果 (METHOD_LOCALFEAT) ----
+ * 语义与 compass 的 trans_* 一致: cur 坐标 + (ox,oy) = base 坐标。
+ * valid=1 时 settle 直接消费, 不再走 search_transform_detect。 */
+typedef struct {
+    int valid;
+    int votes;
+    int rot;
+    int flip;
+    int ox;
+    int oy;
+} lf_match_t;
+
+/* 外部匹配器 (feature 侧提特征, search 侧检索); 返回票数, 0 = 未命中。
+ * 必须在 g_search_mutex 之外调用。 */
+typedef int (*match_fn_t)(pipe_item_t *item, char *best_filepath,
+                          size_t best_size, lf_match_t *out);
 
 /* ---- Diff 函数指针 ---- */
 typedef int  (*diff_init_fn)(void);
@@ -236,6 +255,13 @@ typedef struct {
     compress_init_fn    comp_init;
     compress_cleanup_fn comp_cleanup;
     compress_process_fn comp_process;
+
+    /* 外部匹配器 (METHOD_LOCALFEAT): 非空时 search 用它替代哈希投票,
+     * 且必须在持锁前调用。feature/match 均由 worker 承担。 */
+    match_fn_t          match_fn;
+    /* 像素解码是否需要三平面 (RGB 来源): 1 = 解码 Cb/Cr (y_only=0),
+     * 供局部特征把 YCbCr 转 RGB。compass 恒为 0 (仅 Y, 省 IDCT)。 */
+    int                 need_rgb_decode;
 
     /* 压缩器 ID (写入 cmp 文件, 用于恢复时选择解压算法) */
     int                 compress_method_id;
@@ -420,6 +446,11 @@ struct pipe_item_s {
     int8_t   trans_flip;     /* 0=无, 1=水平 (垂直翻转 = rot=2 + flip=1) */
     int16_t  trans_ox;       /* base_t - cur 像素偏移 */
     int16_t  trans_oy;
+
+    /* METHOD_LOCALFEAT: search 阶段由外部匹配器填写的匹配结论
+     * (valid=1 时 settle 直接消费, 不再走哈希投票/变换检测)。 */
+    lf_match_t lf_match;
+    int        lf_nkp;       /* feature 阶段提得的关键点数 (仅日志/统计) */
 
     /* 压缩状态 (二态 = 链纯度): search 阶段预判, write 阶段权威化
      * (预判有损但反压缩放弃/无差量 → ITEM_LOSSLESS)。统计在 write
@@ -683,6 +714,9 @@ gboolean search_write_try_abandon(pipe_item_t *item);
 image_t *image_create(int width, int height, int chroma_width, int chroma_height);
 image_t *image_create_y(int width, int height, int chroma_width, int chroma_height);
 void image_destroy(image_t *img);
+/* 用新的 Y 平面替换图像亮度 (接管 new_y 所有权; 内部区分 y_only 单平面与
+ * YCbCr 三平面布局)。write 的重建像素交换 / reload 的恢复像素替换共用。 */
+void image_replace_y(image_t *img, uint8_t *new_y);
 dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3]);
 void dct_coeff_destroy(dct_coeff_t *dct);
 gboolean feature_equal(const feature_t *a, const feature_t *b);

@@ -191,9 +191,8 @@ static void reload_rebuild_recon(pipe_item_t *item)
         return;
     }
 
-    /* 替换 jpg 解码的原图 Y (image_create_y 的 malloc 分配器一致) */
-    free(item->image->data);
-    item->image->data = recon;
+    /* 替换 jpg 解码的原图 Y (单平面换缓冲; 三平面就地拷贝, 见 image_replace_y) */
+    image_replace_y(item->image, recon);
     DPRINTF("[pipe_search] reload 重建完成 (解码端一致 Y): %s\n", item->filepath);
 }
 
@@ -244,9 +243,8 @@ static void reload_rebuild_jls(pipe_item_t *item)
         return;
     }
 
-    /* 替换 jpg 解码的原图 Y (image_create_y 的 malloc 分配器一致) */
-    free(item->image->data);
-    item->image->data = recon;
+    /* 替换 jpg 解码的原图 Y (单平面换缓冲; 三平面就地拷贝, 见 image_replace_y) */
+    image_replace_y(item->image, recon);
     DPRINTF("[pipe_search] reload jls 重建完成 (解码端一致恢复 Y): %s\n",
             item->filepath);
 }

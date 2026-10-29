@@ -23,6 +23,13 @@
 extern int  feature_window_init(void);
 extern void feature_window_cleanup(void);
 
+/* ---- 局部特征基线 (METHOD_LOCALFEAT) ---- */
+extern int  feature_localfeat_init(void);
+extern void feature_localfeat_cleanup(void);
+extern int  feature_localfeat_process(pipe_item_t *item);
+extern int  search_match_local(pipe_item_t *item, char *best_filepath,
+                               size_t best_size, lf_match_t *out);
+
 extern int  feature_imdedup_init(void);
 extern void feature_imdedup_cleanup(void);
 extern int  feature_imdedup_process(pipe_item_t *item);
@@ -91,6 +98,29 @@ static const method_desc_t method_table[] = {
         .comp_init          = compress_adaptive_init,
         .comp_cleanup       = compress_adaptive_cleanup,
         .comp_process       = compress_adaptive_process,
+        .compress_method_id = 1,
+    },
+    /* METHOD_LOCALFEAT: 局部特征基线 (XFeat/SIFT + 向量索引)
+     * 差异只在检测器: feature 走 worker 提特征, search 走 worker 检索;
+     * 差量/压缩/恢复全部复用 compass 链路, 产物格式与 compass 相同。 */
+    {
+        .method_id          = METHOD_LOCALFEAT,
+        .name               = "localfeat",
+        .description        = "Local features (XFeat/SIFT) + vector index",
+        .feat_init          = feature_localfeat_init,
+        .feat_cleanup       = feature_localfeat_cleanup,
+        .feat_process       = feature_localfeat_process,
+        .need_pixel_decode  = 1,     /* 需要像素: worker 从三平面转 RGB */
+        .diff_init          = diff_compass_init,
+        .diff_cleanup       = diff_compass_cleanup,
+        .diff_process       = diff_compass_process,
+        .diff_need_pixel    = 1,
+        .diff_need_dct      = 1,
+        .comp_init          = compress_adaptive_init,
+        .comp_cleanup       = compress_adaptive_cleanup,
+        .comp_process       = compress_adaptive_process,
+        .match_fn           = search_match_local,
+        .need_rgb_decode    = 1,     /* 解三平面 (色度 IDCT 成本计入本方法) */
         .compress_method_id = 1,
     },
 };

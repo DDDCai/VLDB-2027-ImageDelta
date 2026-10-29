@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "image_dedup.h"
+#include "localfeat.h"
 #include "search_internal.h"
 
 /* NUM_FEATURES 个独立哈希表: 每个 feature 索引一个表 */
@@ -394,6 +395,11 @@ void search_index_publish(pipe_item_t *item)
     rec->height = item->image ? item->image->height : 0;
     rec->child_count = child_count;
     g_hash_table_insert(g_feat_records, g_strdup(item->filepath), rec);
+
+    /* 局部特征基线: worker 侧检索索引与哈希索引同生命周期地维护可见性
+     * (非 localfeat 方法为空操作)。PUBLISH 只做 32 条向量入库, 锁内代价可忽略。 */
+    if (localfeat_enabled())
+        localfeat_publish(item->filepath);
 }
 
 /**
@@ -445,6 +451,8 @@ void search_index_remove(pipe_item_t *item)
                               item->filepath);
     }
     g_hash_table_remove(g_feat_records, item->filepath);
+    if (localfeat_enabled())
+        localfeat_unpublish(item->filepath);
 
 #if DEBUG_PRINTF
     /* [DBG] 用副本快照特征查 16 表残留 (remove 后不应再有本 filepath) */

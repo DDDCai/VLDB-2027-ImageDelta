@@ -15,11 +15,19 @@ exp_scripts/realworld/ 下的实验脚本以较小规模快速跑通全流程。
     seed-data-edit 源 ~/data/seed-data-edit：直接把
                    multi_turn_editing/images/data/20240319_207P_807turns
                    整个文件夹复制过来（相对路径保持不变）
+    new_seed       源 ~/data/seed-data-edit：委托 data/make_new_seed.py 做分层
+                   抽样（multi_turn_editing 按整组抽 105 组 + real_editing
+                   按对抽 243 对 = 1015 张，固定种子 42）。该规则本身是随机
+                   加权抽样，详见 make_new_seed.py 文件头；本脚本只负责转调，
+                   配额与种子固定写在这里以保证复现。
     tb             不再构建
 
 用法示例：
-    # 构建全部三个数据集（--force 先删除旧的 tiny 数据集再重建）
+    # 构建全部四个数据集（--force 先删除旧的 tiny 数据集再重建）
     python3 data/make_tiny_dataset.py --force
+
+    # 只构建 new_seed（复现 1015 张的分层抽样版本）
+    python3 data/make_tiny_dataset.py --force new_seed
 
     # 只构建其中一个
     python3 data/make_tiny_dataset.py --force mix
@@ -41,6 +49,7 @@ exp_scripts/realworld/ 下的实验脚本以较小规模快速跑通全流程。
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -65,13 +74,22 @@ IMAGEPULSEV2_QUOTAS = (                 # imagepulsev2 各子目录抽取张数
 # seed-data-edit 直接复制的子树（相对该数据集源根目录）
 SEED_SUBTREE = "multi_turn_editing/images/data/20240319_207P_807turns"
 
+# new_seed: 委托给独立的分层抽样脚本（与本脚本同目录），配额与种子固定写死
+# 以保证复现（与 make_new_seed.py 的默认值一致，改动需两边同步）
+NEW_SEED_SCRIPT = Path(__file__).resolve().parent / "make_new_seed.py"
+NEW_SEED_SEED = 42
+NEW_SEED_MULTI_GROUPS = 105     # multi_turn_editing 抽取的"组"数（整组复制）
+NEW_SEED_REAL_PAIRS = 243       # real_editing 抽取的 (id_0,id_1) 对数
+NEW_SEED_NAME = "new_seed"
+
 # 支持构建的数据集名称（顺序即默认执行顺序，tb 已不再构建）
-DATASET_NAMES = ("mix", "imagepulsev2", "seed-data-edit")
+DATASET_NAMES = ("mix", "imagepulsev2", "seed-data-edit", NEW_SEED_NAME)
 # 各数据集源根目录（相对 DATA_ROOT）
 DATASET_SRC_REL = {
     "mix": Path("syn_oi") / "mix",
     "imagepulsev2": Path("imagepulsev2"),
     "seed-data-edit": Path("seed-data-edit"),
+    NEW_SEED_NAME: Path("seed-data-edit"),
 }
 
 
@@ -209,6 +227,10 @@ def rule_text(name: str) -> str:
         return f"按修改时间升序, 各子目录分别取: {parts}"
     if name == "seed-data-edit":
         return f"整目录原样复制: {SEED_SUBTREE}"
+    if name == NEW_SEED_NAME:
+        return (f"委托 make_new_seed.py 分层抽样: multi_turn_editing 按字节加权抽 "
+                f"{NEW_SEED_MULTI_GROUPS} 组 (整组不拆链) + real_editing 抽 "
+                f"{NEW_SEED_REAL_PAIRS} 对 = 1015 张, 随机种子 {NEW_SEED_SEED}")
     return ""
 
 
@@ -234,6 +256,43 @@ def check_output_root(out_root: Path) -> None:
         sys.exit(f"错误: 输出目录不能是文件系统根目录: {out_root}")
     if out_root == Path.home().resolve():
         sys.exit(f"错误: 输出目录不能是家目录: {out_root}（请指定具体的子目录）")
+
+
+def build_new_seed(args, data_root: Path, out_root_base: Path) -> None:
+    """new_seed: 转调 make_new_seed.py 做分层抽样。
+
+    该数据集的规则（按组/对整单元复制 + 按字节加权随机抽样）与上面三个
+    "按修改时间确定性选样"的数据集不同, 因此不复用 plan/copy 流程, 直接
+    以子进程调用独立脚本; 配额与随机种子固定在本文件顶部, 保证复现。
+    """
+    src_root = source_root(NEW_SEED_NAME, data_root)
+    out_root = out_root_base / NEW_SEED_NAME
+    if not NEW_SEED_SCRIPT.is_file():
+        sys.exit(f"错误: 找不到抽样脚本: {NEW_SEED_SCRIPT}")
+    if not src_root.is_dir():
+        sys.exit(f"错误: 源数据集目录不存在: {src_root}")
+
+    print("")
+    print(f"==== {NEW_SEED_NAME} ====")
+    print(f"  源目录: {src_root}")
+    print(f"  规则:   {rule_text(NEW_SEED_NAME)}")
+    print(f"  抽样脚本: {NEW_SEED_SCRIPT}")
+    print(f"  输出:   {out_root}")
+
+    cmd = [sys.executable, str(NEW_SEED_SCRIPT),
+           "-s", str(src_root), "-o", str(out_root),
+           "--seed", str(NEW_SEED_SEED),
+           "--multi-groups", str(NEW_SEED_MULTI_GROUPS),
+           "--real-pairs", str(NEW_SEED_REAL_PAIRS)]
+    if args.symlink:
+        cmd.append("--symlink")
+    if args.force:
+        cmd.append("--force")
+    if args.dry_run:
+        cmd.append("--dry-run")
+
+    if subprocess.run(cmd).returncode != 0:
+        sys.exit(f"错误: make_new_seed.py 执行失败（命令: {' '.join(cmd)}）")
 
 
 def main() -> None:
@@ -276,6 +335,11 @@ def main() -> None:
     print(f"待构建:   {' '.join(names)}")
 
     for name in names:
+        # new_seed 走独立的加权抽样脚本, 不是"按修改时间确定性选样", 故单独分支
+        if name == NEW_SEED_NAME:
+            build_new_seed(args, data_root, out_root_base)
+            continue
+
         src_root, plan, summary = build_plan(name, data_root, exts)
         out_root = out_root_base / name
         total = len(plan)

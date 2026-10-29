@@ -36,6 +36,7 @@
 #include <string.h>
 #include <jpeglib.h>
 #include "image_dedup.h"
+#include "localfeat.h"
 #include "search/search_internal.h"
 #include "common/image_utils.h"
 #include "common/jpegls_codec.h"
@@ -262,7 +263,15 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
     int rot = 0, flip = 0;
     int16_t tox = 0, toy = 0;
     int votes = NUM_FEATURES;
-    if (item->held_base->image) {
+    if (item->lf_match.valid) {
+        /* 外部匹配器 (METHOD_LOCALFEAT) 已给出变换与票数: 不再做哈希投票。
+         * 票数门控在 probe 已按 SEARCH_MATCH_THRESHOLD 完成, 此处只搬运。 */
+        rot  = item->lf_match.rot;
+        flip = item->lf_match.flip;
+        tox  = (int16_t)item->lf_match.ox;
+        toy  = (int16_t)item->lf_match.oy;
+        votes = item->lf_match.votes;
+    } else if (item->held_base->image) {
         votes = search_transform_detect(item, item->held_base,
                                         &rot, &flip, &tox, &toy);
         if (votes < VOTES_THRESHOLD) {
@@ -275,6 +284,16 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
             item->held_base = NULL;
             return FALSE;   /* NEED_SETTLE: 调用方锁外往返后入库 */
         }
+    }
+
+    /* 局部特征: worker 给的平移来自关键点位置 (1/8 网格量化, ±3px 抖动),
+     * 用两图 Y 平面的 SAD 搜索精化到精确整数像素——否则差量逐像素对不齐,
+     * 基线会因为与检测器无关的原因崩掉。成本计入本方法。 */
+    if (item->lf_match.valid && item->image && item->held_base->image) {
+        int rx = tox, ry = toy;
+        lf_refine_offset(item->image, item->held_base->image, &rx, &ry);
+        tox = (int16_t)rx;
+        toy = (int16_t)ry;
     }
 
     item->trans_rot  = (int8_t)rot;
@@ -327,7 +346,11 @@ static gboolean settle_matched_locked(pipe_item_t *item, const char *best_filepa
      * 死锁规避: 打回项经 *reinjected_out 交还调用方锁外发送——
      * 与现有 reload 请求的锁外发送模式一致 (持 g_search_mutex 时做
      * 队列操作是隐患; 反馈队列大容量, push 不阻塞)。 */
-    if (item->lum_quant_sum < item->held_base->lum_quant_sum &&
+    /* 外部匹配器分支不交换: 反向变换需要额外的 worker 往返, 且交换语义
+     * 依赖 compass 的特征投票。禁用后 XFeat 分支偏保守 (少一个优化点),
+     * 不影响正确性, 实验口径中如实记录。 */
+    if (!item->lf_match.valid &&
+        item->lum_quant_sum < item->held_base->lum_quant_sum &&
         item->held_base->match_filepath[0] == '\0' &&
         item->held_base->chain_depth == 1 &&
         item->held_base->ref_count == 2 &&   /* 表(1)+held(1): 首次 write 已完成 */
@@ -480,6 +503,19 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
         return search_reload_handle_base(item) == PIPE_STAGE_CONSUMED
                ? SEARCH_PROBE_CONSUMED : SEARCH_PROBE_SETTLED;
 
+    /* ⓪ 外部匹配器 (METHOD_LOCALFEAT) 必须在持锁前调用: worker 往返是
+     * 毫秒级, 持 g_search_mutex 会把 diff/write 一起拖住。search 为单线程,
+     * 调用期间没有其他 probe 改变索引可见性, "先匹配后加锁" 语义安全;
+     * 索引可见性由 PUBLISH 时机决定 (仅已 settle/commit 的图可被匹配)。 */
+    const method_desc_t *meth = method_get_current();
+    char ext_best[MAX_PATH_LEN] = "";
+    int ext_votes = -1;
+    if (meth && meth->match_fn) {
+        item->lf_match.valid = 0;
+        ext_votes = meth->match_fn(item, ext_best, sizeof ext_best, &item->lf_match);
+        if (ext_votes < 0) ext_votes = 0;
+    }
+
     g_mutex_lock(&g_search_mutex);
 
     /* 打回在途的 cur 到达 (经 read→decode→select 回流), 释放在途计数;
@@ -490,10 +526,18 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
     }
 
     /* ① 特征索引投票匹配: 每个 feature 在自己的表中独立匹配 (排除
-     * 自身), 取命中次数最多的 filepath */
+     * 自身), 取命中次数最多的 filepath。
+     * 外部匹配器分支直接消费锁定前得到的结论, 跳过哈希投票。 */
     char best_filepath[MAX_PATH_LEN] = "";
-    int best_count = search_index_vote_best(item, best_filepath,
+    int best_count;
+    if (meth && meth->match_fn) {
+        memcpy(best_filepath, ext_best, sizeof best_filepath);
+        best_filepath[sizeof(best_filepath) - 1] = '\0';
+        best_count = ext_votes;
+    } else {
+        best_count = search_index_vote_best(item, best_filepath,
                                             sizeof(best_filepath));
+    }
 
     /* ② 未达阈值: 未匹配, 清空 match, 作为 base 入库。
      * 不在锁内立即 settle: 返回 NEED_SETTLE 由合并线程锁外完成
@@ -513,7 +557,8 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
     item->match_filepath[MAX_PATH_LEN - 1] = '\0';
     DPRINTF("[pipe_search] 当前图: %s → 找到最相似图片 (匹配特征数=%d/%d, 阈值=%d): %s\n",
            item->filepath, best_count, NUM_FEATURES, SEARCH_MATCH_THRESHOLD, best_filepath);
-    search_index_debug_dump_matched(item, best_filepath);
+    if (!(meth && meth->match_fn))
+        search_index_debug_dump_matched(item, best_filepath);
 
     /* ③ base 可用 (在 g_item_table 中): 持有引用 + 变换检测预计算 +
      * 角色交换判定 + 压缩状态预判 + (差量路径) 参考捕获 */
@@ -553,8 +598,11 @@ search_probe_result_t pipe_search_probe(pipe_item_t *item,
      * 无从检测, 维持原打回路径。
      * 时序安全: 被逐出 item 的 write 必已完成 (逐出仅取 ref_count==1),
      * 其副本 state 在逐出后不再被 write 路径修改, 预判读到的即权威值。 */
+    /* 外部匹配器分支跳过本预判: 常驻副本里没有描述子 (特征在 worker),
+     * 用零特征跑变换检测必然 0 票, 会把所有 reload 误判为不可压缩。
+     * 直接走完整 reload 路径, 代价是多一次重读+解码 (保守, 不影响正确性)。 */
     const item_feature_record_t *rec =
-        search_index_record_find(best_filepath);
+        (meth && meth->match_fn) ? NULL : search_index_record_find(best_filepath);
     if (rec && rec->width > 0 && rec->height > 0) {
         int rot = 0, flip = 0;
         int16_t tox = 0, toy = 0;

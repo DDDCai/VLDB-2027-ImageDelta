@@ -2,8 +2,10 @@
  * main.c - 入口
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "image_dedup.h"
+#include "localfeat.h"
 #include "omp_threads.h"
 
 static void print_usage(const char *prog)
@@ -24,6 +26,17 @@ static void print_usage(const char *prog)
     fprintf(stderr, "                          Near=DELTA_QUANT_DIV-1; 反压缩放弃图保留原图;\n");
     fprintf(stderr, "                          仅像素解码方法 (IMDEDUP 不支持); 恢复时自动识别\n");
     fprintf(stderr, "      --jxl-base  等价于 --base-codec jxl (兼容别名)\n");
+    fprintf(stderr, "\n局部特征基线 (METHOD_LOCALFEAT, METHOD=11 时生效):\n");
+    fprintf(stderr, "      --lf-extractor <xfeat|sift>  提取器 (默认 xfeat)\n");
+    fprintf(stderr, "      --lf-index <exact|hnsw>      向量索引 (默认 exact)\n");
+    fprintf(stderr, "      --lf-topk N                  每图关键点数 (默认 32)\n");
+    fprintf(stderr, "      --lf-k N                     每描述子近邻数 (默认 10)\n");
+    fprintf(stderr, "      --lf-verify-top N            进入几何投票的候选图数 (默认 10)\n");
+    fprintf(stderr, "      --lf-ratio F                 ratio test 阈值 (默认 0.95)\n");
+    fprintf(stderr, "      --lf-min-votes N             接受匹配的最小票数 (默认 4)\n");
+    fprintf(stderr, "      --lf-tol F                   平移一致性容差, 像素 (默认 1)\n");
+    fprintf(stderr, "      --lf-python PATH             worker 解释器路径\n");
+    fprintf(stderr, "      --lf-device <auto|cpu|cuda[:N]>  特征提取设备 (默认 auto; SIFT 忽略)\n");
     fprintf(stderr, "\n当前方法: %s (ID=%d) - %s\n",
             m->name, m->method_id, m->description);
 }
@@ -63,6 +76,26 @@ int main(int argc, char *argv[])
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--base-codec") == 0 && i + 1 < argc) {
             base_codec_str = argv[++i];
+        } else if (strcmp(argv[i], "--lf-extractor") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.extractor = argv[++i];
+        } else if (strcmp(argv[i], "--lf-index") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.index = argv[++i];
+        } else if (strcmp(argv[i], "--lf-topk") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.topk = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-k") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.k = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-verify-top") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.verify_top = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-ratio") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.ratio = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-min-votes") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.min_votes = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-tol") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.tol = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--lf-python") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.python = argv[++i];
+        } else if (strcmp(argv[i], "--lf-device") == 0 && i + 1 < argc) {
+            g_localfeat_cfg.device = argv[++i];
         } else if (strcmp(argv[i], "--jxl-base") == 0) {
             jxl_base_alias = 1;   /* --base-codec jxl 兼容别名 */
         } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
@@ -130,6 +163,15 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        /* 局部特征基线: worker 起不来必须立即失败。
+         * 否则特征恒为空 → 所有图都退化成 base → 输出"压缩率 100%",
+         * 这种假结果比崩溃更难发现。 */
+        if (m->match_fn && localfeat_init() != 0) {
+            fprintf(stderr, "[main] localfeat worker 启动失败, 中止 (详见 %s)\n",
+                    "/tmp/localfeat_worker.log");
+            return 1;
+        }
+
         printf("[main] 压缩策略: %s\n", compress_mode_name(g_compress_mode));
         if (g_compress_base_jxl)
             printf("[main] base JXL 压缩: 开启 (base/放弃图 → .jxl, 恢复端自动解码)\n");
@@ -150,6 +192,7 @@ int main(int argc, char *argv[])
             fprintf(stderr, "[main] pipeline 运行出错\n");
         }
 
+        /* worker 的耗时/内存统计在 pipeline_run 末尾的 feature cleanup 内输出 */
         pipeline_destroy(pl);
         exp_stats_finish();
 

@@ -189,7 +189,13 @@ int pipe_decode_pixel_process(pipe_item_t *item)
     /* 注: lum_quant_sum / pixel_count 已在 dct_decode 阶段预采集
      * (纯 header 信息, 不解码像素), 此处不再重复计算 */
 
-    int ret = jpeg_decode_pixels_from_dct_coeffs(&cinfo, item->dct, &item->image);
+    /* METHOD_LOCALFEAT: 三平面解码 (y_only=0), 供局部特征转 RGB。
+     * 代价 (色度 IDCT, 4:2:0 下像素量 ×1.5) 计入该基线自身。 */
+    int ret;
+    if (m->need_rgb_decode)
+        ret = jpeg_decode_pixels3_from_dct_coeffs(&cinfo, item->dct, &item->image);
+    else
+        ret = jpeg_decode_pixels_from_dct_coeffs(&cinfo, item->dct, &item->image);
 
     jpeg_destroy_decompress(&cinfo);
 
@@ -198,10 +204,11 @@ int pipe_decode_pixel_process(pipe_item_t *item)
         return -1;
     }
 
-    DPRINTF("[pipe_pixel_decode] 像素重建完成: %s (Y:%dx%d, Cb/Cr:%dx%d)\n",
+    DPRINTF("[pipe_pixel_decode] 像素重建完成: %s (Y:%dx%d, Cb/Cr:%dx%d, y_only=%d)\n",
             item->filepath,
             item->image->width, item->image->height,
-            item->image->chroma_width, item->image->chroma_height);
+            item->image->chroma_width, item->image->chroma_height,
+            item->image->y_only);
     return 0;
 }
 

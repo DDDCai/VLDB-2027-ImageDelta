@@ -67,6 +67,26 @@ void image_destroy(image_t *img)
     free(img);
 }
 
+/**
+ * image_replace_y - 用新的 Y 平面替换图像亮度 (接管 new_y 所有权)
+ *
+ * 主管道图像通常为 y_only=1 (data 即整块 Y), 直接换缓冲;
+ * METHOD_LOCALFEAT 为三平面 (y_only=0, 布局 Y|Cb|Cr), 只能就地拷贝 Y,
+ * 色度保持原样 (差量不使用色度)。
+ * 供 write 阶段的重建像素交换与 reload 的恢复像素替换共用。
+ */
+void image_replace_y(image_t *img, uint8_t *new_y)
+{
+    if (!img || !new_y) return;
+    if (img->y_only) {
+        free(img->data);
+        img->data = new_y;
+        return;
+    }
+    memcpy(img->data, new_y, (size_t)img->width * img->height);
+    free(new_y);
+}
+
 dct_coeff_t *dct_coeff_create(const int blocks_w[3], const int blocks_h[3])
 {
     dct_coeff_t *dct = calloc(1, sizeof(dct_coeff_t));

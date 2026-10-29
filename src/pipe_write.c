@@ -117,9 +117,11 @@ static void diff_clear_all(pipe_item_t *item)
 
 int pipe_write_init(void)
 {
-    /* base 图片路径记录: 仅 compass 方法启用 (实验分析用) */
+    /* base 图片路径记录: compass 与 localfeat 基线都启用
+     * (实验分析用: bench_abs_delta 依赖它把保留原图也计入恢复时延/|Δ|) */
     const method_desc_t *m = method_get_current();
-    if (m && m->method_id == METHOD_COMPASS) {
+    if (m && (m->method_id == METHOD_COMPASS ||
+              m->method_id == METHOD_LOCALFEAT)) {
         g_base_paths = g_ptr_array_new_with_free_func(g_free);
         g_base_paths_on = TRUE;
     }
@@ -673,9 +675,8 @@ int pipe_write_process(pipe_item_t *item, const char *output_dir)
      * 子代捕获规则统一 (LOSSY 且重建存在 → 恒取重建指针), 故任何子代
      * 都不可能持有"输家" (原图) 缓冲; 若重建生成失败 (recon_y 为 NULL)
      * 则无从交换, 保持原图 (OOM 级退化, 见 diff_adaptive.c)。 */
-    if (item->recon_y && item->image && item->image->y_only) {
-        free(item->image->data);
-        item->image->data = item->recon_y;
+    if (item->recon_y && item->image) {
+        image_replace_y(item->image, item->recon_y);
         item->recon_y = NULL;
     }
 

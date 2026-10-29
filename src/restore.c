@@ -359,9 +359,10 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     DPRINTF("[restore] cmp 解析成功: base=%s, diff_method=%u, compress=%u\n",
            cmp.base_path, cmp.diff_method, cmp.compress_method);
 
-    /* 仅支持当前保留的两个方法的恢复 */
+    /* 仅支持当前保留的方法的恢复 (localfeat 复用 compass 的产物格式) */
     if (cmp.diff_method != METHOD_IMDEDUP &&
-        cmp.diff_method != METHOD_COMPASS) {
+        cmp.diff_method != METHOD_COMPASS &&
+        cmp.diff_method != METHOD_LOCALFEAT) {
         fprintf(stderr, "[restore] 不支持的差量方法 (diff_method=%u)\n", cmp.diff_method);
         cmp_data_free(&cmp);
         return -1;
@@ -460,7 +461,8 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
      *     FDCT+量化的白做开销, 还会计入恢复时延统计。 */
     if (!base_prod->dct) {
         int need_dct = 1;
-        if (base_prod->img && cmp.diff_method == METHOD_COMPASS) {
+        if (base_prod->img && (cmp.diff_method == METHOD_COMPASS ||
+                               cmp.diff_method == METHOD_LOCALFEAT)) {
             int rot  = (cmp.flags & CMP_FLAG_COMPASS_ROT_MASK)
                        >> CMP_FLAG_COMPASS_ROT_SHIFT;
             int flip = (cmp.flags & CMP_FLAG_COMPASS_FLIP_MASK)
@@ -538,7 +540,10 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
     if (cmp.diff_method == METHOD_IMDEDUP) {
         ret = restore_by_imdedup(enc_path, &cmp, base_prod, cur_bw, cur_bh,
                                  &out_dct, decode_pixels);
-    } else if (cmp.diff_method == METHOD_COMPASS) {
+    } else if (cmp.diff_method == METHOD_COMPASS ||
+               cmp.diff_method == METHOD_LOCALFEAT) {
+        /* localfeat 的差量产物与 compass 完全同构 (同一 diff/compress 链路),
+         * 恢复路径直接复用; 检测器差异在 cmp 中不体现。 */
         ret = restore_by_compass(enc_path, &cmp, base_prod, cur_bw, cur_bh,
                                  &out_dct, &out_img);
     }
@@ -557,7 +562,8 @@ static int restore_single_ex(const char *cmp_path, const char *rel_path,
          * imdedup 的 DCT→像素已在 restore_by_imdedup 内完成 (仅供计时,
          * 像素即弃), 此处不重复解码 */
         if (decode_pixels && !out_img && out_dct &&
-            cmp.diff_method == METHOD_COMPASS) {
+            (cmp.diff_method == METHOD_COMPASS ||
+             cmp.diff_method == METHOD_LOCALFEAT)) {
             image_t *px = NULL;
             if (restore_dct_to_pixels(out_dct, cmp.jpeg_head,
                                       cmp.jpeg_head_len, &px) == 0) {
