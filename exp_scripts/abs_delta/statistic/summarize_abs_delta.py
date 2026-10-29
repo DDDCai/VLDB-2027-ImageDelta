@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""summarize_abs_delta.py — abs_delta 实验统计数据汇总 (3 数据集 x 10 方法)
+"""summarize_abs_delta.py — abs_delta 实验统计数据汇总 (3 数据集 x 12 方法)
 
 本脚本自包含: 报告解析与结果发现逻辑全部在本文件内实现 (不 import
 realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
@@ -14,7 +14,8 @@ realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
     5. 平均每像素误差      = abs_delta_results/hist.csv 的 Σ|Δ| / 数据集总像素数
                              (分母为该数据集全部图片的 YUV 像素数, 未压缩 base 图
                              误差计 0 参与摊薄; 无损方法无 hist.csv, 误差按 0 计;
-                             dlpr/mlic 为 tiny 数据集口径, 分母用 tiny 总像素数)
+                             dlpr/mlic/compass-sift/compass-xfeat 为 tiny 数据集
+                             口径, 分母用 tiny 总像素数)
     6. 量化扫描            compass q2-6,10 / jls near1-5,9 / dlpr q1-5 的
                             reduction 率 / 平均每像素误差 / 带 base psnr 1% 分位
     7. psnr 箱线图数据 (含 base 口径: 仅作 base 的未压缩/回退保留图按无损 100 dB
@@ -32,7 +33,9 @@ realworld/plot_realworld.py, 也不依赖 matplotlib/numpy), 只读 abs_delta
 方法代表设置 (与 plot/plot_abs_delta.py 一致):
     compass q10 / pxdedup q5 / jxl / imdedup / xdelta / jls near9 / mlic q6 / dlpr q5
     + compass-jxl (compass 的 --jxl-base 变体) 与 compass-jls (compass 的 --jls-base
-    变体), 设置同为 q10; 见下方布局说明
+    变体), 设置同为 q10;
+    + compass-sift / compass-xfeat (ImageDelta 换用 SIFT / XFeat 局部特征, HNSW 索引,
+    同为 q10), 本轮在 tiny 子集 (~1000 张) 上运行; 见下方布局说明
 
 abs_delta 目录布局 (各方法结果根: <root>/<数据集>/<方法>/):
     compass-jxl   变体方法 (jxl_base.sh, --jxl-base): 结果根目录名是
@@ -45,6 +48,12 @@ abs_delta 目录布局 (各方法结果根: <root>/<数据集>/<方法>/):
                   由 JPEG-LS 近无损 (Near=9) 压缩落盘 .jls —— .jls 本身有损, 故与
                   .cmp 同池计入非 base 样本 (hist.csv 里 depth=1), 含 base 段的
                   'base 图按无损' 只指放弃压缩后按原样保留的原图 (通常 0~2000 张)
+    compass-sift  变体方法 (ImageDelta + SIFT 局部特征, HNSW 索引): 结果根目录名是
+    compass-xfeat <数据集>/sift/hnsw/ 与 <数据集>/xfeat/hnsw/ (比 compass 多一层
+                  索引类型目录), 内部布局与 compass 相同 (compress_results/q10/
+                  <时间戳>+localfeat+auto.txt, restore_results/q10/summary.txt,
+                  iqa_results/q10/psnr/summary.txt, abs_delta_results/q10/hist.csv);
+                  报告工具名是 localfeat (本批为 tiny 子集 ~1000 张, 自动带 [tiny])
     compass/jls   量化为一级目录: compress_results/<q10|near9>/*.txt,
                   restore_results/<q10|near9>/summary.txt,
                   iqa_results/<q10|near9>/<指标>/summary.txt
@@ -97,6 +106,8 @@ METHODS: list[tuple[str, int | None]] = [
     ("compass", 10),
     ("compass-jxl", 10),                     # 变体: 结果目录 jxl-base/ (--jxl-base)
     ("compass-jls", 10),                     # 变体: 结果目录 jls-base/ (--base-codec jpegls)
+    ("compass-sift", 10),                    # 变体: 结果目录 sift/hnsw/ (ImageDelta+SIFT)
+    ("compass-xfeat", 10),                   # 变体: 结果目录 xfeat/hnsw/ (ImageDelta+XFeat)
     ("jxl", None),
     ("jls", 9),                              # 目录名 near9
     ("dlpr", 5),                             # 文件名 q5.*
@@ -108,10 +119,17 @@ METHODS: list[tuple[str, int | None]] = [
 #   下 (而非 <数据集>/compass/), 但报告名/量化目录仍沿用基础方法 compass。
 #   compass-jls = compass 的 --base-codec jpegls 变体 (jls_base.sh), 同理落在
 #   <数据集>/jls-base/ 下, 报告名/量化目录 (q10) 也沿用 compass。
+#   compass-sift / compass-xfeat = ImageDelta 换用 SIFT / XFeat 局部特征做指纹 (HNSW 索引):
+#   结果落在 <数据集>/sift/hnsw/ 与 <数据集>/xfeat/hnsw/ (比 compass 多一层索引类型目录),
+#   报告工具名是 localfeat (METHOD=11), 量化目录同为 q10。
 METHOD_RESULT_DIRS = {"compass-jxl": "jxl-base",     # 方法名 -> 结果根目录名 (缺省 = 方法名)
-                      "compass-jls": "jls-base"}
+                      "compass-jls": "jls-base",
+                      "compass-sift": "sift/hnsw",   # 多一层索引类型目录
+                      "compass-xfeat": "xfeat/hnsw"}
 METHOD_TOOL_KEYS = {"compass-jxl": "compass",        # 方法名 -> 报告识别/量化命名的工具名
-                    "compass-jls": "compass"}
+                    "compass-jls": "compass",
+                    "compass-sift": "localfeat",
+                    "compass-xfeat": "localfeat"}
 
 # 量化扫描: 各方法在多个量化/质量等级下的 reduction / 平均像素误差 / 带 base psnr 1% 分位
 SWEEP_METHODS: list[tuple[str, list[int]]] = [
@@ -138,6 +156,7 @@ REPORT_TOOL_PAT = {
     "jls":     r"\+jpegls\b",
     "dlpr":    r"\+dlpr\b",
     "mlic":    r"\+mlic\b",
+    "localfeat": r"\+localfeat\b",           # compass-sift / compass-xfeat (局部特征变体)
 }
 
 COUNT_INDEX_BYTES = {"pxdedup": True}        # reduction 主口径计入指纹索引 (恢复端必备)
@@ -156,7 +175,10 @@ TINY_DATASET_PIXELS = {                      # tiny 子集 (mlic/dlpr 的压缩/
     "imagepulsev2": 1_545_582_861,
     "seed-data-edit": 2_576_351_232,
 }
-TINY_METHODS = {"dlpr", "mlic"}
+# tiny 口径方法 (压缩/恢复/评估输入均为 tiny 子集, 平均像素误差的分母用 tiny 像素数):
+#   dlpr / mlic 一直跑 tiny; compass-sift / compass-xfeat 本轮也是在 tiny 子集上跑的
+#   (压缩报告的输入路径含 tiny_datasets, 自动打 [tiny] 标记)
+TINY_METHODS = {"dlpr", "mlic", "compass-sift", "compass-xfeat"}
 
 # 数据集总图数 (与各实验脚本的 iqa -b / jxl_base.sh 的 DATASET_TOTAL_IMGS 同源):
 # 仅作 [9] 段"非base 图占比"分母的兜底 (压缩报告与 iqa 都没给出图数时才用)
@@ -203,6 +225,12 @@ IQA_STAT_KEY = {"最大值": "max", "最小值": "min", "1%分位": "p1", "10%�
                 "25%分位": "q1", "中位值": "median", "75%分位": "q3",
                 "90%分位": "p90", "99%分位": "p99", "平均值": "mean"}
 RE_IQA_COUNT = re.compile(r"非失真样本:\s*(\d+)")
+# bench 内置 IQA 格式 (dlpr / mlic 的新版报告: restore+IQA 合并, 逐图分值跟在后面):
+#   count=1015 / passthrough=617 / compressed=398 / mean_all=77.87 dB / mean_compressed=43.55 dB
+#   box_min=... box_median=... (box_* 只统计被压缩的非 base 图; 含 base 段只给均值)
+RE_IQA_KV = re.compile(r"^(count|passthrough|compressed|mean_all|mean_compressed|"
+                       r"box_min|box_p1|box_p10|box_q1|box_median|box_q3|box_p90|"
+                       r"box_p99|box_max)\s*=\s*([\d.]+)", re.M)
 RE_IQA_FILES = re.compile(r"文件数量:\s*(\d+)")
 # "含 base" 段的样本数行 (报告用 -b 统计了 base 图时才有):
 #   非失真样本: 285133 张 (非base 57012 张 + base 228121 张)
@@ -299,6 +327,31 @@ def parse_abs_delta_hist(path: Path) -> dict:
                 pixels_y=pixels_y, pixels_all=pixels_all, max_y=max_y, max_all=max_all)
 
 
+def _parse_iqa_inline(text: str) -> dict | None:
+    """bench 内置 IQA 报告 (key=value 格式, dlpr/mlic 新版) -> 与 parse_iqa_quality 同结构。
+
+    这种格式只有一份 box_* (min/p1/.../max, 只统计被压缩的非 base 图) 与两个均值:
+        mean_compressed = 非 base 均值, mean_all = 含 base 均值 (透传原图按无损计入);
+    含 base 段没有分位, 故 stats_by_scope["base"] 只填 mean (其余键缺失, 汇总 [7] 记 N/A);
+    format="inline" 供调用方补一条口径提示。不是该格式时返回 None。
+    """
+    kv = {k: float(v) for k, v in RE_IQA_KV.findall(text)}
+    if not kv:
+        return None
+    nonbase = {k: kv[f"box_{k}"] for k in BOX_KEYS if f"box_{k}" in kv}
+    if "mean_compressed" in kv:
+        nonbase["mean"] = kv["mean_compressed"]
+    by_scope: dict[str, dict] = {"nonbase": nonbase} if nonbase else {}
+    if "mean_all" in kv:
+        by_scope["base"] = {"mean": kv["mean_all"]}
+    if not by_scope:
+        return None
+    count = int(kv["compressed"]) if "compressed" in kv else None
+    base_count = int(kv["count"]) if "count" in kv else None
+    return dict(stats=by_scope["nonbase"], stats_by_scope=by_scope, scope="nonbase",
+                count=count, base_count=base_count, format="inline")
+
+
 def parse_iqa_quality(path: Path) -> dict | None:
     """psnr 报告 -> {stats, stats_by_scope, scope, count, base_count}。
 
@@ -307,6 +360,8 @@ def parse_iqa_quality(path: Path) -> dict | None:
     该段缺失时回退 "含 base 统计" 段 (scope 回显实际采用值);
     stats_by_scope["base"] 供量化扫描取"带 base"的 1% 分位与汇总 [7] 段;
     base_count = "含 base" 段的样本数 (非base + base; 报告无该段时为 None)。
+    两种格式: iqa 工具的分段报告 (非失真统计 / 含 base 统计), 以及 bench 内置 IQA 的
+    key=value 报告 (见 _parse_iqa_inline; 后者的含 base 段只有均值)。
     """
     text = path.read_text(encoding="utf-8", errors="replace")
     blocks: dict[str, str] = {}
@@ -315,7 +370,7 @@ def parse_iqa_quality(path: Path) -> dict | None:
     if (m := RE_IQA_BASE_BLOCK.search(text)):
         blocks["base"] = m.group(1)
     if not blocks:
-        return None
+        return _parse_iqa_inline(text)
     by_scope: dict[str, dict] = {}
     for sc in ("nonbase", "base"):
         if sc in blocks:
@@ -323,7 +378,7 @@ def parse_iqa_quality(path: Path) -> dict | None:
             if st:
                 by_scope[sc] = st
     if not by_scope:
-        return None
+        return _parse_iqa_inline(text)
     scope = "nonbase" if "nonbase" in by_scope else "base"
     count = None
     if (m := RE_IQA_COUNT.search(text)):
@@ -334,7 +389,7 @@ def parse_iqa_quality(path: Path) -> dict | None:
     if (m := RE_IQA_BASE_COUNT.search(text)):
         base_count = int(m.group(1))
     return dict(stats=by_scope[scope], stats_by_scope=by_scope,
-                scope=scope, count=count, base_count=base_count)
+                scope=scope, count=count, base_count=base_count, format="box")
 
 
 # ============================================================================
@@ -568,6 +623,9 @@ def load_cell(root: Path, ds: str, key: str, quant: int | None) -> Cell:
         if q["scope"] != "nonbase":
             c.notes.append(("quality", "psnr 报告无 '非失真统计' (非 base) 段, "
                                        "采用 '含 base 统计' 段"))
+        if q.get("format") == "inline":
+            c.notes.append(("quality", "psnr 报告为 bench 内置 IQA 格式 (key=value): "
+                                       "非 base 段完整, 含 base 段只有均值 (分位记 N/A)"))
     else:
         diff_p = root / ds / method_result_dir(key) / IQA_DIRNAME / DIFF_DIRNAME / SUMMARY_NAME
         c.diff = parse_diff_summary(diff_p) if diff_p.is_file() else None
@@ -714,7 +772,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L: list[str] = []
     W = 118
     L.append("=" * W)
-    L.append("abs_delta 统计数据汇总 (非 base 口径; [7]/[8] 为含 base 口径) — 3 数据集 x 10 方法")
+    L.append("abs_delta 统计数据汇总 (非 base 口径; [7]/[8] 为含 base 口径) — 3 数据集 x 12 方法")
     L.append(f"数据根目录: {root}")
     L.append("方法代表设置: compass q10 / pxdedup q5 / jxl / imdedup / xdelta / "
              "jls near9 / mlic q6 / dlpr q5")
@@ -722,6 +780,10 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
              "结果目录 <数据集>/jxl-base/, 口径见 [注意事项] 7)")
     L.append("            + compass-jls (ImageDelta+J-LS, compass 的 --base-codec jpegls 变体, "
              "同为 q10; 结果目录 <数据集>/jls-base/, 口径见 [注意事项] 8)")
+    L.append("            + compass-sift / compass-xfeat (ImageDelta+SIFT / ImageDelta+XFeat, "
+             "换用 SIFT / XFeat 局部特征 + HNSW 索引, 同为 q10;")
+    L.append("              结果目录 <数据集>/sift/hnsw/ 与 <数据集>/xfeat/hnsw/, 报告工具名 "
+             "localfeat; 本批为 tiny 子集 ~1000 张, 行尾带 [tiny])")
     L.append("口径: psnr = iqa 非失真统计段 (仅被压缩/恢复图, 不计 base); "
              "含 base 对照见 [7] (base 图按无损计入);")
     L.append("      时延 = bench nonbase 段; 含 base 对照见 [8] (base 图时延计 0 ms);")
@@ -744,7 +806,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             cnt = c.psnr_count if c.psnr_count is not None else "-"
             tag = (f"  [{cnt}]" + (" [无损]" if c.lossless else "")
                    + (" [tiny]" if c.tiny else ""))
-            L.append(f"   {c.method:<12}{stat}{tag}")
+            L.append(f"   {c.method:<14}{stat}{tag}")
             for kind, s in c.notes:
                 if kind in ("quality", "data"):
                     L.append(f"      ! {s}")
@@ -753,43 +815,43 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     # ---- 2) reduction 率 ----
     L.append("[2] reduction 率 (%) — 主口径含指纹索引; 对照列不含任何索引")
     L.append("-" * W)
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             mark = "*" if (c.index_counted and math.isfinite(c.reduction)) else " "
             row += f"{_fnum(c.reduction, '.2f') + mark:>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("   (* = 该格主口径已计入指纹索引)")
     L.append("   参考 — 各方法不含索引 reduction (%):")
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.reduction_noindex, '.2f'):>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("   参考 — 报告自带 非Base压缩率 (%) (无该字段记 N/A):")
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.ratio_nonbase, '.2f'):>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("")
 
     # ---- 3) 压缩吞吐 ----
     L.append("[3] 压缩吞吐 (MB/s)")
     L.append("-" * W)
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.throughput, '.2f'):>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("")
 
     # ---- 4) 恢复时延箱线图数据 ----
@@ -804,7 +866,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             cnt = lat.get("count")
             cnt = int(cnt) if cnt is not None else "-"
             tag = f"  [{cnt}]" + (" [tiny]" if c.tiny else "")
-            L.append(f"   {c.method:<12}{stat}{tag}")
+            L.append(f"   {c.method:<14}{stat}{tag}")
             for kind, s in c.notes:
                 if kind == "latency":
                     L.append(f"      ! {s}")
@@ -814,33 +876,34 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L.append("[5] 平均每像素误差 (gray levels/pixel) = Σ|Δ|_all / 数据集总像素数")
     L.append("    分子 = abs_delta_results/hist.csv 全平面 (Y+Cb+Cr) 误差绝对值总和;")
     L.append("    分母 = 数据集全部图片的 YUV 像素总数 (未压缩 base 图误差计 0 参与摊薄);")
-    L.append("    dlpr/mlic 为 tiny 数据集口径 (分母用 tiny 像素数), 无损方法误差按 0 计。")
+    L.append("    dlpr/mlic/compass-sift/compass-xfeat 为 tiny 数据集口径 (分母用 tiny "
+             "像素数), 无损方法误差按 0 计。")
     L.append("-" * W)
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.mae_per_pixel, '.6f'):>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("   参考 — Y 平面口径 (Σ|Δ|_y / 数据集总像素数):")
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{_fnum(c.mae_y_per_pixel, '.6f'):>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("   参考 — 总误差绝对值和 Σ|Δ|_all (hist.csv 全平面, 单位: gray level x pixel):")
-    L.append(f"   {'method':<12}" + "".join(f"{d:>20}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>20}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
             c = next(x for x in cells if x.dataset == ds and x.method == key)
             row += f"{(f'{c.abs_sum_all:,.0f}' if math.isfinite(c.abs_sum_all) else 'N/A'):>20}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("   参考 — hist 覆盖率 (hist 覆盖像素数 / 数据集总像素数; 无损方法为 0):")
-    L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+    L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
     for key, _q in METHODS:
         row = ""
         for ds in DATASETS:
@@ -849,7 +912,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
                    if math.isfinite(c.hist_pixels_all) and c.total_pixels
                    else math.nan)
             row += f"{_fnum(cov, '.4f'):>16}"
-        L.append(f"   {key:<12}" + row)
+        L.append(f"   {key:<14}" + row)
     L.append("")
 
     # ---- 6) 量化扫描 ----
@@ -863,7 +926,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
 
         def sweep_table(title, getter):
             L.append(f"   {title}")
-            L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+            L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
             for k, quants in SWEEP_METHODS:
                 for q in quants:
                     row = ""
@@ -872,7 +935,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
                                  if x.method == k and x.quant == q and x.dataset == ds)
                         row += f"{getter(c):>16}"
                     tag = "  [tiny]" if k in TINY_METHODS else ""
-                    L.append(f"   {f'{k} {quant_dir(k, q)}':<12}{row}{tag}")
+                    L.append(f"   {f'{k} {quant_dir(k, q)}':<14}{row}{tag}")
             L.append("")
 
         sweep_table("6.1 reduction 率 (%)",
@@ -898,7 +961,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             cnt = c.psnr_base_count if c.psnr_base_count is not None else "-"
             tag = (f"  [{cnt}]" + (" [无损]" if c.lossless else "")
                    + (" [tiny]" if c.tiny else ""))
-            L.append(f"   {c.method:<12}{stat}{tag}")
+            L.append(f"   {c.method:<14}{stat}{tag}")
             if not c.psnr_base_stats and not c.lossless:
                 L.append("      ! psnr 报告无 '含 base 统计' 段 (未用 -b 统计 base 图), "
                          "该行记 N/A")
@@ -919,7 +982,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
             stat = " / ".join(_fnum(lat.get(k), ".3f") for k in BOX_KEYS)
             cnt = lat.get("count")
             cnt = int(cnt) if cnt is not None else "-"
-            L.append(f"   {c.method:<12}{stat}{f'  [{cnt}]'}"
+            L.append(f"   {c.method:<14}{stat}{f'  [{cnt}]'}"
                      + (" [tiny]" if c.tiny else ""))
             if not lat:
                 L.append("      ! bench summary 无 '含 base' 段, 该行记 N/A")
@@ -935,18 +998,19 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L.append("                 (xdelta/jls/jxl/dlpr)。计数优先取压缩报告的图片统计字段, 报告无该")
     L.append("                 字段 (pxdedup/mlic) 时退回 iqa 的非base 样本数, 缺失记 N/A。")
     L.append("                 注意: 这是非base 图数占总图数的比例, 不是 dedup 的 recall (命中率)。")
-    L.append("                 dlpr/mlic 为 tiny 子集 (~1000 张) 口径, 百分比只在子集内可比。")
+    L.append("                 dlpr/mlic/compass-sift/compass-xfeat 为 tiny 子集 (~1000 张) "
+             "口径, 百分比只在子集内可比。")
     L.append("-" * W)
 
     def tbl9(title: str, getter, spec: str = ".2f"):
         L.append(f"   9.{title}")
-        L.append(f"   {'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+        L.append(f"   {'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
         for key, _q in METHODS:
             row = ""
             for ds in DATASETS:
                 c = next(x for x in cells if x.dataset == ds and x.method == key)
                 row += f"{getter(c):>16}"
-            L.append(f"   {key:<12}{row}")
+            L.append(f"   {key:<14}{row}")
         L.append("")
 
     tbl9("1 最大误差值 max|Δ| (gray levels, 全平面 Y+Cb+Cr; 无损方法 = 0)",
@@ -993,7 +1057,8 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     L.append(f"     全量数据集分母: mix {DATASET_PIXELS['mix']:,} / "
              f"imagepulsev2 {DATASET_PIXELS['imagepulsev2']:,} / "
              f"seed-data-edit {DATASET_PIXELS['seed-data-edit']:,};")
-    L.append(f"     dlpr/mlic (tiny) 分母: mix {TINY_DATASET_PIXELS['mix']:,} / "
+    L.append(f"     dlpr/mlic/compass-sift/compass-xfeat (tiny) 分母: "
+             f"mix {TINY_DATASET_PIXELS['mix']:,} / "
              f"imagepulsev2 {TINY_DATASET_PIXELS['imagepulsev2']:,} / "
              f"seed-data-edit {TINY_DATASET_PIXELS['seed-data-edit']:,};")
     L.append("     无损方法 (xdelta/imdedup/jxl) 无 abs_delta_results, 误差按 0 计。")
@@ -1044,6 +1109,22 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
         L.append("     含 base 段的 'base 图按无损 100 dB 计入' 只覆盖放弃压缩后按原样保留的原图;")
         L.append("     恢复时延 = .cmp 冷恢复 + .jls 解码实测 (回退保留原图计 0 ms, "
                  "故两者接近时含 base 与不含 base 口径相同)。")
+    if any(c.method in ("compass-sift", "compass-xfeat") for c in cells):
+        L.append("  9. compass-sift / compass-xfeat (ImageDelta+SIFT / ImageDelta+XFeat) = "
+                 "compass 换用")
+        L.append("     SIFT / XFeat 局部特征做指纹 (HNSW 索引), 压缩/量化设置仍为 q10 + auto; "
+                 "结果目录为")
+        L.append("     <数据集>/sift/hnsw/ 与 <数据集>/xfeat/hnsw/ (比 compass 多一层索引类型目录), "
+                 "报告工具名")
+        L.append("     localfeat。本批在 tiny 子集 (~1015/1000/1000 张) 上运行, 故 reduction/"
+                 "吞吐/psnr/时延")
+        L.append("     与全量数据集方法不可直接比较 (与 dlpr/mlic 同类); 压缩报告没有索引大小"
+                 "字段 (HNSW")
+        L.append("     索引在内存里建, 不落盘), 故其 reduction 是不含指纹索引的口径; 其 base 图"
+                 "仍是放弃压缩")
+        L.append("     后按原样保留的原图, 故 psnr 的含 base 段按无损 100 dB 计入 —— 含 base 均值"
+                 "因此明显高于")
+        L.append("     非 base 均值 (如 mix: 85.56 / 69.40 dB), 读图时请连同 [tiny] 口径一起看。")
     L.append("")
 
     # ---- 数据源 ----
@@ -1056,7 +1137,7 @@ def write_summary_txt(out: Path, root: Path, cells: list[Cell],
     for ds in DATASETS:
         pad = " " * (3 + len(ds) + 1 + 12)
         for c in of(ds):
-            L.append(f"   {ds}/{c.method:<12} "
+            L.append(f"   {ds}/{c.method:<14} "
                      f"compress={rel(c.paths.get('compress')):<52} "
                      f"restore={rel(c.paths.get('restore'))}")
             L.append(f"{pad} iqa={rel(c.paths.get('iqa')):<57} "
@@ -1162,7 +1243,7 @@ def main() -> None:
     print(f"{'dataset':<16}{'method':<10}{'psnr_med':>10}{'red%':>9}"
           f"{'MB/s':>9}{'lat_med_ms':>12}{'mae/px':>10}")
     for c in cells:
-        print(f"{c.dataset:<16}{c.method:<12}"
+        print(f"{c.dataset:<16}{c.method:<14}"
               f"{_fnum(c.psnr_stats.get('median'), '.2f'):>10}"
               f"{_fnum(c.reduction, '.2f'):>9}"
               f"{_fnum(c.throughput, '.2f'):>9}"
@@ -1181,11 +1262,11 @@ def main() -> None:
             ("带 base psnr 1% 分位 (dB)",
              lambda c: _fnum(c.psnr_base_stats.get("p1"), ".2f"))):
         print(f"--- {title} ---")
-        print(f"{'method':<12}" + "".join(f"{d:>16}" for d in DATASETS))
+        print(f"{'method':<14}" + "".join(f"{d:>16}" for d in DATASETS))
         for k, quants in SWEEP_METHODS:
             for q in quants:
                 row = "".join(f"{getter(sweep_cell(k, q, ds)):>16}" for ds in DATASETS)
-                print(f"{f'{k} {quant_dir(k, q)}':<12}{row}"
+                print(f"{f'{k} {quant_dir(k, q)}':<14}{row}"
                       + ("  [tiny]" if k in TINY_METHODS else ""))
         print()
 

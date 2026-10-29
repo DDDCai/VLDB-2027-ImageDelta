@@ -40,8 +40,9 @@ plot_syn_oi_pixel.py — syn_oi (pixel) 压缩实验热力图绘制 (compass / p
     热力图画布由 CELL_SIZE 与 PAD_*_IN 推算 (需要整张图等比放大时改 CELL_SIZE)。
 
 指标口径:
-    compass recall    = 报告"非Base图片数" / 数据集图片数 (真值, 扫 <input>/<数据集>;
-                        --recall-denom 可显式指定, 如 --recall-denom 20712 或 0_1-32=20712)
+    compass recall    = 报告"非Base图片数" / 目标图像数 (目标图像数 = 报告"总图片数" / 2,
+                        原图池与移入的 target 各占一半, 故不再扫数据集目录;
+                        --recall-denom 可显式覆写, 如 --recall-denom 20700 或 0_1-32=20700)
     reduction         = 100 - 压缩率 (默认"整体压缩率": compass 为 输出/原始(含base图);
                         pxdedup 为 (输出+索引)/输入, 指纹索引是恢复端必备数据故计入;
                         --nonbase 改用两者的"非Base压缩率";
@@ -57,7 +58,7 @@ plot_syn_oi_pixel.py — syn_oi (pixel) 压缩实验热力图绘制 (compass / p
     python3 plot_syn_oi_pixel.py --range-scope off  # 各图 colorbar 范围自适应
     python3 plot_syn_oi_pixel.py --font-size 14     # 全体字体按 14pt 基准等比放大
     python3 plot_syn_oi_pixel.py --format pdf       # 只出 pdf
-    python3 plot_syn_oi_pixel.py --results <报告根目录> --input <数据集根目录> --out <图目录>
+    python3 plot_syn_oi_pixel.py --results <报告根目录> --out <图目录>
     python3 plot_syn_oi_pixel.py --dpi 300 [--show] [--list-style]
 """
 
@@ -181,7 +182,7 @@ VALUE_NA_FONTSIZE = 0.91 * FONT_SIZE
 # ============================================================================
 
 COMPRESS_ROOT = "compress_results"       # 报告根目录 (位于 --results 下)
-INPUT_DIR_DEFAULT = "~/data/syn_oi/pixel"  # 数据集根目录 (召回率真值统计用)
+TARGET_DENOM_DIV = 2                     # 目标图像数 = 报告"总图片数" / 该值 (召回率分母)
 
 # (方法目录名, 显示名); 顺序即读取顺序
 METHODS = [
@@ -203,7 +204,6 @@ CROPS = [                            # 横轴: 裁剪比例 (刻度显示名, �
     ("1/4",  "1-4"),
 ]
 DATASET_FMT = "{q}_{crop}"           # 数据集基础名 = <q>_<crop> (趟后缀另加)
-IMAGE_EXTS = (".jpg", ".jpeg", ".png")   # 召回率真值统计的图片后缀
 
 # 指标清单 (顺序即出图顺序): method = 报告来源方法, key = 口径, fname = 文件名主干,
 # group = colorbar 范围分组键 (同组 = 共用一套 vmin/vmax 与同一张 colorbar 图, 见 GROUP_META)
@@ -211,13 +211,14 @@ METRICS = [
     dict(id="compass_recall", method="compass", key="recall", group="detect",
          fname="compass_recall", label="召回率", cbar="Recall (%)",
          title="Recall (%) — Compass ({mode})",
-         desc="召回率 (%) = 非Base图片数 / 数据集图片数"),
+         desc="召回率 (%) = 非Base图片数 / 目标图像数 (总图片数/2)"),
     dict(id="compass_reduction", method="compass", key="reduction", group="reduction",
          fname="compass_reduction", label="reduction率", cbar="Reduction (%)",
          title="Reduction (%) — Compass ({mode}, {ratio})",
          desc="reduction率 (%) = 1 - 压缩率"),
     dict(id="pxdedup_dedup_rate", method="pxdedup", key="dedup_rate", group="detect",
          fname="pxdedup_block_dedup_rate", label="相似块检测率", cbar="Detection Rate (%)",
+         panel_label="Recall (%)",      # panels 拼图标题里的显示名 (单图/colorbar 仍用 cbar)
          title="Block Dedup Rate (%) — PXDedup ({mode})",
          desc="相似块检测率 (%) = 冗余块数 / 总块数 (报告 '冗余率')"),
     dict(id="pxdedup_reduction", method="pxdedup", key="reduction", group="reduction",
@@ -241,6 +242,7 @@ RE_RATIO_NB = re.compile(r"^非Base压缩率:\s*([\d.]+)%", re.M)
 RE_RATIO_ALL = re.compile(r"^整体压缩率:\s*([\d.]+)%", re.M)
 RE_RATIO_ALL_NOIDX = re.compile(r"^整体压缩率\(无索引\):\s*([\d.]+)%", re.M)
 RE_DUP_RATE = re.compile(r"^冗余率:\s*([\d.]+)%", re.M)     # pxdedup 相似块检测率 (冗余块/总块)
+RE_TOTAL_IMGS = re.compile(r"总图片数:\s*(\d+)")            # 报告"总图片数" (compass 统计框图带 '│ ', 故不锚行首)
 
 
 # ============================================================================
@@ -250,8 +252,8 @@ RE_DUP_RATE = re.compile(r"^冗余率:\s*([\d.]+)%", re.M)     # pxdedup 相似�
 def parse_report(path: Path) -> dict:
     """解析单份压缩实验报告 -> 各原始字段 (缺项为 None)。
 
-    compass 与 pxdedup 报告字段名兼容: 前者有 "非Base图片数",
-    后者有 "冗余率" 与 "整体压缩率(无索引)"。
+    两方法的 "总图片数" 均取自报告的图片统计段; compass 与 pxdedup 字段名兼容:
+    前者有 "非Base图片数", 后者有 "冗余率" 与 "整体压缩率(无索引)"。
     """
     text = path.read_text(encoding="utf-8", errors="replace")
 
@@ -260,6 +262,7 @@ def parse_report(path: Path) -> dict:
         return float(m.group(1)) if m else None
 
     return dict(
+        total_imgs=(int(m.group(1)) if (m := RE_TOTAL_IMGS.search(text)) else None),
         nonbase_imgs=(int(m.group(1)) if (m := RE_NONBASE_IMGS.search(text)) else None),
         ratio_nonbase=num(RE_RATIO_NB),
         ratio_overall=num(RE_RATIO_ALL),
@@ -282,7 +285,8 @@ def find_report(folder: Path, method: str):
     pref = [p for p in cand if f"+{method}" in p.stem]
     for p in sorted(pref or cand, key=lambda p: p.name, reverse=True):
         rep = parse_report(p)
-        if any(v is not None for v in rep.values()):
+        # "总图片数" 任何一版都有, 不算有效指标字段 (否则旧版报告只凭它会顶掉有统计的旧报告)
+        if any(v is not None for k, v in rep.items() if k != "total_imgs"):
             return p, rep
     return None
 
@@ -311,7 +315,7 @@ def compute_value(key: str, method: str, rep: dict, denom: float, cfg: dict):
         if rep["nonbase_imgs"] is None:
             return np.nan, "报告缺 '非Base图片数' 字段"
         if not np.isfinite(denom):
-            return np.nan, "数据集图片数未知 (可用 --recall-denom 指定)"
+            return np.nan, "报告缺 '总图片数' 字段 (目标图像数 = 总图片数/2, 可用 --recall-denom 指定)"
         return 100.0 * rep["nonbase_imgs"] / denom, None
     if key == "reduction":
         if cfg["nonbase"]:
@@ -330,28 +334,20 @@ def compute_value(key: str, method: str, rep: dict, denom: float, cfg: dict):
     raise KeyError(f"未知指标: {key}")
 
 
-def count_dataset_images(folder: Path, exts=IMAGE_EXTS) -> int:
-    """统计数据集文件夹下的图片数 (平铺文件; 目录不存在返回 0)。"""
-    if not folder.is_dir():
-        return 0
-    return sum(1 for p in folder.iterdir()
-               if p.is_file() and p.suffix.lower() in exts)
+def resolve_denom(ds: str, base: str, overrides: dict, total_imgs) -> float:
+    """解析召回率分母 (目标图像数)。
 
-
-def resolve_denom(ds: str, base: str, overrides: dict, input_dir: Path) -> float:
-    """解析召回率分母 (该数据集的图片真值总数)。
-
-    优先级: --recall-denom 指定的 <数据集全名> -> <数据集基础名> -> 扫描数据集目录。
+    优先级: --recall-denom 指定的 <数据集全名> -> <数据集基础名> ->
+    报告"总图片数" / TARGET_DENOM_DIV (原图池与移入的 target 各占一半, 不再扫数据集目录)。
     """
     for k in (ds, base):
         if k in overrides:
             return float(overrides[k])
-    n = count_dataset_images(input_dir / ds)
-    return float(n) if n else np.nan
+    return float(total_imgs) / TARGET_DENOM_DIV if total_imgs else np.nan
 
 
 def load_mode(results_dir: Path, pass_dir: str, suffix: str, label: str,
-              input_dir: Path, denom_ovr: dict, cfg: dict):
+              denom_ovr: dict, cfg: dict):
     """读入一个趟 (fixed/rot) 的全部报告, 返回 ({指标 id: 4x4 矩阵}, {数据集: 图片数})。"""
     shape = (len(ROW_Q), len(CROPS))
     mats = {m["id"]: np.full(shape, np.nan) for m in METRICS}
@@ -370,10 +366,10 @@ def load_mode(results_dir: Path, pass_dir: str, suffix: str, label: str,
                     continue
                 rep_p, rep = found
 
-                # 召回率分母: 数据集图片真值 (compass 的 recall 用; 每个数据集只统计一次)
+                # 召回率分母: 目标图像数 = 报告"总图片数" / TARGET_DENOM_DIV (compass 的 recall 用)
                 denom = np.nan
                 if method == "compass":
-                    denom = resolve_denom(ds, base, denom_ovr, input_dir)
+                    denom = resolve_denom(ds, base, denom_ovr, rep["total_imgs"])
                     denoms[ds] = denom
 
                 for m in METRICS:
@@ -725,8 +721,8 @@ def list_style():
                  "VALUE_SHOW", "VALUE_COMPACT", "VALUE_FMT", "VALUE_FONTSIZE",
                  "VALUE_DARK_LUM", "VALUE_STROKE_LW", "VALUE_NA", "VALUE_NA_COLOR",
                  "VALUE_NA_FONTSIZE",
-                 "COMPRESS_ROOT", "INPUT_DIR_DEFAULT", "METHODS", "MODES", "ROW_Q",
-                 "CROPS", "DATASET_FMT", "IMAGE_EXTS", "METRICS", "GROUP_META"):
+                 "COMPRESS_ROOT", "TARGET_DENOM_DIV", "METHODS", "MODES", "ROW_Q",
+                 "CROPS", "DATASET_FMT", "METRICS", "GROUP_META"):
         print(f"{name}: {globals().get(name)}")
 
 
@@ -740,8 +736,6 @@ def main():
     ap.add_argument("--results", default=str(here),
                     help=f"实验结果根目录, 内含 {COMPRESS_ROOT}/<方法>/<趟>/<数据集>/ "
                          f"(默认: 脚本同级目录 {here})")
-    ap.add_argument("--input", default=INPUT_DIR_DEFAULT,
-                    help=f"数据集根目录 (召回率真值统计用; 默认: {INPUT_DIR_DEFAULT})")
     ap.add_argument("--out", default=str(here / OUT_DIRNAME),
                     help=f"图片输出目录 (默认: 脚本同级 {OUT_DIRNAME}/)")
     ap.add_argument("--format", default="",
@@ -756,8 +750,9 @@ def main():
                     help="colorbar 范围分组: group = 同指标族跨方法/部分统一 (默认); "
                          "panel = 每个 (方法, 指标) 面板跨部分统一; off = 每图自适应")
     ap.add_argument("--recall-denom", default="",
-                    help="召回率分母(数据集图片真值)覆写: 单个整数 = 全部数据集, "
-                         "或 <数据集>=<数量> 列表 (如 0_1-32=20712,0_1-32_fixed=20712)")
+                    help="召回率分母(目标图像数)覆写: 单个整数 = 全部数据集, "
+                         "或 <数据集>=<数量> 列表 (如 0_1-32=20700,0_1-32_fixed=20700); "
+                         f"默认 = 报告'总图片数' / {TARGET_DENOM_DIV}")
     ap.add_argument("--dpi", type=int, default=None, help=f"png 分辨率 (默认 {FIG_DPI})")
     ap.add_argument("--font-size", type=float, default=None,
                     help=f"全局字体大小 (pt; 图内全部文字等比缩放到该基准, 默认 {FONT_SIZE}; "
@@ -783,7 +778,6 @@ def main():
     apply_rc()
 
     results_dir = Path(args.results).expanduser()
-    input_dir = Path(args.input).expanduser()
     out_dir = Path(args.out).expanduser()
     cfg = dict(nonbase=args.nonbase, no_index=args.pxd_no_index)
 
@@ -801,7 +795,6 @@ def main():
     denom_ovr = parse_denom_arg(args.recall_denom, all_datasets)
 
     print(f"[结果根目录] {results_dir}")
-    print(f"[数据集根目录] {input_dir}")
     print(f"[输出目录]   {out_dir}")
     print(f"[部分] " + " | ".join(f"{l}[{k}]" for k, _p, _s, l in modes))
     scope_desc = {"group": "同指标族跨方法/部分统一",
@@ -812,6 +805,7 @@ def main():
              else ("整体压缩率(pxdedup 含指纹索引, --pxd-no-index 可去索引)" if not cfg["no_index"]
                    else "整体压缩率(pxdedup 无索引)"))
           + "; 相似块检测率 = 冗余块数/总块数"
+          + f"; 召回率分母 = 报告总图片数/{TARGET_DENOM_DIV}"
           + f"; colorbar 范围 = {scope_desc}")
     print(f"[字号] 基准 {FONT_SIZE} pt x 缩放 {FONT_SCALE:.3g} = 有效 "
           f"{fs(FONT_SIZE):.2f} pt (CLI --font-size 可调)")
@@ -821,13 +815,13 @@ def main():
     data = {}                 # {趟键: (矩阵集合, 分母表, 显示名)}
     for mode_key, pass_dir, suffix, label in modes:
         mats, denoms = load_mode(results_dir, pass_dir, suffix, label,
-                                 input_dir, denom_ovr, cfg)
+                                 denom_ovr, cfg)
         data[mode_key] = (mats, denoms, label)
         for m in METRICS:
             n_ok = int(np.sum(np.isfinite(mats[m["id"]])))
             print(f"[{label}] {m['label']:<12} 有效格子: {n_ok} / {len(ROW_Q) * len(CROPS)}")
         vals = sorted(set(v for v in denoms.values() if np.isfinite(v)))
-        print(f"[{label}] 数据集图片数: {vals or '未知'}")
+        print(f"[{label}] 目标图像数: {vals or '未知'}")
     print()
 
     # ---- colorbar 范围: 按 RANGE_SCOPE 分组, 组内共用一套范围 ----
@@ -883,7 +877,8 @@ def main():
                       file=sys.stderr)
                 continue
             vmin, vmax = ranges[(metric_id, mode_key)]
-            jobs.append((PANELS_TITLE_FMT.format(method=mlab, metric=m["cbar"]),
+            jobs.append((PANELS_TITLE_FMT.format(method=mlab,
+                                                 metric=m.get("panel_label", m["cbar"])),
                          data[mode_key][0][metric_id], vmin, vmax))
         if jobs:
             plot_panels(jobs, out_dir / PANELS_NAME, args.show)
