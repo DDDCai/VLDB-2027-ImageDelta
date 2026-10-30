@@ -40,6 +40,16 @@ import struct
 import sys
 import time
 
+# 线程上限 (LF_THREADS, 由 xfeat.sh 导出): compute-bound 的 XFeat 前向默认会
+# 按 CPU 核数开满线程 (64 核机器上 torch 默认 32、cv2 默认 64), 让 compress
+# 阶段独占机器且吞吐并不随之提升。必须在 import torch 之前写进环境变量 ——
+# torch 的线程池在首次 import 时初始化, 之后再改只动计数不动已建好的池。
+_THREADS = os.environ.get("LF_THREADS", "").strip()
+if _THREADS.isdigit() and int(_THREADS) > 0:
+    for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                 "NUMEXPR_NUM_THREADS"):
+        os.environ[_var] = _THREADS
+
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -95,11 +105,35 @@ def write_status(ok):
     write("<B", 0 if ok else 1)
 
 
+def limit_threads():
+    """把 torch / cv2 的线程池压到 LF_THREADS (未设或 0 = 保持默认)。"""
+    n = int(_THREADS) if _THREADS.isdigit() and int(_THREADS) > 0 else 0
+    if n <= 0:
+        return
+    try:
+        import torch
+        torch.set_num_threads(n)
+    except Exception:                   # noqa: BLE001 - 提取器未用到 torch 时忽略
+        pass
+    try:
+        import cv2
+        cv2.setNumThreads(n)
+    except Exception:                   # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------- worker
 
 class Worker:
     def __init__(self, args):
         self.args = args
+        limit_threads()
+        if _THREADS.isdigit() and int(_THREADS) > 0:
+            import torch
+            import cv2
+            print(f"[worker] 线程上限: {_THREADS} "
+                  f"(torch={torch.get_num_threads()}, cv2={cv2.getNumThreads()})",
+                  file=sys.stderr, flush=True)
         # "auto" / 空 = 交给提取器自己判断 (有 GPU 用 GPU); cpu 强制 CPU
         dev = None if args.device in (None, "", "auto") else args.device
         self.ex = EXTRACTORS[args.extractor](device=dev)

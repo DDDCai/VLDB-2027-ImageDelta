@@ -29,6 +29,16 @@
 #   <数据集>/localfeat/<提取器>/<索引>/...
 #   其余参数见配置区 LF_* 变量。
 #
+# 线程数 (CPU 机器必读):
+#   worker 的 XFeat 前向是 compute-bound, torch 默认按核数开线程池 (64 核机器上
+#   torch=32、cv2=64), 实测并发 18x 而墙钟早已饱和 —— 结果是 compress 阶段把
+#   整台机器占满。脚本默认把线程池压到 LF_THREADS=12: 实测 compress 平均 CPU
+#   8/10/12/16 线程分别为 431%/521%/584%/755% (不限 1483%), 而墙钟从 8 线程起
+#   就不再下降, 12 与 compass 的 compress (528%) 同一量级并留出余量。
+#   该限制只改墙钟与 CPU 占用, 实测同批 30 张的 base/非base 判定与产物一致:
+#     LF_THREADS=8  exp_scripts/abs_delta/xfeat.sh ...   # 更省 CPU (与 compass 齐平)
+#     LF_THREADS=0  exp_scripts/abs_delta/xfeat.sh ...   # 回到不限线程的旧口径
+#
 # 数据集 (默认三个 tiny_dataset; 全量用 -d mix,seed-data-edit,imagepulsev2):
 #   tiny-mix              ${HOME}/data/tiny_datasets/mix            (1000 张)
 #   tiny-seed-data-edit   ${HOME}/data/tiny_datasets/seed-data-edit (1015 张)
@@ -107,6 +117,15 @@ declare -A LF_TOL_BY_EXTRACTOR=(     # 平移一致性容差 (px)
 )
 LF_DEVICE="auto"                     # 特征提取设备: auto|cpu|cuda|cuda:0 (SIFT 忽略)
                                      # auto = 有 GPU 用 GPU; cpu 用于无卡机器/复现 CPU 成本
+# worker 线程上限 (torch / cv2)。CPU 满载的主因是 XFeat 前向: torch 默认按核数
+# 开线程池 (64 核机器上 torch=32、cv2=64), 实测并发 18x 而墙钟收益早已饱和,
+# 结果 compress 阶段独占机器、影响同机其它实验。
+# 走环境变量传给 worker (C 侧 fork/exec 继承 environ), 0 或空 = 不限制 (旧口径)。
+# 取值依据 (30 张实测, compress 阶段平均 CPU): 8 线程 431% / 10 线程 521% /
+# 12 线程 584% / 16 线程 755% / 不限 1483%; 墙钟在 8 线程之后就不再下降,
+# 即线程数只买 CPU 占用不买速度。12 线程 = 比 compass 的 compress (528%)
+# 略高、留出余量的一档。可用同名环境变量覆盖: LF_THREADS=8 xfeat.sh ...
+LF_THREADS="${LF_THREADS:-12}"
 
 IQA_METHOD=""                         # -q iqa 方法原始输入 (可选, 逗号分隔)
 IQA_METHODS=()                        # 解析后的 iqa 方法数组 psnr|ssim
@@ -169,6 +188,8 @@ usage() {
     echo "环境变量:"
     echo "  EXP_DIR       结果根目录 (默认: 当前工作目录)"
     echo "  LF_PYTHON     worker 解释器 (默认: <项目根>/localfeat/.venv/bin/python)"
+    echo "  LF_THREADS    worker 的 torch/cv2 线程上限 (默认 ${LF_THREADS}; 0 = 不限);"
+    echo "                只改墙钟与 CPU 占用, 实测匹配结果不变"
     exit 0
 }
 
@@ -334,12 +355,23 @@ for ex in "${LF_EXTRACTORS[@]}"; do
     echo "容差:     ${ex} -> tol=$(lf_tol_of "${ex}") px"
 done
 echo "提取设备: ${LF_DEVICE}"
+echo "线程上限: $( [ "${LF_THREADS}" != "0" ] && echo "${LF_THREADS} (worker 的 torch/cv2 线程池)" || echo '不限' )"
 echo "量化系数: ${QUANT_DIVS[*]}"
 echo "压缩策略: ${COMPRESS_MODE}"
 echo "IQA 方法: $( [ ${#IQA_METHODS[@]} -gt 0 ] && echo "${IQA_METHODS[*]} (bench 内联像素级直评)" || echo 'none' )"
 echo "数据集:   ${SELECTED_DATASETS[*]}"
 echo "结果根:   ${EXP_DIR}"
 echo "组合数:   $(( ${#LF_EXTRACTORS[@]} * ${#LF_INDEXES[@]} )) (提取器 x 索引)"
+
+# 线程上限透传给 worker: C 侧用 fork + execl 启动, 子进程继承 environ。
+# 同时覆盖 BLAS 侧变量, 让 numpy 不做隐式多线程 —— 成本口径才只由 LF_THREADS 决定。
+if [ -n "${LF_THREADS}" ] && [ "${LF_THREADS}" != "0" ]; then
+    export LF_THREADS
+    export OMP_NUM_THREADS="${LF_THREADS}"
+    export MKL_NUM_THREADS="${LF_THREADS}"
+    export OPENBLAS_NUM_THREADS="${LF_THREADS}"
+    export NUMEXPR_NUM_THREADS="${LF_THREADS}"
+fi
 
 preflight_localfeat
 
