@@ -188,11 +188,14 @@ Y_LIMITS: dict[str, tuple[float | None, float | None] | None] = {
 }
 
 # ---------------- panels 画布 (1 行 x 3 列, 三列并排共享 x 轴) ----------------
-PANEL_HEIGHT = 2.0                    # 子图高度 (inch); 整图高 = 该值 (+ 顶部图例)
-PANEL_MARGINS = dict(left=0.066, right=0.988, top=0.855, bottom=0.19, wspace=0.32)
+PANEL_HEIGHT = 1.6                    # 子图高度 (inch); 整图高 = 该值 (+ 顶部图例)
+PANEL_MARGINS = dict(left=0.066, right=0.988, top=0.819, bottom=0.238, wspace=0.32)
 # 半栏三列: 每列绘图区只有 ~0.9 in 宽, left 要放下最左那列的 y 刻度名 ("25"/"50"),
 # wspace 只要放得下相邻列的 y 刻度名 (3 位数 "100" 只在最右列, 靠 right 一侧无需留);
 # bottom 放 x 刻度名 + 整图共用的 x 轴标签, top 放子图标题 (图例在画布外, 见 LEGEND)。
+# top/bottom 是画布高度比例, 改 PANEL_HEIGHT 后要同步换算: 这里按"绝对留白不变"
+# 折算 (原 2.0 in: 顶 0.29 / 底 0.38 in -> 新 1.6 in: 0.29/1.6=0.181, 0.38/1.6=0.238),
+# 否则图一矮, x 刻度名 / 子图标题就会被边框挤住。
 PANEL_NAME = "line_metrics_panel"     # panels 图文件名主干 (后缀由 FIG_EXTS 决定)
 TITLE_SHOW = True                     # 子图标题 = 指标名 + 单位 (三列下没有旋转 y 轴标签的位置)
 TITLE_FONTSIZE = 0.90 * FONT_SIZE
@@ -200,13 +203,16 @@ TITLE_PAD = 3.0
 YLABEL_SHOW = False                   # 是否另画旋转 y 轴标签 (开了要把 PANEL_MARGINS.left 调到 ~0.11)
 Y_MAXTICKS = 5                        # 每列 y 轴最多几个刻度 (列窄, 刻度名容易互相顶)
 Y_TICK_EDGE_TRIM = 0.02               # 距上下边框小于该比例 (占 y 跨度) 的 y 刻度丢掉; 0 = 不丢
-XLABEL_Y = 0.035                      # 整图 x 轴标签位置 (figure 坐标, 由 fig.supxlabel 画)
+XLABEL_Y = 0.044                      # 整图 x 轴标签位置 (figure 坐标, 由 fig.supxlabel 画)
+                                      # 0.044 x 1.6 in = 0.07 in, 与原 2.0 in 图同高
 
 # ---------------- 图例 (整图共用一份, 默认画在整图最上方) ----------------
 # 三个数据集共用一份图例: 画在整图顶部 (figure 坐标, y > 1 = 画布外, 保存时由
 # bbox_inches="tight" 收进画布), 不占任何子图的绘图区; 半栏宽度下 3 项横排刚好
 # 放得下; 不想画在图上就设 show=False, 排版时改用单独的图例图 (见 LEGEND_FIG)。
-LEGEND = dict(show=True, loc="lower center", bbox=(0.5, 0.9), ncol=3,
+# bbox 的 y 是图例框下沿 (figure 坐标): 0.88 时图例底边距子图标题上沿约 0.026 in
+# (实测; 再往下调到 0.87 只剩 ~0.01 in, 低于 0.86 就会压住标题)。
+LEGEND = dict(show=True, loc="lower center", bbox=(0.5, 0.88), ncol=3,
               fontsize=0.85 * FONT_SIZE, frameon=False,
               columnspacing=1.0, handlelength=1.6, handletextpad=0.4,
               labelspacing=0.4, title=None)
