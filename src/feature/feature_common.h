@@ -64,6 +64,17 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
                                     int16_t fx_out[][NUM_FEATURES],
                                     int16_t fy_out[][NUM_FEATURES]);
 
+/* Compass tie-breaking 窗口级统计 (tie_break 实验用; 与特征提取同一套
+ * bits / 4 角 popcount / 起点方向判定, 不改变主流程行为)。 */
+typedef struct {
+    uint64_t total_windows;      /* scan_w * scan_h (小图无窗口时为 0) */
+    uint64_t kept_windows;       /* 起点、方向均可唯一确定, 正常拼装 hash */
+    uint64_t start_tie_windows;  /* 4 角 popcount 最大值不唯一 → 丢弃 */
+    uint64_t dir_tie_windows;    /* 起点相邻两角 popcount 相等 → 丢弃 */
+} feature_tie_stats_t;
+
+int compute_window_tie_stats(const image_t *img, feature_tie_stats_t *out);
+
 /* ============================================================
  *  IMDEDUP 特征提取
  * ============================================================ */

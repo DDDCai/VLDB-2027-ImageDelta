@@ -149,14 +149,24 @@ static void build_scan_tables(void)
     }
 }
 
+/* 起点/方向判定结果 (供主流程与 tie_break 统计共用) */
+enum {
+    COMPASS_PICK_OK         = 0,  /* 起点、方向均可唯一确定 */
+    COMPASS_PICK_TIE_START  = 1,  /* 4 角 popcount 最大值不唯一 */
+    COMPASS_PICK_TIE_DIR    = 2,  /* 起点相邻两角 popcount 相等 */
+};
+
 /**
- * pick_start_dir_from_ones - 由 4 角 popcount 判定起点+方向
+ * classify_start_dir_from_ones - 由 4 角 popcount 判定起点+方向, 返回判定结果
  * 全部 branchless (比较网络 + cmov + setcc):
  *   选起点 = 4 角中最多者;  选方向 = 起点相邻两角中更多者。
- * 起点 4 角或方向两角并列均返回 0 (放弃该窗口, hash=0)。
+ *   起点 4 角并列 → COMPASS_PICK_TIE_START;
+ *   方向两角并列 → COMPASS_PICK_TIE_DIR;
+ *   均唯一 → COMPASS_PICK_OK。
  * @ones: 4 角 popcount (TL/TR/BL/BR), 由调用方算好 (单次检查共用, 零额外计算)。
  */
-static inline int pick_start_dir_from_ones(const int ones[4], int *out_ci, int *out_di)
+static inline int classify_start_dir_from_ones(const int ones[4],
+                                               int *out_ci, int *out_di)
 {
     /* 选起点: 找最多 (branchless: 比较网络, 编译为 cmov) */
     int m01 = ones[0] > ones[1] ? ones[0] : ones[1];
@@ -168,19 +178,30 @@ static inline int pick_start_dir_from_ones(const int ones[4], int *out_ci, int *
     int eq2 = (ones[2] == max);
     int eq3 = (ones[3] == max);
     if (eq0 + eq1 + eq2 + eq3 != 1)
-        return 0;  /* 起点并列: 放弃 */
+        return COMPASS_PICK_TIE_START;
 
     int best = eq0 ? 0 : (eq1 ? 1 : (eq2 ? 2 : 3));
     *out_ci = best;
 
     /* 选方向: 起点相邻两角 popcount 比较, 选"更多者"作为第一行走向。
-     * branchless: di 由 oh>ov 决定, 返回 (oh!=ov) 表示是否并列。 */
+     * branchless: di 由 oh>ov 决定。 */
     int h_adj = s_dir_adj[best][0];
     int v_adj = s_dir_adj[best][1];
     int oh = ones[h_adj];
     int ov = ones[v_adj];
     *out_di = (oh > ov) ? 0 : 1;  /* 0=水平, 1=垂直 */
-    return (oh != ov);            /* 0=方向并列: 放弃 */
+    if (oh == ov)
+        return COMPASS_PICK_TIE_DIR;
+    return COMPASS_PICK_OK;
+}
+
+/**
+ * pick_start_dir_from_ones - 由 4 角 popcount 判定起点+方向
+ * 起点 4 角或方向两角并列均返回 0 (放弃该窗口, hash=0)。
+ */
+static inline int pick_start_dir_from_ones(const int ones[4], int *out_ci, int *out_di)
+{
+    return classify_start_dir_from_ones(ones, out_ci, out_di) == COMPASS_PICK_OK;
 }
 
 /* 原"合并选起点+方向" (compass_pick_start_dir_bits) 已拆为流水线 S3
@@ -858,6 +879,56 @@ static void fp_s5_assemble(fp_work_t *w)
         }
         w->candidates[i] = g_assemble(w->bits[i], w->start[i], w->dir[i]);
     }
+}
+
+/**
+ * compute_window_tie_stats - 统计单张图的 Compass 窗口 tie-breaking 情况
+ *
+ * 复用特征提取的 S1 矩阵 / S2 bits / S3 4 角 popcount 与同一个
+ * classify_start_dir_from_ones 判定, 只额外计数不改主流程行为:
+ *   total_windows  = scan_w * scan_h (图像 < 64×64 时无窗口, 全 0)
+ *   kept_windows   = 起点与方向均可唯一确定
+ *   start_tie_windows = 4 角 popcount 最大值并列 (放弃)
+ *   dir_tie_windows   = 起点相邻两角 popcount 并列 (放弃)
+ * 调用前请先调用 feature_window_init() (幂等); 函数本身不修改全局状态,
+ * 可被多个线程并发调用。
+ */
+int compute_window_tie_stats(const image_t *img, feature_tie_stats_t *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!img || !img->data || img->width <= 0 || img->height <= 0)
+        return -1;
+
+    fp_work_t w;
+    memset(&w, 0, sizeof(w));
+    w.y_data = img->data;
+    w.img_w  = img->width;
+    w.img_h  = img->height;
+
+    fp_s1_matrix(&w);
+    if (w.scan_w > 0 && w.scan_h > 0) {
+        fp_s2_bits(&w);
+        fp_s3_popcount(&w);
+        size_t n = (size_t)w.scan_w * w.scan_h;
+        out->total_windows = (uint64_t)n;
+        for (size_t i = 0; i < n; i++) {
+            int ci, di;
+            int rc = classify_start_dir_from_ones(w.ones + 4 * i, &ci, &di);
+            if (rc == COMPASS_PICK_OK)
+                out->kept_windows++;
+            else if (rc == COMPASS_PICK_TIE_START)
+                out->start_tie_windows++;
+            else
+                out->dir_tie_windows++;
+        }
+    }
+    free(w.N);
+    free(w.Np);
+    free(w.M);
+    free(w.bits);
+    free(w.ones);
+    return 0;
 }
 
 /* 中间数据释放 + candidates 所有权转移:

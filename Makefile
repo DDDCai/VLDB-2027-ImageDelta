@@ -123,7 +123,7 @@ $(OBJS): $(BUILD_FLAGS_STAMP)
 
 # 注: IQA 工具由 exp_scripts/iqa.sh 负责编译, 不在此 Makefile 构建
 
-.PHONY: all clean iqa bench_restore bench_abs_delta bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_abs_delta_jpeg bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
+.PHONY: all clean iqa bench_restore bench_abs_delta bench_tie_break bench_restore_jxl bench_abs_delta_pxdedup bench_abs_delta_jpegls bench_abs_delta_jpeg bench_restore_pxdedup bench_restore_recompress bench_restore_xdelta bench_restore_jpeg pxdedup-objs recompress-objs xdelta-objs dirs
 all: dirs $(TARGET)
 
 # 显式拦截: 避免命中 make 内置的 "%: %.sh" 隐式规则
@@ -162,6 +162,18 @@ bench_abs_delta: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_AD_OBJ) \
 	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
 
 $(OBJ_DIR)/bench_abs_delta.o: $(BENCH_AD_SRC) $(BUILD_FLAGS_STAMP)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Compass tie-breaking 窗口统计 bench (tie_break 实验):
+# 复用主程序全部对象 (仅替换 main), 逐图解码 Y 后调用同一套 bits / 4 角
+# popcount / 起点方向判定统计被 tie-breaking 丢弃的窗口数; 不改变主流程。
+BENCH_TIE_SRC = bench/bench_tie_break.c
+BENCH_TIE_OBJ = $(OBJ_DIR)/bench_tie_break.o
+
+bench_tie_break: $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(BENCH_TIE_OBJ) | dirs
+	$(CC) $(CFLAGS) -o $(BIN_DIR)/$@ $^ $(LDFLAGS)
+
+$(OBJ_DIR)/bench_tie_break.o: $(BENCH_TIE_SRC) $(BUILD_FLAGS_STAMP)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # jxl 相关实验 (realworld/jxl.sh / abs_delta/jxl_base.sh) 专用恢复 bench:
