@@ -44,6 +44,7 @@
 #   mix             ${HOME}/data/syn_oi/mix
 #   seed-data-edit  ${HOME}/data/seed-data-edit
 #   imagepulsev2    ${HOME}/data/imagepulsev2
+#   openimages_validate  ${HOME}/data/openimages_validate   (41620 张, 无冗余原始图)
 #   tiny-imagepulsev2  ${HOME}/data/tiny_datasets/imagepulsev2   (1000 张)
 # 默认 (不传 -d): mix,seed-data-edit,imagepulsev2
 #
@@ -98,12 +99,13 @@ BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 BENCH_BUILD_ARGS=(CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序)
-ALL_DATASET_NAMES=(mix seed-data-edit imagepulsev2 tiny-imagepulsev2)
+ALL_DATASET_NAMES=(mix seed-data-edit imagepulsev2 openimages_validate tiny-imagepulsev2)
 DEFAULT_DATASETS=(mix seed-data-edit imagepulsev2)   # 不传 -d 时的默认三个
 declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/syn_oi/mix"
     [seed-data-edit]="${HOME}/data/seed-data-edit"
     [imagepulsev2]="${HOME}/data/imagepulsev2"
+    [openimages_validate]="${HOME}/data/openimages_validate"
     [tiny-imagepulsev2]="${HOME}/data/tiny_datasets/imagepulsev2"
 )
 
@@ -114,6 +116,7 @@ declare -A DATASET_TOTAL_IMGS=(
     [seed-data-edit]=204408
     [imagepulsev2]=226118
     [mix]=285133
+    [openimages_validate]=41620
     [tiny-imagepulsev2]=1000
 )
 
