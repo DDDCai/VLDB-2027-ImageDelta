@@ -467,28 +467,33 @@ static uint64_t assemble_hash_max8_ssse3(uint64_t bits)
 
 #if SIMD_LEVEL >= 2
 /* ---- max-8 AVX2 版 (256-bit, 2×128-bit lane) ----
- * 两条 vpshufb: 每条同时处理水平/垂直两个源 (低 128 lane = bits,
- * 高 128 lane = transpose8(bits)); AB / CD 掩码各覆盖 4 个方向. */
-static __m256i s_max8_avx2_ab;
+ * 与单向 AVX2 版同级优化:
+ *   1) rev8 用 nibble LUT 向量化 (替代标量 SWAR), 与单向 AVX2 一致;
+ *   2) 水平/垂直源装入同一条 256-bit: lane0=[b,rev8(b)], lane1=[tb,rev8(tb)]
+ *      (即 4 个方向 A/B 与 A'/B'); 再一条 CD 掩码 pshufb 得 C/D 与 C'/D' → 共 8 方向;
+ *   3) 无栈写回: 在寄存器内用 64-bit 无符号比较做 8→4→2→1 归约. */
 static __m256i s_max8_avx2_cd;
 
 __attribute__((target("avx2")))
 static void build_max8_avx2_masks(void)
 {
-    static const uint8_t ab[32] __attribute__((aligned(32))) = {
-        0, 1, 2, 3, 4, 5, 6, 7,
-        8, 9,10,11,12,13,14,15,
-        0, 1, 2, 3, 4, 5, 6, 7,
-        8, 9,10,11,12,13,14,15,
-    };
     static const uint8_t cd[32] __attribute__((aligned(32))) = {
         7, 6, 5, 4, 3, 2, 1, 0,
        15,14,13,12,11,10, 9, 8,
         7, 6, 5, 4, 3, 2, 1, 0,
        15,14,13,12,11,10, 9, 8,
     };
-    s_max8_avx2_ab = _mm256_load_si256((const __m256i *)ab);
     s_max8_avx2_cd = _mm256_load_si256((const __m256i *)cd);
+}
+
+__attribute__((target("avx2")))
+static inline __m256i max_epu64_avx2(__m256i a, __m256i b)
+{
+    /* AVX2 无 vpmaxuq: 先翻符号位再做 signed cmpgt, 得到无符号比较. */
+    const __m256i sign = _mm256_set1_epi64x((long long)0x8000000000000000ULL);
+    __m256i gt = _mm256_cmpgt_epi64(_mm256_xor_si256(a, sign),
+                                    _mm256_xor_si256(b, sign));
+    return _mm256_blendv_epi8(b, a, gt);
 }
 
 __attribute__((target("avx2")))
@@ -496,20 +501,31 @@ static uint64_t assemble_hash_max8_avx2(uint64_t bits)
 {
     uint64_t b  = bits;
     uint64_t tb = transpose8_swar(bits);
-    uint64_t rb  = rev8_bytes(b);
-    uint64_t rtb = rev8_bytes(tb);
-    __m128i sh = _mm_set_epi64x((long long)rb,  (long long)b);
-    __m128i sv = _mm_set_epi64x((long long)rtb, (long long)tb);
-    __m256i src = _mm256_inserti128_si256(_mm256_castsi128_si256(sh), sv, 1);
-    __m256i oab = _mm256_shuffle_epi8(src, s_max8_avx2_ab);
-    __m256i ocd = _mm256_shuffle_epi8(src, s_max8_avx2_cd);
-    uint64_t hs[8];
-    _mm256_storeu_si256((__m256i *)hs, oab);
-    _mm256_storeu_si256((__m256i *)(hs + 4), ocd);
-    uint64_t best = hs[0];
-    for (int i = 1; i < 8; i++)
-        if (hs[i] > best) best = hs[i];
-    return best;
+
+    /* 两个 128-bit lane 各放 b/tb (低 64 位), 同步做 nibble rev8 */
+    __m128i vb = _mm_cvtsi64_si128((long long)b);
+    __m128i vt = _mm_cvtsi64_si128((long long)tb);
+    __m256i v  = _mm256_inserti128_si256(_mm256_castsi128_si256(vb), vt, 1);
+    const __m256i lut = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128((const __m128i *)s_nibble_rev_bytes));
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    __m256i lo  = _mm256_and_si256(v, m0f);
+    __m256i hi  = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+    __m256i rlo = _mm256_shuffle_epi8(lut, lo);
+    __m256i rhi = _mm256_shuffle_epi8(lut, hi);
+    __m256i vr  = _mm256_or_si256(_mm256_slli_epi16(rlo, 4), rhi);
+
+    /* src = [b, rev8(b), tb, rev8(tb)] = A/B/A'/B'; CD 掩码再得 C/D/C'/D' */
+    __m256i src = _mm256_unpacklo_epi64(v, vr);
+    __m256i cd  = _mm256_shuffle_epi8(src, s_max8_avx2_cd);
+
+    /* 8 个 64-bit hash 在寄存器内归约取无符号最大 */
+    __m256i m = max_epu64_avx2(src, cd);
+    m = max_epu64_avx2(m, _mm256_permute4x64_epi64(m, _MM_SHUFFLE(1, 0, 3, 2)));
+    __m128i mlo = _mm256_castsi256_si128(m);
+    uint64_t m0 = (uint64_t)_mm_cvtsi128_si64(mlo);
+    uint64_t m1 = (uint64_t)_mm_extract_epi64(mlo, 1);
+    return m0 > m1 ? m0 : m1;
 }
 #endif /* SIMD_LEVEL >= 2 */
 #endif /* SIMD_LEVEL >= 1 */
