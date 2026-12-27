@@ -195,11 +195,8 @@ void exp_stats_finish(void)
     fprintf(fp, "%-29s %d\n", "USE_OPENMP:", 0);
     fprintf(fp, "%-29s %s\n", "COMPASS_NTHREADS:", "- (未启用OpenMP)");
 #endif
-#ifdef FEATURE_SIMD
-    fprintf(fp, "%-29s %d\n", "USE_SIMD:", 1);
-#else
-    fprintf(fp, "%-29s %d\n", "USE_SIMD:", 0);
-#endif
+    fprintf(fp, "%-29s %d\n", "SIMD_LEVEL:", SIMD_LEVEL);
+    fprintf(fp, "%-29s %d\n", "COMPASS_HASH_MODE:", COMPASS_HASH_MODE);
     fprintf(fp, "%-29s %.2f GB\n", "ITEM_TABLE_MAX_MEMORY:",
             (double)ITEM_TABLE_MAX_MEMORY / (1024.0 * 1024.0 * 1024.0));
     fprintf(fp, "%-29s %d%%\n", "ITEM_TABLE_HIGH_WATERMARK:", ITEM_TABLE_HIGH_WATERMARK_PCT);

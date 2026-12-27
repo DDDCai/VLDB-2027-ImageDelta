@@ -223,11 +223,11 @@ static uint64_t assemble_hash_scan(uint64_t bits, int ci, int di)
     return h;
 }
 
-/* hash 拼装分派: FEATURE_SIMD 且 CPU 支持 BMI2 时用 pext (8 行一次提取) */
+/* hash 拼装分派: SIMD_LEVEL>=1 且 CPU 支持时用 pshufb/pext, 否则查表 */
 typedef uint64_t (*assemble_fn_t)(uint64_t bits, int ci, int di);
 static assemble_fn_t g_assemble = assemble_hash_scan;
 
-#if defined(FEATURE_SIMD) && FEATURE_SIMD
+#if SIMD_LEVEL >= 1
 #include <x86intrin.h>
 
 /**
@@ -322,6 +322,29 @@ static const uint8_t s_nibble_rev_bytes[16] __attribute__((aligned(16))) = {
     0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15,
 };
 
+#if SIMD_LEVEL >= 2
+/* AVX2 版单向拼装: 用 vpshufb nibble LUT 向量计算 rev8_bytes
+ * (替代标量 SWAR), 再做方向 pshufb; 与 SSSE3 版逐位一致. */
+__attribute__((target("avx2")))
+static uint64_t assemble_hash_pshufb_avx2(uint64_t bits, int ci, int di)
+{
+    uint64_t b = (di == 1) ? transpose8_swar(bits) : bits;
+    __m128i vb = _mm_cvtsi64_si128((long long)b);
+    const __m128i lut = _mm_loadu_si128(
+        (const __m128i *)s_nibble_rev_bytes);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    __m128i lo = _mm_and_si128(vb, m0f);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(vb, 4), m0f);
+    __m128i rlo = _mm_shuffle_epi8(lut, lo);
+    __m128i rhi = _mm_shuffle_epi8(lut, hi);
+    __m128i vrb = _mm_or_si128(_mm_slli_epi16(rlo, 4), rhi);
+    __m128i src = _mm_unpacklo_epi64(vb, vrb);
+    __m128i out = _mm_shuffle_epi8(src, s_pshuf_idx[ci][di]);
+    return (uint64_t)_mm_cvtsi128_si64(out);
+}
+#endif /* SIMD_LEVEL >= 2 */
+
+#if SIMD_LEVEL >= 3
 /* AVX-512 版单向拼装: 与 AVX2 同一算法, 编译为 AVX-512 (EVEX 128-bit) 路径;
  * 单个方向本身只需 128-bit shuffle, 该版本用于保持等级完整/对照. */
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
@@ -341,6 +364,175 @@ static uint64_t assemble_hash_pshufb_avx512(uint64_t bits, int ci, int di)
     __m128i out = _mm_shuffle_epi8(src, s_pshuf_idx[ci][di]);
     return (uint64_t)_mm_cvtsi128_si64(out);
 }
+#endif /* SIMD_LEVEL >= 3 */
+
+#if COMPASS_HASH_MODE == 1
+#if SIMD_LEVEL >= 3
+/* ---- max-8 AVX-512 版 ----
+ * 8 个方向 = 4 种字节模式 A/B/C/D 分别作用于 bits (水平) 与
+ * transpose8(bits) (垂直). 用一条 AVX512 vpshufb 的 4 个 128-bit lane
+ * 同时计算 A/B/C/D 四个方向 (每个 lane 低 64 位 = 一个方向 hash),
+ * bits 与转置 bits 两条 pshufb 独立执行; 最后在寄存器内取 8 个 hash 的
+ * 无符号最大值. 结果与逐方向调用 g_assemble 取 max 逐位一致. */
+static uint8_t s_max8_pshuf_bytes[64] __attribute__((aligned(64)));
+
+static void build_max8_pshuf_table(void)
+{
+    static const uint8_t pat[4][8] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7 },        /* A: 行序原样        */
+        { 8, 9,10,11,12,13,14,15 },        /* B: 行序每行反转    */
+        { 7, 6, 5, 4, 3, 2, 1, 0 },        /* C: 行逆序原样      */
+        {15,14,13,12,11,10, 9, 8 },        /* D: 行逆序每行反转  */
+    };
+    for (int lane = 0; lane < 4; lane++) {
+        uint8_t *b = s_max8_pshuf_bytes + lane * 16;
+        for (int i = 0; i < 8; i++) b[i] = pat[lane][i];
+        for (int i = 8; i < 16; i++) b[i] = 0x80;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq")))
+static uint64_t assemble_hash_max8_avx512(uint64_t bits)
+{
+    const __m512i vmask = _mm512_load_si512((const void *)s_max8_pshuf_bytes);
+    static const int64_t idx_arr[8] = { 0, 2, 4, 6, 0, 2, 4, 6 };
+    const __m512i idx = _mm512_loadu_si512((const void *)idx_arr);
+    uint64_t b  = bits;
+    uint64_t tb = transpose8_swar(b);
+    __m128i sb = _mm_set_epi64x((long long)rev8_bytes(b),  (long long)b);
+    __m128i st = _mm_set_epi64x((long long)rev8_bytes(tb), (long long)tb);
+    __m512i vh = _mm512_broadcast_i32x4(sb);
+    __m512i vt = _mm512_broadcast_i32x4(st);
+    __m512i oh = _mm512_shuffle_epi8(vh, vmask);
+    __m512i ot = _mm512_shuffle_epi8(vt, vmask);
+    __m512i ph = _mm512_permutexvar_epi64(idx, oh);
+    __m512i pt = _mm512_permutexvar_epi64(idx, ot);
+    __m512i pm = _mm512_max_epu64(ph, pt);
+    return _mm512_reduce_max_epu64(pm);
+}
+#endif /* SIMD_LEVEL >= 3 */
+
+#if SIMD_LEVEL >= 1
+/* ---- max-8 SSSE3 版 (与单向 pshufb 同级的 128-bit SIMD) ----
+ * 一条 128-bit pshufb 的两组 8 字节输出可分别作为两个方向 hash:
+ *   AB 掩码: 低 64 位 = A 模式 (行序原样), 高 64 位 = B 模式 (每行反转)
+ *   CD 掩码: 低 64 位 = C 模式 (行逆序),   高 64 位 = D 模式 (行逆序+反转)
+ * 对 bits 与 transpose8(bits) 各做 AB/CD 两次 shuffle, 共 4 条 pshufb
+ * 覆盖全部 8 个方向, 再在标量上取 8 个 64-bit hash 的最大. */
+static __m128i s_max8_ssse3_ab;
+static __m128i s_max8_ssse3_cd;
+
+static void build_max8_ssse3_masks(void)
+{
+    static const uint8_t ab[16] = {
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9,10,11,12,13,14,15,
+    };
+    static const uint8_t cd[16] = {
+        7, 6, 5, 4, 3, 2, 1, 0,
+       15,14,13,12,11,10, 9, 8,
+    };
+    s_max8_ssse3_ab = _mm_loadu_si128((const __m128i *)ab);
+    s_max8_ssse3_cd = _mm_loadu_si128((const __m128i *)cd);
+}
+
+__attribute__((target("ssse3")))
+static uint64_t assemble_hash_max8_ssse3(uint64_t bits)
+{
+    uint64_t b  = bits;
+    uint64_t tb = transpose8_swar(bits);
+    uint64_t rb  = rev8_bytes(b);
+    uint64_t rtb = rev8_bytes(tb);
+    __m128i src_h = _mm_set_epi64x((long long)rb,  (long long)b);
+    __m128i src_v = _mm_set_epi64x((long long)rtb, (long long)tb);
+    __m128i h_ab = _mm_shuffle_epi8(src_h, s_max8_ssse3_ab);
+    __m128i h_cd = _mm_shuffle_epi8(src_h, s_max8_ssse3_cd);
+    __m128i v_ab = _mm_shuffle_epi8(src_v, s_max8_ssse3_ab);
+    __m128i v_cd = _mm_shuffle_epi8(src_v, s_max8_ssse3_cd);
+
+    uint64_t hs[8];
+    hs[0] = (uint64_t)_mm_cvtsi128_si64(h_ab);
+    hs[1] = (uint64_t)_mm_cvtsi128_si64(h_cd);
+    hs[2] = (uint64_t)_mm_cvtsi128_si64(v_ab);
+    hs[3] = (uint64_t)_mm_cvtsi128_si64(v_cd);
+    hs[4] = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(h_ab, h_ab));
+    hs[5] = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(h_cd, h_cd));
+    hs[6] = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(v_ab, v_ab));
+    hs[7] = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(v_cd, v_cd));
+    uint64_t best = hs[0];
+    for (int i = 1; i < 8; i++)
+        if (hs[i] > best) best = hs[i];
+    return best;
+}
+
+#if SIMD_LEVEL >= 2
+/* ---- max-8 AVX2 版 (256-bit, 2×128-bit lane) ----
+ * 两条 vpshufb: 每条同时处理水平/垂直两个源 (低 128 lane = bits,
+ * 高 128 lane = transpose8(bits)); AB / CD 掩码各覆盖 4 个方向. */
+static __m256i s_max8_avx2_ab;
+static __m256i s_max8_avx2_cd;
+
+__attribute__((target("avx2")))
+static void build_max8_avx2_masks(void)
+{
+    static const uint8_t ab[32] __attribute__((aligned(32))) = {
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9,10,11,12,13,14,15,
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9,10,11,12,13,14,15,
+    };
+    static const uint8_t cd[32] __attribute__((aligned(32))) = {
+        7, 6, 5, 4, 3, 2, 1, 0,
+       15,14,13,12,11,10, 9, 8,
+        7, 6, 5, 4, 3, 2, 1, 0,
+       15,14,13,12,11,10, 9, 8,
+    };
+    s_max8_avx2_ab = _mm256_load_si256((const __m256i *)ab);
+    s_max8_avx2_cd = _mm256_load_si256((const __m256i *)cd);
+}
+
+__attribute__((target("avx2")))
+static uint64_t assemble_hash_max8_avx2(uint64_t bits)
+{
+    uint64_t b  = bits;
+    uint64_t tb = transpose8_swar(bits);
+    uint64_t rb  = rev8_bytes(b);
+    uint64_t rtb = rev8_bytes(tb);
+    __m128i sh = _mm_set_epi64x((long long)rb,  (long long)b);
+    __m128i sv = _mm_set_epi64x((long long)rtb, (long long)tb);
+    __m256i src = _mm256_inserti128_si256(_mm256_castsi128_si256(sh), sv, 1);
+    __m256i oab = _mm256_shuffle_epi8(src, s_max8_avx2_ab);
+    __m256i ocd = _mm256_shuffle_epi8(src, s_max8_avx2_cd);
+    uint64_t hs[8];
+    _mm256_storeu_si256((__m256i *)hs, oab);
+    _mm256_storeu_si256((__m256i *)(hs + 4), ocd);
+    uint64_t best = hs[0];
+    for (int i = 1; i < 8; i++)
+        if (hs[i] > best) best = hs[i];
+    return best;
+}
+#endif /* SIMD_LEVEL >= 2 */
+#endif /* SIMD_LEVEL >= 1 */
+#endif /* COMPASS_HASH_MODE == 1 */
+#endif /* SIMD_LEVEL >= 1 */
+
+#if COMPASS_HASH_MODE == 1
+/* max-8 拼装函数分派: 与单向 g_assemble 同构, 每窗口一次间接调用;
+ * feature_window_init 按 CPU 是否支持 AVX512 选择并行版或通用回退版. */
+typedef uint64_t (*assemble_max8_fn_t)(uint64_t bits);
+
+static uint64_t assemble_hash_max8_scalar(uint64_t bits)
+{
+    uint64_t best = 0;
+    for (int ci = 0; ci < 4; ci++) {
+        for (int di = 0; di < 2; di++) {
+            uint64_t h = g_assemble(bits, ci, di);
+            if (h > best) best = h;
+        }
+    }
+    return best;
+}
+static assemble_max8_fn_t g_assemble_max8 = assemble_hash_max8_scalar;
 #endif
 
 /* ============================================================
@@ -505,19 +697,98 @@ static inline uint64_t window_bits_phase_scalar(const uint16_t *Np, int phase_w,
 /* ============================================================
  *  window_bits 分派 (运行时分派 + 编译期开关)
  *
- *  FEATURE_SIMD=1 时 (Makefile: USE_SIMD) 编译进 AVX512 版本,
- *  运行时用 __builtin_cpu_supports 检测 CPU, 支持才启用, 否则回退标量。
+ *  受全局 SIMD_LEVEL 上限控制 (0=scalar 1=SSSE3 2=AVX2 3=AVX-512),
+ *  运行时用 __builtin_cpu_supports 检测 CPU, 支持才启用, 否则回退更低等级。
  *  后续所有 SIMD 加速都应复用 g_window_bits 这类分派机制,
- *  并统一由 FEATURE_SIMD 宏开关控制。
+ *  并统一由 SIMD_LEVEL 宏开关控制。
  * ============================================================ */
 typedef uint64_t (*window_bits_fn_t)(const uint16_t *, int, int, int, int, uint32_t);
 /* 参数: Np, phase_w, rows_N, X, Y, avg */
 
 static window_bits_fn_t g_window_bits = window_bits_phase_scalar;
 
-#if defined(FEATURE_SIMD) && FEATURE_SIMD
+#if SIMD_LEVEL >= 1
 #include <immintrin.h>
 
+#if SIMD_LEVEL >= 1
+/* SSSE3/SSE2 版: 每行 8×uint16 (128-bit) 比较, 两行一组 pack 成字节 +
+ * pmovmskb 得到 16 位 mask (低 8 位 = 行 r, 高 8 位 = 行 r+1). */
+__attribute__((target("ssse3")))
+static uint64_t window_bits_phase_ssse3(const uint16_t *Np, int phase_w,
+                                        int rows_N,
+                                        int X, int Y, uint32_t avg)
+{
+    const int p = X % SUB_WIN;
+    const int k0 = X / SUB_WIN;
+    const uint16_t *base = Np
+        + ((size_t)p * rows_N + Y) * phase_w + k0;
+    const size_t stride = (size_t)SUB_WIN * phase_w;
+    const __m128i vsign = _mm_set1_epi16((short)0x8000);
+    const __m128i vavg  = _mm_set1_epi16((short)((uint16_t)avg ^ 0x8000u));
+    uint64_t result = 0;
+    for (int r = 0; r < 8; r += 2) {
+        __m128i v0 = _mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(base + (size_t)r * stride)),
+            vsign);
+        __m128i v1 = _mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(base + (size_t)(r + 1) * stride)),
+            vsign);
+        __m128i c0 = _mm_cmpgt_epi16(v0, vavg);
+        __m128i c1 = _mm_cmpgt_epi16(v1, vavg);
+        __m128i pk = _mm_packs_epi16(c0, c1);
+        uint32_t mask = (uint32_t)(unsigned)_mm_movemask_epi8(pk);
+        result |= (uint64_t)mask << (r * 8);
+    }
+    return result;
+}
+#endif /* SIMD_LEVEL >= 1 */
+
+#if SIMD_LEVEL >= 2
+/* AVX2 版: 两行合并进一个 ymm (两条 128-bit load + insert), 4 个 ymm
+ * 比较完 8 行; packs + movemask 后按字节交换恢复 r0..r3 / r4..r7 顺序. */
+__attribute__((target("avx2")))
+static uint64_t window_bits_phase_avx2(const uint16_t *Np, int phase_w,
+                                       int rows_N,
+                                       int X, int Y, uint32_t avg)
+{
+    const int p = X % SUB_WIN;
+    const int k0 = X / SUB_WIN;
+    const uint16_t *base = Np
+        + ((size_t)p * rows_N + Y) * phase_w + k0;
+    const size_t stride = (size_t)SUB_WIN * phase_w;
+    const __m256i vsign = _mm256_set1_epi16((short)0x8000);
+    const __m256i vavg  = _mm256_set1_epi16((short)((uint16_t)avg ^ 0x8000u));
+
+#define TB_LOAD2(r0, r1) _mm256_inserti128_si256( \
+        _mm256_castsi128_si256( \
+            _mm_loadu_si128((const __m128i *)(base + (size_t)(r0) * stride))), \
+        _mm_loadu_si128((const __m128i *)(base + (size_t)(r1) * stride)), 1)
+
+    __m256i v01 = _mm256_xor_si256(TB_LOAD2(0, 1), vsign);
+    __m256i v23 = _mm256_xor_si256(TB_LOAD2(2, 3), vsign);
+    __m256i v45 = _mm256_xor_si256(TB_LOAD2(4, 5), vsign);
+    __m256i v67 = _mm256_xor_si256(TB_LOAD2(6, 7), vsign);
+#undef TB_LOAD2
+
+    __m256i c01 = _mm256_cmpgt_epi16(v01, vavg);
+    __m256i c23 = _mm256_cmpgt_epi16(v23, vavg);
+    __m256i c45 = _mm256_cmpgt_epi16(v45, vavg);
+    __m256i c67 = _mm256_cmpgt_epi16(v67, vavg);
+
+    uint32_t mlo = (uint32_t)_mm256_movemask_epi8(
+        _mm256_packs_epi16(c01, c23));
+    uint32_t mhi = (uint32_t)_mm256_movemask_epi8(
+        _mm256_packs_epi16(c45, c67));
+    /* packs 后字节顺序: [r0,r2,r1,r3] / [r4,r6,r5,r7], 交换字节 1/2 */
+    mlo = (mlo & 0xFF0000FFu) | ((mlo & 0x0000FF00u) << 8)
+        | ((mlo & 0x00FF0000u) >> 8);
+    mhi = (mhi & 0xFF0000FFu) | ((mhi & 0x0000FF00u) << 8)
+        | ((mhi & 0x00FF0000u) >> 8);
+    return (uint64_t)mlo | ((uint64_t)mhi << 32);
+}
+#endif /* SIMD_LEVEL >= 2 */
+
+#if SIMD_LEVEL >= 3
 /**
  * window_bits_phase_avx512 - AVX512 版 (8 次顺序 16B load + 16-bit 比较)
  * 相位布局下每行 8 列连续, 4 行一组装入 zmm, 两次 vpcmpuw 得 64 位 mask。
@@ -552,7 +823,8 @@ static uint64_t window_bits_phase_avx512(const uint16_t *Np, int phase_w,
     __mmask32 m_hi = _mm512_cmp_epu16_mask(hi, avg16, _MM_CMPINT_GT); /* 行 4-7 */
     return (uint64_t)(uint32_t)m_lo | ((uint64_t)(uint32_t)m_hi << 32);
 }
-#endif /* FEATURE_SIMD */
+#endif /* SIMD_LEVEL >= 3 */
+#endif /* SIMD_LEVEL >= 1 */
 
 /**
  * m_col_roll - 计算窗口列 X 的 M 列 (种子行 + 纵向滚动, 步长 SUB,
@@ -596,31 +868,97 @@ static void m_col_bits(int X, const uint16_t *Np, int phase_w, int rows_N,
 int feature_window_init(void)
 {
     build_scan_tables();
-#if defined(FEATURE_SIMD) && FEATURE_SIMD
-    if (__builtin_cpu_supports("avx512bw")) {
+
+    /* window_bits: 按全局 SIMD_LEVEL 上限 + 实际 CPU 支持分派
+     * (AVX512 -> AVX2 -> SSSE3 -> 标量). */
+    g_window_bits = window_bits_phase_scalar;
+    if (0) { }
+#if SIMD_LEVEL >= 3
+    else if (__builtin_cpu_supports("avx512f") &&
+             __builtin_cpu_supports("avx512bw")) {
         g_window_bits = window_bits_phase_avx512;
-        DPRINTF("[feature] SIMD: 启用 AVX512 window_bits (相位布局)\n");
-    } else {
-        DPRINTF("[feature] SIMD: CPU 不支持 AVX512BW, 回退标量\n");
+        DPRINTF("[feature] SIMD: 启用 AVX512 window_bits\n");
     }
-    /* hash 拼装: AVX512 版优先; 其次 SSSE3 pshufb (0 pext, 全平台可用);
-     * 再次 BMI2 pext 版 (Intel 快, 保留作对比/回退); 否则查表。 */
+#endif
+#if SIMD_LEVEL >= 2
+    else if (__builtin_cpu_supports("avx2")) {
+        g_window_bits = window_bits_phase_avx2;
+        DPRINTF("[feature] SIMD: 启用 AVX2 window_bits\n");
+    }
+#endif
+#if SIMD_LEVEL >= 1
+    else if (__builtin_cpu_supports("ssse3")) {
+        g_window_bits = window_bits_phase_ssse3;
+        DPRINTF("[feature] SIMD: 启用 SSSE3 window_bits\n");
+    }
+#endif
+    else {
+        DPRINTF("[feature] SIMD: window_bits 回退标量\n");
+    }
+
+    /* 单向 hash 拼装: SSSE3 pshufb 在 SSSE3/AVX2/AVX-512 等级下均可用
+     * (单个方向只用 128-bit shuffle, 更高位宽无收益); 无 SSSE3 时回退
+     * BMI2 pext 或查表. */
+#if SIMD_LEVEL >= 1
     build_pshuf_idx();
-    if (__builtin_cpu_supports("avx512f") &&
-        __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl")) {
+    if (0) { }
+#if SIMD_LEVEL >= 3
+    else if (__builtin_cpu_supports("avx512f") &&
+             __builtin_cpu_supports("avx512bw") &&
+             __builtin_cpu_supports("avx512vl")) {
         g_assemble = assemble_hash_pshufb_avx512;
         DPRINTF("[feature] SIMD: 启用 AVX512 单向 hash 拼装\n");
-    } else if (__builtin_cpu_supports("ssse3")) {
+    }
+#endif
+#if SIMD_LEVEL >= 2
+    else if (__builtin_cpu_supports("avx2")) {
+        g_assemble = assemble_hash_pshufb_avx2;
+        DPRINTF("[feature] SIMD: 启用 AVX2 单向 hash 拼装\n");
+    }
+#endif
+    else if (__builtin_cpu_supports("ssse3")) {
         g_assemble = assemble_hash_pshufb;
-        DPRINTF("[feature] SIMD: 启用 SSSE3 pshufb hash 拼装 (0 pext)\n");
+        DPRINTF("[feature] SIMD: 启用 SSSE3 单向 hash 拼装\n");
     } else if (__builtin_cpu_supports("bmi2")) {
         g_assemble = assemble_hash_pext;
         DPRINTF("[feature] SIMD: 启用 BMI2 hash 拼装 (回退)\n");
     } else {
-        DPRINTF("[feature] SIMD: CPU 不支持 SSSE3/BMI2, 回退查表拼装\n");
+        DPRINTF("[feature] SIMD: 回退查表 hash 拼装\n");
     }
 #endif
+
+#if COMPASS_HASH_MODE == 1
+    /* max-8 拼装: 统一受 SIMD_LEVEL 上限 + CPU 支持约束
+     * (AVX512 -> AVX2 -> SSSE3 -> 标量). */
+    if (0) { }
+#if SIMD_LEVEL >= 3
+    else if (__builtin_cpu_supports("avx512f") &&
+             __builtin_cpu_supports("avx512bw") &&
+             __builtin_cpu_supports("avx512dq")) {
+        build_max8_pshuf_table();
+        g_assemble_max8 = assemble_hash_max8_avx512;
+        DPRINTF("[feature] SIMD: 启用 AVX512 max-8 拼装\n");
+    }
+#endif
+#if SIMD_LEVEL >= 2
+    else if (__builtin_cpu_supports("avx2")) {
+        build_max8_avx2_masks();
+        g_assemble_max8 = assemble_hash_max8_avx2;
+        DPRINTF("[feature] SIMD: 启用 AVX2 max-8 拼装\n");
+    }
+#endif
+#if SIMD_LEVEL >= 1
+    else if (__builtin_cpu_supports("ssse3")) {
+        build_max8_ssse3_masks();
+        g_assemble_max8 = assemble_hash_max8_ssse3;
+        DPRINTF("[feature] SIMD: 启用 SSSE3 max-8 拼装\n");
+    }
+#endif
+    else {
+        DPRINTF("[feature] max-8: 回退标量拼装\n");
+    }
+#endif
+
     DPRINTF("[feature] 初始化完成 (方法: compass_ahash, 窗口=%dx%d, SUB_WIN=%d, QUANT_DIV=%d)\n",
            FEATURE_WIN_SIZE, FEATURE_WIN_SIZE, SUB_WIN, QUANT_DIV);
     return 0;
@@ -844,7 +1182,9 @@ static void fp_s3_popcount(fp_work_t *w)
 
 /* S4: 选起点 + 选方向 (逐窗口, 纯判定, 零 popcount)
  * 读 S3 的 ones 表 (起点 = 4 角最多者; 方向 = 起点相邻两角更多者),
- * 并列放弃 (hash=0)。用后释放 ones (只读方, 减轻在途内存)。 */
+ * 并列放弃 (hash=0)。用后释放 ones (只读方, 减轻在途内存)。
+ * max-8 模式不使用 S3/S4 (由 fp_noop 跳过)。 */
+#if COMPASS_HASH_MODE == 0
 static void fp_s4_pick(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
@@ -866,12 +1206,24 @@ static void fp_s4_pick(fp_work_t *w)
     free(w->ones);
     w->ones = NULL;
 }
+#else
+static void fp_noop(fp_work_t *w)
+{
+    (void)w;
+}
+#endif
 
 /* S5: 拼装 hash (逐窗口, 原 S4 顺延) */
 static void fp_s5_assemble(fp_work_t *w)
 {
     size_t n = (size_t)w->scan_w * w->scan_h;
     w->candidates = (uint64_t *)malloc(n * 8);
+#if COMPASS_HASH_MODE == 1
+    /* max-8: 与单向 g_assemble 同构, 每窗口间接调用一次 (AVX512/回退在
+     * feature_window_init 按 CPU 支持情况选择) */
+    for (size_t i = 0; i < n; i++)
+        w->candidates[i] = g_assemble_max8(w->bits[i]);
+#else
     for (size_t i = 0; i < n; i++) {
         if (w->start[i] < 0 || w->dir[i] < 0) {
             w->candidates[i] = 0;   /* 放弃窗口 */
@@ -879,6 +1231,7 @@ static void fp_s5_assemble(fp_work_t *w)
         }
         w->candidates[i] = g_assemble(w->bits[i], w->start[i], w->dir[i]);
     }
+#endif
 }
 
 /**
@@ -1022,7 +1375,13 @@ int compute_window_feature_pipeline(const image_t *const *imgs, int n,
         q[i] = fp_queue_new();
 
     static const fp_proc_fn procs[5] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_popcount, fp_s4_pick, fp_s5_assemble
+        fp_s1_matrix, fp_s2_bits,
+#if COMPASS_HASH_MODE == 1
+        fp_noop, fp_noop,
+#else
+        fp_s3_popcount, fp_s4_pick,
+#endif
+        fp_s5_assemble
     };
     fp_stage_arg_t args[5];
     GThread *th[5];
@@ -1093,7 +1452,13 @@ static void fp_pipeline_start(void)
     for (int i = 0; i < 6; i++)
         s_fp_q[i] = fp_queue_new();
     static const fp_proc_fn procs[5] = {
-        fp_s1_matrix, fp_s2_bits, fp_s3_popcount, fp_s4_pick, fp_s5_assemble
+        fp_s1_matrix, fp_s2_bits,
+#if COMPASS_HASH_MODE == 1
+        fp_noop, fp_noop,
+#else
+        fp_s3_popcount, fp_s4_pick,
+#endif
+        fp_s5_assemble
     };
     fp_stage_arg_t args[5];
     for (int s = 0; s < 5; s++) {

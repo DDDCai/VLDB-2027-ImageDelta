@@ -48,6 +48,22 @@
 #define QUANT_DIV  1
 #endif
 
+/* Compass hash 取向方式 (config.mk 可调, 用于 max-8 对照实验):
+ *   0 = 4 角 popcount 选起点/方向 + tie 丢弃 (原版)
+ *   1 = 拼装 8 个方向 hash 取无符号最大值 (不做 tie 丢弃) */
+#ifndef COMPASS_HASH_MODE
+#define COMPASS_HASH_MODE  0
+#endif
+
+/* 全局 SIMD 最高等级 (config.mk 的 SIMD_LEVEL 定义, 这里给默认值):
+ *   0 = scalar, 1 = SSSE3, 2 = AVX2, 3 = AVX-512 */
+#ifndef SIMD_LEVEL
+#define SIMD_LEVEL  3
+#endif
+#if SIMD_LEVEL < 0 || SIMD_LEVEL > 3
+#error "SIMD_LEVEL 必须为 0 (scalar) / 1 (SSSE3) / 2 (AVX2) / 3 (AVX-512)"
+#endif
+
 /* 选择性差量固定参数:
  * SELECTIVE_THRESHOLD_FACTOR: 每像素预估码率阈值 =
  *   orig_jpg_size*8/total_pixels * 该因子;

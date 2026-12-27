@@ -1,12 +1,12 @@
 CC = gcc
-# libjpeg-turbo 统一固定使用 SIMD 版 (不受 USE_SIMD 控制, 恒为加速版)
+# libjpeg-turbo 统一固定使用 SIMD 版 (不受 SIMD_LEVEL 控制, 恒为加速版)
 JPEG_TURBO_DIR = libjpeg-turbo-1.5.2/install-simd
 # JPEG XL 本地目录 (--jxl-base 的 base 图无损重压缩, 与 recompress 同源)
 JXL_DIR = libjxl-0.7.2/install
 # CharLS (JPEG-LS) 本地目录 (--base-codec jpegls 的 base 图近无损压缩,
 # 与 recompress 同源)
 CHARLS_DIR = charls-2.4.4/install
-CFLAGS = -Wall -Wextra -std=c11 -O3 -mpopcnt -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include -I$(JXL_DIR)/include -I$(CHARLS_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
+CFLAGS = -Wall -Wextra -std=c11 -O3 -D_DEFAULT_SOURCE -Iinclude -I$(JPEG_TURBO_DIR)/include -I$(JXL_DIR)/include -I$(CHARLS_DIR)/include $(shell pkg-config --cflags glib-2.0) -MMD -MP
 LDFLAGS = -L$(JPEG_TURBO_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JPEG_TURBO_DIR)/lib' -ljpeg -lz -lm -lzstd $(shell pkg-config --libs glib-2.0) \
           -L$(JXL_DIR)/lib -Wl,-rpath,'$$ORIGIN/../$(JXL_DIR)/lib' -ljxl -ljxl_threads -lhwy \
           -L$(CHARLS_DIR)/lib64 -Wl,-rpath,'$$ORIGIN/../$(CHARLS_DIR)/lib64' -lcharls
@@ -37,6 +37,7 @@ CFLAGS += -DMETHOD=$(METHOD) \
             -DFEATURE_BUCKET_MAX_LEN=$(FEATURE_BUCKET_MAX_LEN) \
             -DITEM_TABLE_HIGH_WATERMARK_PCT=$(ITEM_TABLE_HIGH_WATERMARK_PCT) \
             -DITEM_TABLE_LOW_WATERMARK_PCT=$(ITEM_TABLE_LOW_WATERMARK_PCT) \
+            -DCOMPASS_HASH_MODE=$(COMPASS_HASH_MODE) \
             -DPROJECT_ROOT_DIR=\"$(PROJECT_ROOT)\" $(if $(ITEM_TABLE_MAX_MEMORY),-DITEM_TABLE_MAX_MEMORY=$(ITEM_TABLE_MAX_MEMORY))
 
 ifeq ($(USE_OPENMP),1)
@@ -44,9 +45,13 @@ CFLAGS += -fopenmp -DCOMPASS_NTHREADS=$(COMPASS_NTHREADS)
 LDFLAGS += -fopenmp
 endif
 
-# USE_SIMD 仅控制项目自身特征计算的 SIMD 路径 (libjpeg 恒使用 SIMD 版)
-ifeq ($(USE_SIMD),1)
-CFLAGS += -DFEATURE_SIMD=1
+# SIMD_LEVEL 统一控制项目自身全部 SIMD 路径的最高指令集等级
+# (0=scalar, 1=SSSE3, 2=AVX2, 3=AVX-512; libjpeg 恒使用其安装的 SIMD 版)
+CFLAGS += -DSIMD_LEVEL=$(SIMD_LEVEL)
+# POPCNT 指令属 SSE4.2 时代扩展, 不在 SSSE3 等级下假设其存在;
+# AVX2/AVX-512 等级下启用硬件 popcnt (level 0/1 用软件 popcount).
+ifneq ($(filter 2 3,$(SIMD_LEVEL)),)
+CFLAGS += -mpopcnt
 endif
 
 SRC_DIR = src
@@ -115,7 +120,7 @@ BUILD_FLAGS_STAMP = $(OBJ_DIR)/.build_flags
 FORCE:
 
 $(BUILD_FLAGS_STAMP): FORCE config.mk Makefile | dirs
-	@printf '%s\n' '$(METHOD) $(NUM_FEATURES) $(CHAIN_MAX_DEPTH) $(DELTA_QUANT_DIV) $(DEBUG_DIFF_DISTRIBUTION) $(DEBUG_SECTION_SIZE) $(DEBUG_PRINTF) $(USE_OPENMP) $(COMPASS_NTHREADS) $(USE_SIMD) $(ITEM_TABLE_MAX_MEMORY) $(ITEM_TABLE_HIGH_WATERMARK_PCT) $(ITEM_TABLE_LOW_WATERMARK_PCT) $(FEATURE_BUCKET_MAX_LEN) $(PROJECT_ROOT_DIR)' > $@.tmp
+	@printf '%s\n' '$(METHOD) $(NUM_FEATURES) $(CHAIN_MAX_DEPTH) $(DELTA_QUANT_DIV) $(DEBUG_DIFF_DISTRIBUTION) $(DEBUG_SECTION_SIZE) $(DEBUG_PRINTF) $(USE_OPENMP) $(COMPASS_NTHREADS) $(SIMD_LEVEL) $(COMPASS_HASH_MODE) $(ITEM_TABLE_MAX_MEMORY) $(ITEM_TABLE_HIGH_WATERMARK_PCT) $(ITEM_TABLE_LOW_WATERMARK_PCT) $(FEATURE_BUCKET_MAX_LEN) $(PROJECT_ROOT_DIR)' > $@.tmp
 	@cmp -s $@.tmp $@ || mv $@.tmp $@
 	@rm -f $@.tmp
 

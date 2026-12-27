@@ -44,9 +44,18 @@ USE_OPENMP ?= 0
 # OpenMP 线程数 (编译期宏, 经 -DCOMPASS_NTHREADS 传入; 0=不干预, 用 OpenMP 默认)
 COMPASS_NTHREADS ?= 16
 
-# 特征计算 SIMD 加速 (统一开关: 0=全部标量 1=启用 SIMD 路径)
-# 编译进 AVX512 版本, 运行时检测 CPU, 不支持自动回退标量
-USE_SIMD ?= 1
+# 全局 SIMD 最高等级 (所有特征提取 / hash 拼装 / select 分派统一受此上限约束):
+#   0 = scalar  (全部标量, 调试用)
+#   1 = SSSE3   (128-bit)
+#   2 = AVX2    (256-bit)
+#   3 = AVX-512 (512-bit, 默认)
+# 运行时仍会检测 CPU 支持; CPU 不支持所选等级时自动回退到更低等级/标量。
+SIMD_LEVEL ?= 3
+
+# Compass hash 取向方式 (max8 对照实验):
+#   0 = Compass 原版: 4 角 popcount 选起点/方向, 并列 (tie) 丢弃窗口
+#   1 = max-8: 每窗口拼装 8 个方向 hash 后取无符号最大, 不做 tie 丢弃
+COMPASS_HASH_MODE ?= 0
 
 # Debug 开关
 DEBUG_DIFF_DISTRIBUTION ?= 0

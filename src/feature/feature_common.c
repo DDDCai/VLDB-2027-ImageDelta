@@ -60,7 +60,7 @@ _Static_assert(sizeof(g_lin_k) / sizeof(g_lin_k[0]) >= NUM_FEATURES &&
                "线性变换参数表长度不足 NUM_FEATURES, 请扩充 g_lin_k/g_lin_b");
 
 /* ============================================================
- *  select 阶段 SIMD 加速 (FEATURE_SIMD=1 时编译, 运行时分派)
+ *  select 阶段 SIMD 加速 (受全局 SIMD_LEVEL 上限 + 运行时分派控制)
  *
  *  f-lane 布局: 每组 8 个特征的 (k,b) 装入一个 zmm (8×u64 恰满载),
  *  候选 broadcast 后一次完成该组仿射变换 + 无符号 min:
@@ -83,9 +83,10 @@ _Static_assert(sizeof(g_lin_k) / sizeof(g_lin_k[0]) >= NUM_FEATURES &&
  *  循环融合 (单遍扫 candidates) 保留。运行时检测 avx512f+avx512dq,
  *  不支持回退标量 (结果逐位一致)。
  * ============================================================ */
-#if defined(FEATURE_SIMD) && FEATURE_SIMD
+#if SIMD_LEVEL >= 1
 #include <immintrin.h>
 
+#if SIMD_LEVEL >= 3
 #define SEL_NGRP  ((NUM_FEATURES + 7) / 8)   /* 特征按 8 lane 分组数 */
 
 __attribute__((target("avx512f,avx512dq")))
@@ -103,8 +104,10 @@ static void select_features_linear_avx512(const uint64_t *candidates,
 
     for (int i = 0; i < num_candidates; i++) {
         uint64_t c = candidates[i];
+#if COMPASS_HASH_MODE == 0
         if (c == 0)
             continue;   /* hash==0 表示无效候选 (compass 放弃窗口), 跳过 */
+#endif
         const __m512i v_c = _mm512_set1_epi64((long long)c);
         for (int g = 0; g < SEL_NGRP; g++) {
             const __m512i v_k = _mm512_loadu_si512((const void *)(g_lin_k + g * 8));
@@ -131,9 +134,162 @@ static void select_features_linear_avx512(const uint64_t *candidates,
         min_idx_out[f] = lidx[f];
     }
 }
-#endif /* FEATURE_SIMD */
+#endif /* SIMD_LEVEL >= 3 */
 
-/* ---- 标量基准路径: 循环融合单遍扫描 (USE_SIMD=0 或 CPU 无 AVX512DQ 时) ----
+#if SIMD_LEVEL >= 2
+/* AVX2: 无 64-bit 整数乘法 vpmullq, 用 32-bit 分块乘法模拟
+ *   k*c mod 2^64 = (k_lo*c_lo) + ((k_lo*c_hi + k_hi*c_lo) << 32)
+ * 4 个特征一组 (4×u64); 无符号 < 用异或符号位后做有符号 cmpgt 模拟. */
+#define SEL_NGRP_AVX2  ((NUM_FEATURES + 3) / 4)
+
+__attribute__((target("avx2")))
+static void select_features_linear_avx2(const uint64_t *candidates,
+                                        int num_candidates,
+                                        uint64_t *min_tf_out,
+                                        int64_t *min_idx_out)
+{
+    __m256i v_min[SEL_NGRP_AVX2], v_idx[SEL_NGRP_AVX2];
+    const __m256i v_sign = _mm256_set1_epi64x((long long)0x8000000000000000ULL);
+    const __m256i v_mask32 = _mm256_set1_epi64x((long long)0xffffffffULL);
+
+    for (int g = 0; g < SEL_NGRP_AVX2; g++) {
+        v_min[g] = _mm256_set1_epi64x((long long)UINT64_MAX);
+        v_idx[g] = _mm256_set1_epi64x(-1);
+    }
+
+    for (int i = 0; i < num_candidates; i++) {
+        uint64_t c = candidates[i];
+#if COMPASS_HASH_MODE == 0
+        if (c == 0)
+            continue;
+#endif
+        const __m256i v_c  = _mm256_set1_epi64x((long long)c);
+        const __m256i c_lo = _mm256_and_si256(v_c, v_mask32);
+        const __m256i c_hi = _mm256_srli_epi64(v_c, 32);
+        for (int g = 0; g < SEL_NGRP_AVX2; g++) {
+            const __m256i v_k = _mm256_loadu_si256(
+                (const __m256i *)(g_lin_k + g * 4));
+            const __m256i v_b = _mm256_loadu_si256(
+                (const __m256i *)(g_lin_b + g * 4));
+            const __m256i k_lo = _mm256_and_si256(v_k, v_mask32);
+            const __m256i k_hi = _mm256_srli_epi64(v_k, 32);
+            const __m256i p0 = _mm256_mul_epu32(k_lo, c_lo);
+            const __m256i p1 = _mm256_mul_epu32(k_lo, c_hi);
+            const __m256i p2 = _mm256_mul_epu32(k_hi, c_lo);
+            const __m256i mid = _mm256_add_epi64(p1, p2);
+            const __m256i prod = _mm256_add_epi64(
+                p0, _mm256_slli_epi64(mid, 32));
+            const __m256i v_tf = _mm256_add_epi64(prod, v_b);
+            /* unsigned v_tf < v_min  <->  (v_min^sign) > (v_tf^sign) signed */
+            const __m256i min_x = _mm256_xor_si256(v_min[g], v_sign);
+            const __m256i tf_x  = _mm256_xor_si256(v_tf, v_sign);
+            const __m256i upd = _mm256_cmpgt_epi64(min_x, tf_x);
+            v_min[g] = _mm256_blendv_epi8(v_min[g], v_tf, upd);
+            v_idx[g] = _mm256_blendv_epi8(v_idx[g],
+                                          _mm256_set1_epi64x((long long)i),
+                                          upd);
+        }
+    }
+
+    uint64_t lmin[SEL_NGRP_AVX2 * 4];
+    int64_t  lidx[SEL_NGRP_AVX2 * 4];
+    for (int g = 0; g < SEL_NGRP_AVX2; g++) {
+        _mm256_storeu_si256((__m256i *)(lmin + g * 4), v_min[g]);
+        _mm256_storeu_si256((__m256i *)(lidx + g * 4), v_idx[g]);
+    }
+    for (int f = 0; f < NUM_FEATURES; f++) {
+        min_tf_out[f]  = lmin[f];
+        min_idx_out[f] = lidx[f];
+    }
+}
+#endif /* SIMD_LEVEL >= 2 */
+
+#if SIMD_LEVEL >= 1
+/* SSSE3/SSE2: 2 个特征一组 (2×u64), 同样用 32-bit 分块模拟 64-bit 乘法;
+ * SSE2 无 64-bit pcmpgtq, 用 32-bit 高/低位比较拼出无符号 64-bit a>b mask. */
+#define SEL_NGRP_SSSE3  ((NUM_FEATURES + 1) / 2)
+
+__attribute__((target("ssse3")))
+static inline __m128i sse_cmpgt_epu64(__m128i a, __m128i b)
+{
+    const __m128i mask32 = _mm_set1_epi64x((long long)0xffffffffULL);
+    const __m128i sign32 = _mm_set1_epi32((int)0x80000000u);
+    __m128i a_lo = _mm_and_si128(a, mask32);
+    __m128i b_lo = _mm_and_si128(b, mask32);
+    __m128i a_hi = _mm_srli_epi64(a, 32);
+    __m128i b_hi = _mm_srli_epi64(b, 32);
+    __m128i hi_gt = _mm_cmpgt_epi32(_mm_xor_si128(a_hi, sign32),
+                                    _mm_xor_si128(b_hi, sign32));
+    __m128i hi_eq = _mm_cmpeq_epi32(a_hi, b_hi);
+    __m128i lo_gt = _mm_cmpgt_epi32(_mm_xor_si128(a_lo, sign32),
+                                    _mm_xor_si128(b_lo, sign32));
+    hi_gt = _mm_shuffle_epi32(hi_gt, _MM_SHUFFLE(2, 2, 0, 0));
+    hi_eq = _mm_shuffle_epi32(hi_eq, _MM_SHUFFLE(2, 2, 0, 0));
+    lo_gt = _mm_shuffle_epi32(lo_gt, _MM_SHUFFLE(2, 2, 0, 0));
+    return _mm_or_si128(hi_gt, _mm_and_si128(hi_eq, lo_gt));
+}
+
+__attribute__((target("ssse3")))
+static void select_features_linear_ssse3(const uint64_t *candidates,
+                                         int num_candidates,
+                                         uint64_t *min_tf_out,
+                                         int64_t *min_idx_out)
+{
+    __m128i v_min[SEL_NGRP_SSSE3], v_idx[SEL_NGRP_SSSE3];
+    const __m128i mask32 = _mm_set1_epi64x((long long)0xffffffffULL);
+
+    for (int g = 0; g < SEL_NGRP_SSSE3; g++) {
+        v_min[g] = _mm_set1_epi64x((long long)UINT64_MAX);
+        v_idx[g] = _mm_set1_epi64x(-1);
+    }
+
+    for (int i = 0; i < num_candidates; i++) {
+        uint64_t c = candidates[i];
+#if COMPASS_HASH_MODE == 0
+        if (c == 0)
+            continue;
+#endif
+        const __m128i v_c  = _mm_set1_epi64x((long long)c);
+        const __m128i c_lo = _mm_and_si128(v_c, mask32);
+        const __m128i c_hi = _mm_srli_epi64(v_c, 32);
+        for (int g = 0; g < SEL_NGRP_SSSE3; g++) {
+            const __m128i v_k = _mm_loadu_si128(
+                (const __m128i *)(g_lin_k + g * 2));
+            const __m128i v_b = _mm_loadu_si128(
+                (const __m128i *)(g_lin_b + g * 2));
+            const __m128i k_lo = _mm_and_si128(v_k, mask32);
+            const __m128i k_hi = _mm_srli_epi64(v_k, 32);
+            const __m128i p0 = _mm_mul_epu32(k_lo, c_lo);
+            const __m128i p1 = _mm_mul_epu32(k_lo, c_hi);
+            const __m128i p2 = _mm_mul_epu32(k_hi, c_lo);
+            const __m128i mid = _mm_add_epi64(p1, p2);
+            const __m128i prod = _mm_add_epi64(
+                p0, _mm_slli_epi64(mid, 32));
+            const __m128i v_tf = _mm_add_epi64(prod, v_b);
+            const __m128i upd = sse_cmpgt_epu64(v_min[g], v_tf);
+            v_min[g] = _mm_or_si128(_mm_andnot_si128(upd, v_min[g]),
+                                    _mm_and_si128(upd, v_tf));
+            v_idx[g] = _mm_or_si128(_mm_andnot_si128(upd, v_idx[g]),
+                                    _mm_and_si128(
+                                        upd, _mm_set1_epi64x((long long)i)));
+        }
+    }
+
+    uint64_t lmin[SEL_NGRP_SSSE3 * 2];
+    int64_t  lidx[SEL_NGRP_SSSE3 * 2];
+    for (int g = 0; g < SEL_NGRP_SSSE3; g++) {
+        _mm_storeu_si128((__m128i *)(lmin + g * 2), v_min[g]);
+        _mm_storeu_si128((__m128i *)(lidx + g * 2), v_idx[g]);
+    }
+    for (int f = 0; f < NUM_FEATURES; f++) {
+        min_tf_out[f]  = lmin[f];
+        min_idx_out[f] = lidx[f];
+    }
+}
+#endif /* SIMD_LEVEL >= 1 */
+#endif /* SIMD_LEVEL >= 1 */
+
+/* ---- 标量基准路径: 循环融合单遍扫描 (SIMD_LEVEL=0 或 CPU 不支持时) ----
  * min_tf 初始 UINT64_MAX (调用方置 -1), 严格 tf < min_tf 才更新:
  * 与 AVX512 路径语义完全一致 (含 tf==UINT64_MAX 边界, 见向量版注释)。 */
 static void select_features_scalar(const uint64_t *candidates, int num_candidates,
@@ -141,8 +297,10 @@ static void select_features_scalar(const uint64_t *candidates, int num_candidate
 {
     for (int i = 0; i < num_candidates; i++) {
         uint64_t c = candidates[i];
+#if COMPASS_HASH_MODE == 0
         if (c == 0)
             continue;   /* hash==0 表示无效候选 (compass 放弃窗口), 跳过 */
+#endif
         /* NUM_FEATURES 是编译期宏常量 (include/image_dedup.h, 当前=8):
          * 强制完全展开, 各特征 min 状态寄存器化, 64-bit 乘法可 ILP 并行。
          * 展开份数经 COMPASS_UNROLL_FEATURES 自动跟随 NUM_FEATURES。 */
@@ -178,12 +336,27 @@ void select_features_by_linear_transform(const uint64_t *candidates,
         min_idx[f] = -1;   /* 全候选无效 → 后处理置零特征/坐标 -1 */
     }
 
-#if defined(FEATURE_SIMD) && FEATURE_SIMD
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq"))
+    /* 按全局 SIMD_LEVEL 上限 + 实际 CPU 支持情况分派:
+     * AVX512 -> AVX2 -> 标量 (SSSE3 级 select 暂用标量, 无 64-bit
+     * 比较/乘法指令优势). */
+#if SIMD_LEVEL >= 3
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq")) {
         select_features_linear_avx512(candidates, num_candidates, min_tf, min_idx);
-    else
+    } else
 #endif
+#if SIMD_LEVEL >= 2
+    if (__builtin_cpu_supports("avx2")) {
+        select_features_linear_avx2(candidates, num_candidates, min_tf, min_idx);
+    } else
+#endif
+#if SIMD_LEVEL >= 1
+    if (__builtin_cpu_supports("ssse3")) {
+        select_features_linear_ssse3(candidates, num_candidates, min_tf, min_idx);
+    } else
+#endif
+    {
         select_features_scalar(candidates, num_candidates, min_tf, min_idx);
+    }
 
     for (int f = 0; f < NUM_FEATURES; f++) {
         if (min_idx[f] < 0) {
