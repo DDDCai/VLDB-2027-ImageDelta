@@ -46,6 +46,7 @@
 #   imagepulsev2    ${HOME}/data/imagepulsev2
 #   openimages_validate  ${HOME}/data/openimages_validate   (41620 张, 无冗余原始图)
 #   tiny-imagepulsev2  ${HOME}/data/tiny_datasets/imagepulsev2   (1000 张)
+#   real_editing    ${HOME}/data/seed-data-edit/real_editing   (103220 张)
 # 默认 (不传 -d): mix,seed-data-edit,imagepulsev2
 #
 # 目录布局 (均位于 EXP_DIR 下, <数据集> 为数据集专门目录):
@@ -99,7 +100,7 @@ BUILD_FIXED_ARGS=(METHOD=10 CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 BENCH_BUILD_ARGS=(CHAIN_MAX_DEPTH=8 NUM_FEATURES=32)
 
 # 数据集注册表: 名称 -> 路径 (顺序即 -d all 时的执行顺序)
-ALL_DATASET_NAMES=(mix seed-data-edit imagepulsev2 openimages_validate tiny-imagepulsev2)
+ALL_DATASET_NAMES=(mix seed-data-edit imagepulsev2 openimages_validate tiny-imagepulsev2 real_editing)
 DEFAULT_DATASETS=(mix seed-data-edit imagepulsev2)   # 不传 -d 时的默认三个
 declare -A DATASET_PATHS=(
     [mix]="${HOME}/data/syn_oi/mix"
@@ -107,6 +108,7 @@ declare -A DATASET_PATHS=(
     [imagepulsev2]="${HOME}/data/imagepulsev2"
     [openimages_validate]="${HOME}/data/openimages_validate"
     [tiny-imagepulsev2]="${HOME}/data/tiny_datasets/imagepulsev2"
+    [real_editing]="${HOME}/data/seed-data-edit/real_editing"
 )
 
 # iqa "含 base" 口径用的数据集总图片数 (名称 -> 张数), 传给 iqa.sh 的 -b:
@@ -118,6 +120,7 @@ declare -A DATASET_TOTAL_IMGS=(
     [mix]=285133
     [openimages_validate]=41620
     [tiny-imagepulsev2]=1000
+    [real_editing]=103220
 )
 
 # ==================== 函数定义 ====================
