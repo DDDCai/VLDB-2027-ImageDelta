@@ -13,16 +13,19 @@ a provable bound on every pixel's error**.
 
 Against eight baselines on three large datasets and two controlled benchmarks, ImageDelta
 detects 72–97% of derived copies where existing detectors find almost none, and no baseline
-matches it across the board: it reduces storage by 18–42% at near-lossless quality with a
-hard per-pixel error bound and the lowest average error of any method that saves storage,
-at 20–45 MB/s on the CPU, over 200 times faster than the learned error-bounded codec on a
-GPU. It also saves up to 200 times more bytes per gray level of distortion than
-near-lossless codecs.
+matches it across the board: it reduces storage by 18–42% (up to 47% with bases re-encoded)
+at near-lossless quality with a hard per-pixel error bound, at 20–45 MB/s on the CPU —
+1.8–2.8× faster than JPEG-LS and over 200× faster than the learned error-bounded codec on a
+GPU. On SEED-Data-Edit at error bound x=1, it saves up to 2000× as many bytes per gray level
+of distortion as JPEG-LS; at the default x=9, the ratios are 203×, 14×, and 7× on
+SEED-Data-Edit, ImagePulseV2, and Mix.
 
 This repository contains the C implementation of the method, the pipeline used to produce
 the paper's results, and the baselines it is compared against: our reimplementation of the
-PXDedup-style fingerprint detector, DCT-block deduplication, naive JPEG recompression,
-JPEG XL, JPEG-LS, MLIC++, and the xdelta3 file-level delta compressor.
+PXDedup-style fingerprint detector, imDedup-style DCT-block deduplication, the xDelta
+file-level delta compressor, and single-image codecs (JPEG-LS, JPEG-RE/naive JPEG
+recompression, JPEG XL, and MLIC++). The remaining paper baselines live on experiment
+branches: DLPR and GPU MLIC++ on `gpu_test`, and ImageDelta+XFeat on `xfeat_baseline`.
 
 ## Repository layout
 
@@ -32,11 +35,22 @@ JPEG XL, JPEG-LS, MLIC++, and the xdelta3 file-level delta compressor.
 | `bench/` | Restore-latency and absolute-delta benchmarks for every method family |
 | `iqa/` | Image-quality assessment tooling: PSNR/SSIM (C) and LPIPS (PyTorch) |
 | `pxdedup/` | Fingerprint-based deduplication baseline |
-| `recompress/` | Recompression baselines used in the evaluation: `naive`, `jxl`, `jpegls`, `mlic` (MLIC++) |
+| `recompress/` | Recompression baselines used in the evaluation: `naive` (JPEG-RE), `jxl`, `jpegls`, `mlic` (MLIC++) |
 | `xdelta/` | File-level delta-compression baseline built on xdelta3 |
 | `data/` | Dataset download, synthesis and export scripts |
 | `exp_scripts/` | Build helper, per-experiment pipelines and plotting scripts |
 | `config.mk` | All compile-time experiment parameters |
+
+### Branches
+
+| Branch | Contents |
+| --- | --- |
+| `xfeat_baseline` | ImageDelta+XFeat local-feature detection baseline (XFeat/SIFT descriptors + vector index) |
+| `gpu_test` | GPU MLIC++ experiments and the DLPR learned error-bounded codec baseline |
+| `compass_tie_min8_exp` | Compass tie-breaking window statistics experiment |
+| `compass_max8_exp` | Max-8 hash mode and `SIMD_LEVEL` experiment |
+
+Generated experiment results are not tracked on any branch.
 
 ## Requirements
 
@@ -161,6 +175,7 @@ make bench_abs_delta_pxdedup            # absolute-delta statistics, PXDedup bas
 make bench_restore_recompress           # restore latency, jxl/jpegls/mlic baselines
 make bench_restore_jxl                  # restore latency for jxl experiments (JXL decoded to pixels)
 make bench_abs_delta_jpegls             # absolute-delta statistics, JPEG-LS baseline
+make bench_restore_jpeg                 # restore latency, jpeg-re baseline
 make bench_abs_delta_jpeg               # restore latency + absolute-delta statistics, jpeg-re baseline
 make bench_restore_xdelta               # restore latency, xdelta3 baseline
 make pxdedup-objs recompress-objs xdelta-objs
@@ -177,6 +192,7 @@ bin/bench_abs_delta_pxdedup      delta statistics benchmark (PXDedup baseline)
 bin/bench_restore_recompress     latency benchmark (recompression baselines)
 bin/bench_restore_jxl            latency benchmark (jxl experiments; JXL decode to pixels)
 bin/bench_abs_delta_jpegls       delta statistics benchmark (JPEG-LS baseline)
+bin/bench_restore_jpeg           latency benchmark (jpeg-re baseline)
 bin/bench_abs_delta_jpeg         latency + delta statistics benchmark (jpeg-re baseline)
 bin/bench_restore_xdelta         latency benchmark (xdelta3 baseline)
 pxdedup/bin/pxdedup              PXDedup baseline
@@ -227,6 +243,10 @@ exp_scripts/recompress.sh -m mlic   -q 6  -i <input_dir> -o <output_dir>
 xdelta/bin/xdelta -c <input_dir> <output_dir>
 ```
 
+The DLPR learned codec and GPU MLIC++ support (`recompress -m dlpr`) live on the
+`gpu_test` branch, and the ImageDelta+XFeat local-feature baseline lives on
+`xfeat_baseline`.
+
 ### Image quality assessment
 
 ```bash
@@ -260,8 +280,8 @@ scripts can be edited if you store them elsewhere.
 
 | Dataset | Size | Source | Preparation |
 | --- | --- | --- | --- |
-| `imagepulsev2` | 226,118 | DiffSynth-Studio ImagePulseV2-Edit (Hugging Face) | `data/download-imagepulsev2.py <Name>` + `data/png2jpg.py` |
-| `seed-data-edit` | 204,408 | AILab-CVC SEED-Data-Edit (Hugging Face) | `data/download-seed-data-edit.py --parts 2` + `data/preprocess-seed-data-edit.py` |
+| `imagepulsev2` | 226,118 | DiffSynth-Studio ImagePulseV2-Edit (Hugging Face) | `data/download-imagepulsev2.py <Name>` (HumanFace, AddRemove, Crop, Change) + `data/png2jpg.py` |
+| `seed-data-edit` | 204,408 | AILab-CVC SEED-Data-Edit (Hugging Face) | `data/download-seed-data-edit.py --parts 2 3` + `data/preprocess-seed-data-edit.py` |
 | `mix` | 285,133 | Open Images images plus synthesized edits | `data/synthesize_overlay.py`, `data/synthesize_crop.py`, `data/synthesize_mix_edit.py` |
 
 The download scripts default to the `hf-mirror.com` mirror; set `HF_ENDPOINT=https://huggingface.co`
@@ -304,7 +324,7 @@ exp_scripts/realworld/compass.sh -q psnr,ssim -d mix,seed-data-edit
 exp_scripts/realworld/pxdedup.sh -q psnr
 exp_scripts/realworld/imdedup.sh -q psnr
 exp_scripts/realworld/jxl.sh     -q psnr     # lossless: latency to pixels; IQA counted as perfect, not computed
-exp_scripts/realworld/jls.sh     -q psnr     # JPEG-LS, sweeps NEAR = 0/5/10/20
+exp_scripts/realworld/jls.sh     -q psnr     # JPEG-LS, NEAR = 9 (configurable NEAR_LOSSLESS array)
 exp_scripts/realworld/mlic.sh    -q psnr
 exp_scripts/realworld/xdelta.sh  -q psnr
 
@@ -314,10 +334,16 @@ exp_scripts/compress_mode/compress_mode.sh -q psnr  # auto | dct | pixel
 exp_scripts/chain_len/chain_len.sh -q psnr          # CHAIN_MAX_DEPTH sweep
 
 # Absolute-delta statistics
-exp_scripts/abs_delta/compass.sh  -q psnr
-exp_scripts/abs_delta/jls.sh      -q psnr
-exp_scripts/abs_delta/jxl_base.sh -q psnr
-exp_scripts/abs_delta/pxdedup.sh  -q psnr
+exp_scripts/abs_delta/compass.sh     -q psnr
+exp_scripts/abs_delta/imdedup.sh     -q psnr
+exp_scripts/abs_delta/pxdedup.sh     -q psnr
+exp_scripts/abs_delta/jls.sh         -q psnr
+exp_scripts/abs_delta/jls_base.sh    -q psnr
+exp_scripts/abs_delta/jxl.sh         -q psnr
+exp_scripts/abs_delta/jxl_base.sh    -q psnr
+exp_scripts/abs_delta/jxl_base_dct.sh -q psnr
+exp_scripts/abs_delta/xdelta.sh      -q psnr
+exp_scripts/abs_delta/jpeg_re.sh     -q psnr
 
 # Synthetic Open Images evaluation
 exp_scripts/syn_oi_dct/syn_oi_dct.sh
