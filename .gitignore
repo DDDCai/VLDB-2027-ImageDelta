@@ -22,6 +22,7 @@ plot_nonbase/
 describe_results/
 restore_batch/
 imagepulsev2/
+imagepulsev2-png/
 seed-data-edit/
 tb/
 mix/
@@ -31,6 +32,16 @@ charls-2.4.4/
 describe_results.txt
 fea_num/
 compress_mode/
+*.csv
+*.txt
+zlib-ng-2.2.4/
+nohup.out
+tiny-mix/
+tiny-seed-data-edit/
+tiny-imagepulsev2/
+localfeat/
+openimages_validate/
+real_editing/
 
 # Experiment results generated under exp_scripts/ (never commit these)
 exp_scripts/abs_delta/mlic_bound_sim/*.csv
