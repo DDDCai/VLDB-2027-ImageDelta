@@ -295,6 +295,31 @@ static uint64_t assemble_hash_pshufb(uint64_t bits, int ci, int di)
     __m128i out = _mm_shuffle_epi8(src, s_pshuf_idx[ci][di]);
     return (uint64_t)_mm_cvtsi128_si64(out);
 }
+
+/* 4-bit 位反转查找表 (用于 SIMD 版 rev8: 低/高 nibble 各查一次) */
+static const uint8_t s_nibble_rev_bytes[16] __attribute__((aligned(16))) = {
+    0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15,
+};
+
+/* AVX-512 版单向拼装: 与 AVX2 同一算法, 编译为 AVX-512 (EVEX 128-bit) 路径;
+ * 单个方向本身只需 128-bit shuffle, 该版本用于保持等级完整/对照. */
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
+static uint64_t assemble_hash_pshufb_avx512(uint64_t bits, int ci, int di)
+{
+    uint64_t b = (di == 1) ? transpose8_swar(bits) : bits;
+    __m128i vb = _mm_cvtsi64_si128((long long)b);
+    const __m128i lut = _mm_loadu_si128(
+        (const __m128i *)s_nibble_rev_bytes);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    __m128i lo = _mm_and_si128(vb, m0f);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(vb, 4), m0f);
+    __m128i rlo = _mm_shuffle_epi8(lut, lo);
+    __m128i rhi = _mm_shuffle_epi8(lut, hi);
+    __m128i vrb = _mm_or_si128(_mm_slli_epi16(rlo, 4), rhi);
+    __m128i src = _mm_unpacklo_epi64(vb, vrb);
+    __m128i out = _mm_shuffle_epi8(src, s_pshuf_idx[ci][di]);
+    return (uint64_t)_mm_cvtsi128_si64(out);
+}
 #endif
 
 /* ============================================================
@@ -557,10 +582,15 @@ int feature_window_init(void)
     } else {
         DPRINTF("[feature] SIMD: CPU 不支持 AVX512BW, 回退标量\n");
     }
-    /* hash 拼装: pshufb 版 (0 pext, 全平台 SSSE3) 优先;
-     * 其次 BMI2 pext 版 (Intel 快, 保留作对比/回退); 否则查表。 */
-    if (__builtin_cpu_supports("ssse3")) {
-        build_pshuf_idx();
+    /* hash 拼装: AVX512 版优先; 其次 SSSE3 pshufb (0 pext, 全平台可用);
+     * 再次 BMI2 pext 版 (Intel 快, 保留作对比/回退); 否则查表。 */
+    build_pshuf_idx();
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl")) {
+        g_assemble = assemble_hash_pshufb_avx512;
+        DPRINTF("[feature] SIMD: 启用 AVX512 单向 hash 拼装\n");
+    } else if (__builtin_cpu_supports("ssse3")) {
         g_assemble = assemble_hash_pshufb;
         DPRINTF("[feature] SIMD: 启用 SSSE3 pshufb hash 拼装 (0 pext)\n");
     } else if (__builtin_cpu_supports("bmi2")) {
